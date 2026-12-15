@@ -1,0 +1,457 @@
+//! Universal model provider layer:
+//! - Auto-discovers local OpenAI-compatible servers (Ollama, llama.cpp / llama-server, LM Studio, vLLM)
+//! - Auto-detects cloud API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`)
+//! - Respects `--local-only` strictly (refuses cloud backends before any network I/O)
+//! - Unifies multi-turn vision + tool calling across every provider.
+
+pub mod anthropic;
+pub mod gemini_http;
+pub mod gemini_live;
+pub mod openai_compat;
+
+use crate::config::{BackendKind, RunConfig};
+use crate::tools::ToolCall;
+use crate::transport::HttpClient;
+use serde_json::Value;
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct LocalServer {
+    pub kind: &'static str,
+    pub endpoint: String,
+    pub models: Vec<String>,
+    pub preferred_model: Option<String>,
+}
+
+/// Resolved concrete backend + endpoint + model + key.
+#[derive(Clone, Debug)]
+pub struct ResolvedBackend {
+    pub kind: BackendKind,
+    pub label: String,
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub is_local: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnFrame {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub grounding_text: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolResultMsg {
+    pub id: String,
+    pub name: String,
+    pub output: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelTurn {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub latency_ms: u128,
+}
+
+pub trait VisionModelSession {
+    fn label(&self) -> &str;
+    fn step(
+        &mut self,
+        user_text: Option<&str>,
+        frame: Option<&TurnFrame>,
+        tool_results: &[ToolResultMsg],
+    ) -> Result<ModelTurn, String>;
+}
+
+/// Fast 150 ms TCP probe so discovery never stalls when no local server is running.
+fn tcp_alive(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+fn pick_best_vision_model(models: &[String]) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
+    const VISION_HINTS: &[&str] = &[
+        "vl", "vision", "gemma3", "gemma-3", "gemma4", "gemma-4", "qwen2.5-vl", "qwen3-vl",
+        "qwen3.5", "llama4", "llama-4", "llava", "pixtral", "minicpm-v", "internvl", "moondream",
+        "phi-4-multimodal", "omni",
+    ];
+    for hint in VISION_HINTS {
+        if let Some(m) = models
+            .iter()
+            .find(|m| m.to_ascii_lowercase().contains(hint))
+        {
+            return Some(m.clone());
+        }
+    }
+    models.first().cloned()
+}
+
+/// Probe well-known local inference servers on `127.0.0.1` (Ollama, llama.cpp, LM Studio, vLLM).
+pub fn discover_local_servers() -> Vec<LocalServer> {
+    let client = HttpClient::new(true);
+    let mut found = Vec::new();
+    let timeout = Duration::from_millis(500);
+
+    // 1. Ollama (11434)
+    if tcp_alive(11434)
+        && let Ok((200, body)) = client.get("http://127.0.0.1:11434/api/tags", &[], timeout)
+        && let Ok(v) = serde_json::from_str::<Value>(&body)
+    {
+        let models: Vec<String> = v["models"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let preferred_model = pick_best_vision_model(&models);
+        found.push(LocalServer {
+            kind: "Ollama",
+            endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            models,
+            preferred_model,
+        });
+    }
+
+    // 2. llama.cpp / llama-server (8080, 8081), LM Studio (1234), vLLM/SGLang (8000)
+    for (kind, port) in [
+        ("llama.cpp", 8080u16),
+        ("llama.cpp", 8081u16),
+        ("LM Studio", 1234u16),
+        ("vLLM/SGLang", 8000u16),
+    ] {
+        if !tcp_alive(port) {
+            continue;
+        }
+        let models_url = format!("http://127.0.0.1:{port}/v1/models");
+        let Ok((200, body)) = client.get(&models_url, &[], timeout) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let models: Vec<String> = v["data"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let preferred_model = pick_best_vision_model(&models);
+        found.push(LocalServer {
+            kind,
+            endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            models,
+            preferred_model,
+        });
+    }
+
+    found
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn normalize_chat_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/messages") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+/// Resolve which model backend to run, strictly enforcing `--local-only`.
+pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
+    // Explicit custom endpoint overrides backend when set
+    if let Some(ep) = &cfg.endpoint
+        && matches!(cfg.backend, BackendKind::Auto | BackendKind::Custom | BackendKind::Local)
+    {
+        let url = normalize_chat_endpoint(ep);
+        let parsed = crate::transport::parse_url(&url)?;
+        let is_local = crate::transport::is_loopback_host(&parsed.host);
+        if cfg.local_only && !is_local {
+            return Err(format!(
+                "blocked by --local-only: endpoint {} is not a loopback address",
+                parsed.host
+            ));
+        }
+        let model = cfg
+            .model
+            .clone()
+            .or_else(|| env_nonempty("CLIPPY_CLAPPY_MODEL"))
+            .unwrap_or_else(|| "default".into());
+        let api_key = cfg.api_key.clone().or_else(|| env_nonempty("OPENAI_API_KEY"));
+        return Ok(ResolvedBackend {
+            kind: if is_local {
+                BackendKind::Local
+            } else {
+                BackendKind::Custom
+            },
+            label: format!("{} ({model})", if is_local { "Local" } else { "Custom" }),
+            endpoint: url,
+            model,
+            api_key,
+            is_local,
+        });
+    }
+
+    let wanted = cfg.backend;
+    if cfg.local_only
+        && matches!(
+            wanted,
+            BackendKind::OpenAi
+                | BackendKind::OpenRouter
+                | BackendKind::Anthropic
+                | BackendKind::Gemini
+                | BackendKind::GeminiLive
+        )
+    {
+        return Err(format!(
+            "blocked by --local-only: backend {:?} requires external internet access",
+            wanted
+        ));
+    }
+
+    match wanted {
+        BackendKind::Local => resolve_local(cfg),
+        BackendKind::OpenAi => {
+            let key = cfg
+                .api_key
+                .clone()
+                .or_else(|| env_nonempty("OPENAI_API_KEY"))
+                .ok_or("OPENAI_API_KEY is not set")?;
+            let model = cfg
+                .model
+                .clone()
+                .unwrap_or_else(|| "gpt-5.4-mini".into());
+            Ok(ResolvedBackend {
+                kind: BackendKind::OpenAi,
+                label: format!("OpenAI ({model})"),
+                endpoint: "https://api.openai.com/v1/chat/completions".into(),
+                model,
+                api_key: Some(key),
+                is_local: false,
+            })
+        }
+        BackendKind::OpenRouter => {
+            let key = cfg
+                .api_key
+                .clone()
+                .or_else(|| env_nonempty("OPENROUTER_API_KEY"))
+                .ok_or("OPENROUTER_API_KEY is not set")?;
+            let model = cfg
+                .model
+                .clone()
+                .unwrap_or_else(|| "google/gemini-2.5-flash".into());
+            Ok(ResolvedBackend {
+                kind: BackendKind::OpenRouter,
+                label: format!("OpenRouter ({model})"),
+                endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model,
+                api_key: Some(key),
+                is_local: false,
+            })
+        }
+        BackendKind::Anthropic => {
+            let key = cfg
+                .api_key
+                .clone()
+                .or_else(|| env_nonempty("ANTHROPIC_API_KEY"))
+                .ok_or("ANTHROPIC_API_KEY is not set")?;
+            let model = cfg
+                .model
+                .clone()
+                .unwrap_or_else(|| "claude-sonnet-4-6".into());
+            Ok(ResolvedBackend {
+                kind: BackendKind::Anthropic,
+                label: format!("Claude ({model})"),
+                endpoint: "https://api.anthropic.com/v1/messages".into(),
+                model,
+                api_key: Some(key),
+                is_local: false,
+            })
+        }
+        BackendKind::Gemini => {
+            let key = cfg
+                .api_key
+                .clone()
+                .or_else(|| env_nonempty("GEMINI_API_KEY"))
+                .or_else(|| env_nonempty("GOOGLE_API_KEY"))
+                .ok_or("GEMINI_API_KEY is not set")?;
+            let model = cfg
+                .model
+                .clone()
+                .unwrap_or_else(|| "gemini-3.8-flash".into());
+            Ok(ResolvedBackend {
+                kind: BackendKind::Gemini,
+                label: format!("Gemini ({model})"),
+                endpoint: format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                ),
+                model,
+                api_key: Some(key),
+                is_local: false,
+            })
+        }
+        BackendKind::GeminiLive => {
+            let key = cfg
+                .api_key
+                .clone()
+                .or_else(|| env_nonempty("GEMINI_API_KEY"))
+                .or_else(|| env_nonempty("GOOGLE_API_KEY"))
+                .ok_or("GEMINI_API_KEY is not set")?;
+            let model = cfg
+                .model
+                .clone()
+                .unwrap_or_else(|| "gemini-4-live".into());
+            Ok(ResolvedBackend {
+                kind: BackendKind::GeminiLive,
+                label: format!("Gemini Live ({model})"),
+                endpoint: gemini_live::GEMINI_LIVE_WS_BASE.into(),
+                model,
+                api_key: Some(key),
+                is_local: false,
+            })
+        }
+        BackendKind::Custom => Err("--backend custom requires --endpoint <url>".into()),
+        BackendKind::Auto => {
+            // 1. Always check fast local servers FIRST for instant zero-cost local privacy.
+            if let Ok(local) = resolve_local(cfg) {
+                return Ok(local);
+            }
+            if cfg.local_only {
+                return Err(
+                    "no local model server running on 127.0.0.1 (checked Ollama :11434, llama.cpp :8080/:8081, LM Studio :1234, vLLM :8000). Start one or pass --endpoint http://127.0.0.1:<port>."
+                        .into(),
+                );
+            }
+            // 2. Otherwise pick the fastest available cloud key.
+            if env_nonempty("OPENAI_API_KEY").is_some() {
+                let mut c = cfg.clone();
+                c.backend = BackendKind::OpenAi;
+                return resolve_backend(&c);
+            }
+            if env_nonempty("ANTHROPIC_API_KEY").is_some() {
+                let mut c = cfg.clone();
+                c.backend = BackendKind::Anthropic;
+                return resolve_backend(&c);
+            }
+            if env_nonempty("GEMINI_API_KEY").is_some() || env_nonempty("GOOGLE_API_KEY").is_some() {
+                let mut c = cfg.clone();
+                c.backend = if cfg.voice {
+                    BackendKind::GeminiLive
+                } else {
+                    BackendKind::Gemini
+                };
+                return resolve_backend(&c);
+            }
+            if env_nonempty("OPENROUTER_API_KEY").is_some() {
+                let mut c = cfg.clone();
+                c.backend = BackendKind::OpenRouter;
+                return resolve_backend(&c);
+            }
+            Err("no local model server found and no API key set (set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or start Ollama / llama-server / LM Studio)".into())
+        }
+    }
+}
+
+fn resolve_local(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
+    let servers = discover_local_servers();
+    let srv = servers.into_iter().next().ok_or_else(|| {
+        "no local model server found on 127.0.0.1 (Ollama :11434, llama.cpp :8080/:8081, LM Studio :1234, vLLM :8000)"
+            .to_string()
+    })?;
+    let model = cfg
+        .model
+        .clone()
+        .or(srv.preferred_model)
+        .ok_or_else(|| format!("{} is running at {} but has no models loaded", srv.kind, srv.endpoint))?;
+    Ok(ResolvedBackend {
+        kind: BackendKind::Local,
+        label: format!("{} ({model})", srv.kind),
+        endpoint: srv.endpoint,
+        model,
+        api_key: cfg.api_key.clone(),
+        is_local: true,
+    })
+}
+
+/// Instantiate a stateful HTTP vision+tool session for non-WebSocket providers.
+pub fn open_http_session(
+    resolved: &ResolvedBackend,
+    local_only: bool,
+) -> Result<Box<dyn VisionModelSession>, String> {
+    match resolved.kind {
+        BackendKind::Anthropic => Ok(Box::new(anthropic::AnthropicSession::new(
+            resolved.clone(),
+            local_only,
+        ))),
+        BackendKind::Gemini => Ok(Box::new(gemini_http::GeminiHttpSession::new(
+            resolved.clone(),
+            local_only,
+        ))),
+        BackendKind::Local
+        | BackendKind::OpenAi
+        | BackendKind::OpenRouter
+        | BackendKind::Custom => Ok(Box::new(openai_compat::OpenAiCompatSession::new(
+            resolved.clone(),
+            local_only,
+        ))),
+        BackendKind::GeminiLive | BackendKind::Auto => {
+            Err("internal: GeminiLive uses the dedicated streaming loop".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_only_blocks_cloud_backends_before_io() {
+        let cfg = RunConfig {
+            backend: BackendKind::OpenAi,
+            local_only: true,
+            api_key: Some("sk-test".into()),
+            ..RunConfig::default()
+        };
+        let err = resolve_backend(&cfg).unwrap_err();
+        assert!(err.contains("--local-only"));
+    }
+
+    #[test]
+    fn local_only_allows_loopback_custom_endpoint() {
+        let cfg = RunConfig {
+            backend: BackendKind::Custom,
+            endpoint: Some("http://127.0.0.1:8080".into()),
+            model: Some("qwen3-vl".into()),
+            local_only: true,
+            ..RunConfig::default()
+        };
+        let r = resolve_backend(&cfg).unwrap();
+        assert!(r.is_local);
+        assert_eq!(r.endpoint, "http://127.0.0.1:8080/v1/chat/completions");
+    }
+
+    #[test]
+    fn picks_vision_model_first() {
+        let models = vec!["llama3.2:latest".into(), "qwen2.5-vl:7b".into()];
+        assert_eq!(pick_best_vision_model(&models).as_deref(), Some("qwen2.5-vl:7b"));
+    }
+}

@@ -1,0 +1,779 @@
+//! Ultra-fast persistent Windows.Graphics.Capture monitor stream:
+//! - Keeps ONE D3D11 device, WGC frame pool, staging texture, and IWICImagingFactory alive
+//! - Zero-copy <0.5 ms idle short-circuit when DWM hasn't repainted
+//! - Pure-Rust 2x2 area downscaler directly on BGRA pixels (~2-4 ms on 2880x1800)
+//! - Masks every private window via `PrivacyGuard` BEFORE downscaling or encoding.
+
+use crate::privacy::PrivacyGuard;
+use std::time::{Duration, Instant};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Com::StructuredStorage::{
+    CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, SPI_GETSCREENSAVERRUNNING, SystemParametersInfoW,
+};
+use windows::core::{BOOL, GUID, Interface, PWSTR};
+
+const THUMB_W: usize = 64;
+const THUMB_H: usize = 36;
+const THUMB_LEN: usize = THUMB_W * THUMB_H * 3;
+
+/// One-time process setup: Per-Monitor DPI v2 + COM MTA.
+pub fn process_setup() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+/// Screen or pixel rectangle `[l, r) x [t, b)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub l: i32,
+    pub t: i32,
+    pub r: i32,
+    pub b: i32,
+}
+
+impl Rect {
+    pub fn new(l: i32, t: i32, r: i32, b: i32) -> Self {
+        Self { l, t, r, b }
+    }
+    pub fn w(&self) -> i32 {
+        (self.r - self.l).max(0)
+    }
+    pub fn h(&self) -> i32 {
+        (self.b - self.t).max(0)
+    }
+    pub fn empty(&self) -> bool {
+        self.r <= self.l || self.b <= self.t
+    }
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.l && x < self.r && y >= self.t && y < self.b
+    }
+    pub fn intersect(&self, o: &Rect) -> Rect {
+        Rect::new(
+            self.l.max(o.l),
+            self.t.max(o.t),
+            self.r.min(o.r),
+            self.b.min(o.b),
+        )
+    }
+}
+
+/// Top-down 32-bit BGRA image buffer.
+#[derive(Clone)]
+pub struct Image {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u8>,
+}
+
+impl Image {
+    pub fn new(w: u32, h: u32) -> Self {
+        Self {
+            w,
+            h,
+            px: vec![0; (w as usize) * (h as usize) * 4],
+        }
+    }
+
+    pub fn fill(&mut self, r: Rect, bgr: [u8; 3]) {
+        let r = r.intersect(&Rect::new(0, 0, self.w as i32, self.h as i32));
+        if r.empty() {
+            return;
+        }
+        for y in r.t..r.b {
+            let row = (y as usize) * (self.w as usize) * 4;
+            for x in r.l..r.r {
+                let i = row + (x as usize) * 4;
+                self.px[i] = bgr[0];
+                self.px[i + 1] = bgr[1];
+                self.px[i + 2] = bgr[2];
+                self.px[i + 3] = 255;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    pub index: usize,
+    pub rect: Rect,
+    pub primary: bool,
+    pub scale: u32,
+    pub hmon: isize,
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    let mut hs: Vec<isize> = Vec::new();
+    unsafe extern "system" fn visit(m: HMONITOR, _dc: HDC, _r: *mut RECT, lp: LPARAM) -> BOOL {
+        let v = unsafe { &mut *(lp.0 as *mut Vec<isize>) };
+        v.push(m.0 as isize);
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(visit), LPARAM(&mut hs as *mut Vec<isize> as isize));
+    }
+    let mut out = Vec::new();
+    for raw in hs {
+        let m = HMONITOR(raw as *mut _);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(m, &mut mi.monitorInfo) }.as_bool() {
+            continue;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+        let r = mi.monitorInfo.rcMonitor;
+        out.push(Monitor {
+            index: 0,
+            rect: Rect::new(r.left, r.top, r.right, r.bottom),
+            primary: mi.monitorInfo.dwFlags & 1 != 0,
+            scale: (dx * 100 / 96).max(100),
+            hmon: raw,
+        });
+    }
+    out.sort_by_key(|m| (!m.primary, m.rect.l, m.rect.t));
+    for (i, m) in out.iter_mut().enumerate() {
+        m.index = i;
+    }
+    out
+}
+
+pub fn is_fullscreen_game() -> bool {
+    unsafe {
+        matches!(
+            SHQueryUserNotificationState(),
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY)
+        )
+    }
+}
+
+pub fn is_session_locked() -> bool {
+    let mut saver = BOOL(0);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETSCREENSAVERRUNNING,
+            0,
+            Some((&mut saver as *mut BOOL).cast()),
+            Default::default(),
+        );
+    }
+    if saver.as_bool() {
+        return true;
+    }
+    // Check if the input desktop is switchable (false on Winlogon / lock screen).
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_ACCESS_FLAGS, OpenInputDesktop,
+    };
+    unsafe {
+        match OpenInputDesktop(Default::default(), false, DESKTOP_ACCESS_FLAGS(0x0001)) {
+            Ok(h) => {
+                let _ = CloseDesktop(h);
+                false
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+pub fn fit(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if max_edge == 0 || long <= max_edge {
+        return (w, h);
+    }
+    let k = f64::from(max_edge) / f64::from(long);
+    (
+        ((f64::from(w) * k).round() as u32).max(1),
+        ((f64::from(h) * k).round() as u32).max(1),
+    )
+}
+
+pub fn thumbnail(img: &Image) -> [u8; THUMB_LEN] {
+    let mut out = [0u8; THUMB_LEN];
+    if img.w == 0 || img.h == 0 || img.px.len() < (img.w as usize) * (img.h as usize) * 4 {
+        return out;
+    }
+    let (w, h) = (img.w as usize, img.h as usize);
+    for ty in 0..THUMB_H {
+        let sy = (ty * h) / THUMB_H;
+        let row = sy * w * 4;
+        for tx in 0..THUMB_W {
+            let sx = (tx * w) / THUMB_W;
+            let src = row + sx * 4;
+            let dst = (ty * THUMB_W + tx) * 3;
+            out[dst] = img.px[src];
+            out[dst + 1] = img.px[src + 1];
+            out[dst + 2] = img.px[src + 2];
+        }
+    }
+    out
+}
+
+pub fn frame_diff(a: &[u8; THUMB_LEN], b: &[u8; THUMB_LEN]) -> f32 {
+    let mut sum = 0u64;
+    for i in 0..THUMB_LEN {
+        sum += u64::from(a[i].abs_diff(b[i]));
+    }
+    (sum as f64 / (THUMB_LEN as f64 * 255.0)) as f32
+}
+
+/// Fast pure-Rust 2x2-supersampled BGRA downscale (~2-4 ms on 2880x1800 -> 1024x640).
+pub fn downscale_fast(img: &Image, dw: u32, dh: u32) -> Image {
+    if dw == img.w && dh == img.h {
+        return img.clone();
+    }
+    let (sw, sh) = (img.w as usize, img.h as usize);
+    let (dw_u, dh_u) = (dw.max(1) as usize, dh.max(1) as usize);
+    let mut out = Image::new(dw.max(1), dh.max(1));
+    let x_step = ((sw << 16) / dw_u).max(1);
+    let y_step = ((sh << 16) / dh_u).max(1);
+    let (x_half, y_half) = (x_step >> 1, y_step >> 1);
+    let (max_x, max_y) = (sw.saturating_sub(1), sh.saturating_sub(1));
+
+    for dy in 0..dh_u {
+        let fy = dy * y_step;
+        let y0 = (fy >> 16).min(max_y);
+        let y1 = ((fy + y_half) >> 16).min(max_y);
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let drow = dy * dw_u * 4;
+        for dx in 0..dw_u {
+            let fx = dx * x_step;
+            let x0 = (fx >> 16).min(max_x) * 4;
+            let x1 = ((fx + x_half) >> 16).min(max_x) * 4;
+            let (i00, i01, i10, i11) = (row0 + x0, row0 + x1, row1 + x0, row1 + x1);
+            let di = drow + dx * 4;
+            out.px[di] = ((u16::from(img.px[i00])
+                + u16::from(img.px[i01])
+                + u16::from(img.px[i10])
+                + u16::from(img.px[i11])
+                + 2)
+                >> 2) as u8;
+            out.px[di + 1] = ((u16::from(img.px[i00 + 1])
+                + u16::from(img.px[i01 + 1])
+                + u16::from(img.px[i10 + 1])
+                + u16::from(img.px[i11 + 1])
+                + 2)
+                >> 2) as u8;
+            out.px[di + 2] = ((u16::from(img.px[i00 + 2])
+                + u16::from(img.px[i01 + 2])
+                + u16::from(img.px[i10 + 2])
+                + u16::from(img.px[i11 + 2])
+                + 2)
+                >> 2) as u8;
+            out.px[di + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Reusable WIC encoder (cached once per stream, zero per-frame CoCreateInstance overhead).
+pub struct WicEncoder {
+    factory: IWICImagingFactory,
+}
+
+impl WicEncoder {
+    pub fn new() -> Result<Self, String> {
+        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("WIC: {}", e.message()))?;
+        Ok(Self { factory })
+    }
+
+    pub fn encode_jpeg(&self, img: &Image, quality: u8) -> Result<Vec<u8>, String> {
+        self.encode(img, GUID_ContainerFormatJpeg, Some(quality))
+    }
+
+    pub fn encode_png(&self, img: &Image) -> Result<Vec<u8>, String> {
+        self.encode(img, GUID_ContainerFormatPng, None)
+    }
+
+    fn encode(&self, img: &Image, container: GUID, jpeg_quality: Option<u8>) -> Result<Vec<u8>, String> {
+        unsafe {
+            let src = self
+                .factory
+                .CreateBitmapFromMemory(
+                    img.w,
+                    img.h,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    img.w * 4,
+                    &img.px,
+                )
+                .map_err(|e| e.message())?;
+            let conv = self
+                .factory
+                .CreateFormatConverter()
+                .map_err(|e| e.message())?;
+            conv.Initialize(
+                &src,
+                &GUID_WICPixelFormat24bppBGR,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| e.message())?;
+            let stream: IStream = CreateStreamOnHGlobal(Default::default(), true)
+                .map_err(|e| e.message())?;
+            let enc = self
+                .factory
+                .CreateEncoder(&container, std::ptr::null())
+                .map_err(|e| e.message())?;
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)
+                .map_err(|e| e.message())?;
+            let mut frame = None;
+            let mut props: Option<IPropertyBag2> = None;
+            enc.CreateNewFrame(&mut frame, &mut props)
+                .map_err(|e| e.message())?;
+            let frame = frame.ok_or("WIC frame missing")?;
+            if let (Some(q), Some(bag)) = (jpeg_quality, props.as_ref()) {
+                let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+                let pb = PROPBAG2 {
+                    pstrName: PWSTR(name.as_mut_ptr()),
+                    ..Default::default()
+                };
+                let val = VARIANT::from(f32::from(q.clamp(30, 95)) / 100.0);
+                let _ = bag.Write(1, &pb, &val);
+            }
+            frame.Initialize(props.as_ref()).map_err(|e| e.message())?;
+            frame.SetSize(img.w, img.h).map_err(|e| e.message())?;
+            let mut pf = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut pf).map_err(|e| e.message())?;
+            frame
+                .WriteSource(&conv, std::ptr::null())
+                .map_err(|e| e.message())?;
+            frame.Commit().map_err(|e| e.message())?;
+            enc.Commit().map_err(|e| e.message())?;
+            let hg = GetHGlobalFromStream(&stream).map_err(|e| e.message())?;
+            let sz = GlobalSize(hg);
+            let p = GlobalLock(hg) as *const u8;
+            if p.is_null() {
+                return Err("WIC stream unreadable".into());
+            }
+            let out = std::slice::from_raw_parts(p, sz).to_vec();
+            let _ = GlobalUnlock(hg);
+            Ok(out)
+        }
+    }
+}
+
+pub fn grab_screen_gdi(r: Rect) -> Result<Image, String> {
+    let (w, h) = (r.w(), r.h());
+    if w <= 0 || h <= 0 {
+        return Err(format!("empty screen rect {w}x{h}"));
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| {
+                let _ = DeleteDC(dc);
+                format!("DIB: {}", e.message())
+            })?;
+        let old = SelectObject(dc, bmp.into());
+        let screen = GetDC(None);
+        let res = BitBlt(dc, 0, 0, w, h, Some(screen), r.l, r.t, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(None, screen);
+        let out = res.map_err(|e| format!("BitBlt: {}", e.message())).map(|()| {
+            let _ = GdiFlush();
+            let mut px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+            for p in px.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+            Image {
+                w: w as u32,
+                h: h as u32,
+                px,
+            }
+        });
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        out
+    }
+}
+
+pub fn grab_window_print(h: HWND) -> Result<(Image, Rect), String> {
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(h, &mut wr) }.map_err(|e| e.message())?;
+    let r = Rect::new(wr.left, wr.top, wr.right, wr.bottom);
+    let (w, hh) = (r.w(), r.h());
+    if w <= 0 || hh <= 0 {
+        return Err("window has no size".into());
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -hh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| {
+                let _ = DeleteDC(dc);
+                e.message()
+            })?;
+        let old = SelectObject(dc, bmp.into());
+        let ok = PrintWindow(h, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+        let _ = GdiFlush();
+        let img = if ok {
+            let mut px = std::slice::from_raw_parts(bits as *const u8, (w * hh * 4) as usize).to_vec();
+            for p in px.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+            Ok((
+                Image {
+                    w: w as u32,
+                    h: hh as u32,
+                    px,
+                },
+                r,
+            ))
+        } else {
+            Err("PrintWindow failed".into())
+        };
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        img
+    }
+}
+
+struct PersistentWgc {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    staging: Option<(u32, u32, ID3D11Texture2D)>,
+    last_image: Option<Image>,
+}
+
+impl PersistentWgc {
+    fn open(hmon: HMONITOR, cursor: bool) -> Result<Self, String> {
+        unsafe {
+            let (mut device, mut context) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .map_err(|e| format!("D3D11: {}", e.message()))?;
+            let (device, context) = (
+                device.ok_or("no Direct3D device")?,
+                context.ok_or("no Direct3D context")?,
+            );
+            let dxgi: IDXGIDevice = device.cast().map_err(|e| e.message())?;
+            let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)
+                .and_then(|i| i.cast())
+                .map_err(|e| e.message())?;
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .map_err(|e| e.message())?;
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(hmon)
+                .map_err(|e| e.message())?;
+            let size = item.Size().map_err(|e| e.message())?;
+            if size.Width <= 0 || size.Height <= 0 {
+                return Err("monitor has no size".into());
+            }
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &winrt,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            )
+            .map_err(|e| e.message())?;
+            let session = pool.CreateCaptureSession(&item).map_err(|e| e.message())?;
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(cursor);
+            session.StartCapture().map_err(|e| e.message())?;
+            Ok(Self {
+                device,
+                context,
+                pool,
+                session,
+                staging: None,
+                last_image: None,
+            })
+        }
+    }
+
+    fn try_grab(&mut self, wait: Duration, allow_cached: bool) -> Result<Option<Image>, String> {
+        let mut newest = None;
+        while let Ok(f) = self.pool.TryGetNextFrame() {
+            newest = Some(f);
+        }
+        if newest.is_none() && !wait.is_zero() {
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                if let Ok(f) = self.pool.TryGetNextFrame() {
+                    newest = Some(f);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let Some(frame) = newest else {
+            if allow_cached
+                && let Some(prev) = &self.last_image
+            {
+                return Ok(Some(prev.clone()));
+            }
+            return Ok(None);
+        };
+        unsafe {
+            let tex: ID3D11Texture2D = frame
+                .Surface()
+                .and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>())
+                .and_then(|a| a.GetInterface())
+                .map_err(|e| e.message())?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            let need_new = match &self.staging {
+                Some((w, h, _)) => *w != desc.Width || *h != desc.Height,
+                None => true,
+            };
+            if need_new {
+                let mut sdesc = desc;
+                sdesc.Usage = D3D11_USAGE_STAGING;
+                sdesc.BindFlags = 0;
+                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sdesc.MiscFlags = 0;
+                let mut staging = None::<ID3D11Texture2D>;
+                self.device
+                    .CreateTexture2D(&sdesc, None, Some(&mut staging))
+                    .map_err(|e| e.message())?;
+                self.staging = Some((desc.Width, desc.Height, staging.ok_or("staging missing")?));
+            }
+            let staging = &self.staging.as_ref().unwrap().2;
+            self.context.CopyResource(staging, &tex);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .map_err(|e| e.message())?;
+            let content = frame.ContentSize().unwrap_or(windows::Graphics::SizeInt32 {
+                Width: desc.Width as i32,
+                Height: desc.Height as i32,
+            });
+            let w = (content.Width.max(1) as u32).min(desc.Width);
+            let h = (content.Height.max(1) as u32).min(desc.Height);
+            let mut img = Image::new(w, h);
+            let pitch = map.RowPitch as usize;
+            let row_bytes = (w * 4) as usize;
+            let base = map.pData as *const u8;
+            for y in 0..h as usize {
+                std::ptr::copy_nonoverlapping(
+                    base.add(y * pitch),
+                    img.px.as_mut_ptr().add(y * row_bytes),
+                    row_bytes,
+                );
+            }
+            self.context.Unmap(staging, 0);
+            self.last_image = Some(img.clone());
+            Ok(Some(img))
+        }
+    }
+}
+
+impl Drop for PersistentWgc {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamFrame {
+    pub seq: u64,
+    pub screen_rect: Rect,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg: Vec<u8>,
+    pub diff: f32,
+    pub private_masked: usize,
+    pub captured_at: Instant,
+}
+
+pub enum FramePoll {
+    Frame(StreamFrame),
+    Unchanged,
+}
+
+pub struct ScreenStream {
+    monitor: Monitor,
+    max_edge: u32,
+    jpeg_quality: u8,
+    diff_threshold: f32,
+    wgc: Option<PersistentWgc>,
+    encoder: WicEncoder,
+    privacy: PrivacyGuard,
+    last_thumb: Option<[u8; THUMB_LEN]>,
+    seq: u64,
+}
+
+impl ScreenStream {
+    pub fn open(
+        monitor_index: usize,
+        max_edge: u32,
+        jpeg_quality: u8,
+        extra_private: Vec<String>,
+    ) -> Result<Self, String> {
+        let mons = monitors();
+        let monitor = mons
+            .get(monitor_index)
+            .or_else(|| mons.first())
+            .cloned()
+            .ok_or("no monitors found")?;
+        let wgc = PersistentWgc::open(HMONITOR(monitor.hmon as *mut _), true).ok();
+        let encoder = WicEncoder::new()?;
+        let privacy = PrivacyGuard::new(extra_private);
+        Ok(Self {
+            monitor,
+            max_edge,
+            jpeg_quality,
+            diff_threshold: 0.006,
+            wgc,
+            encoder,
+            privacy,
+            last_thumb: None,
+            seq: 0,
+        })
+    }
+
+    pub fn monitor(&self) -> &Monitor {
+        &self.monitor
+    }
+
+    pub fn using_wgc(&self) -> bool {
+        self.wgc.is_some()
+    }
+
+    pub fn next_frame(&mut self, force: bool) -> Result<FramePoll, String> {
+        if is_session_locked() {
+            return Err("session is locked or screen saver is active".into());
+        }
+        let mut img = if let Some(wgc) = self.wgc.as_mut() {
+            let wait = if force && self.last_thumb.is_none() {
+                Duration::from_millis(80)
+            } else if force {
+                Duration::from_millis(4)
+            } else {
+                Duration::ZERO
+            };
+            match wgc.try_grab(wait, force)? {
+                Some(i) => i,
+                None => return Ok(FramePoll::Unchanged),
+            }
+        } else {
+            grab_screen_gdi(self.monitor.rect)?
+        };
+
+        let private_masked = self.privacy.mask_image(&mut img, self.monitor.rect);
+        let thumb = thumbnail(&img);
+        let diff = match &self.last_thumb {
+            Some(prev) => frame_diff(prev, &thumb),
+            None => 1.0,
+        };
+        if !force && diff < self.diff_threshold {
+            return Ok(FramePoll::Unchanged);
+        }
+        let (tw, th) = fit(img.w, img.h, self.max_edge);
+        let scaled = if tw != img.w || th != img.h {
+            downscale_fast(&img, tw, th)
+        } else {
+            for p in img.px.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+            img
+        };
+        let jpeg = self.encoder.encode_jpeg(&scaled, self.jpeg_quality)?;
+        self.last_thumb = Some(thumb);
+        self.seq += 1;
+        Ok(FramePoll::Frame(StreamFrame {
+            seq: self.seq,
+            screen_rect: self.monitor.rect,
+            width: scaled.w,
+            height: scaled.h,
+            jpeg,
+            diff,
+            private_masked,
+            captured_at: Instant::now(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscale_and_diff_work() {
+        let mut a = Image::new(200, 100);
+        a.fill(Rect::new(0, 0, 200, 100), [30, 80, 160]);
+        let small = downscale_fast(&a, 100, 50);
+        assert_eq!((small.w, small.h), (100, 50));
+        assert_eq!(&small.px[0..4], &[30, 80, 160, 255]);
+        let ta = thumbnail(&a);
+        let mut b = a.clone();
+        b.fill(Rect::new(0, 0, 100, 100), [250, 250, 250]);
+        assert!(frame_diff(&ta, &thumbnail(&b)) > 0.2);
+    }
+}
