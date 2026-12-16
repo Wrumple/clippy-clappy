@@ -39,9 +39,10 @@ unsafe extern "system" fn edit_subclass_proc(
     l: LPARAM,
 ) -> LRESULT {
     let parent = unsafe { GetParent(hwnd) }.unwrap_or_default();
-    let ptr = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *mut ComposerState;
+    let ptr = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *const ComposerState;
     if !ptr.is_null() {
-        let st = unsafe { &mut *ptr };
+        // Shared immutable ref: SetWindowTextW / ShowWindow re-enter WndProc synchronously.
+        let st = unsafe { &*ptr };
         if msg == WM_KEYDOWN {
             let vk = w.0 as u16;
             if vk == VK_RETURN.0 {
@@ -125,13 +126,16 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
 
 pub struct FloatingComposer {
     hwnd_raw: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FloatingComposer {
     pub fn start(monitor: Rect, dpi_scale_pct: u32, tx: mpsc::Sender<String>) -> Self {
         let hwnd_raw = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let h2 = hwnd_raw.clone();
+        let s2 = shutdown.clone();
         let scale = (dpi_scale_pct as f32 / 100.0).clamp(1.0, 3.0);
 
         let thread = std::thread::Builder::new()
@@ -246,14 +250,18 @@ impl FloatingComposer {
                         HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
                         u32::from(VK_SPACE.0),
                     );
-                    h2.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+                    h2.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
+                    if s2.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = DestroyWindow(hwnd);
+                    }
 
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
 
+                    h2.store(0, std::sync::atomic::Ordering::SeqCst);
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let boxed = Box::from_raw(ptr);
@@ -263,13 +271,19 @@ impl FloatingComposer {
             })
             .ok();
 
-        Self { hwnd_raw, thread }
+        Self {
+            hwnd_raw,
+            shutdown,
+            thread,
+        }
     }
 }
 
 impl Drop for FloatingComposer {
     fn drop(&mut self) {
-        let raw = self.hwnd_raw.load(std::sync::atomic::Ordering::Acquire);
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let raw = self.hwnd_raw.load(std::sync::atomic::Ordering::SeqCst);
         if raw != 0 {
             unsafe {
                 let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_CLOSE, WPARAM(0), LPARAM(0));

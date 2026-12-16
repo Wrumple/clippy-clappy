@@ -440,7 +440,8 @@ pub fn extract_fallback_tool_calls(text: &str) -> Vec<ToolCall> {
             }
         }
         let Some(j) = end else {
-            break;
+            i += 1;
+            continue;
         };
         let slice = &text[i..=j];
         if let Ok(val) = serde_json::from_str::<Value>(slice)
@@ -500,6 +501,16 @@ mod tests {
     fn ignores_non_tool_json() {
         let s = r#"Here is data: {"hello": "world", "nested": {"x": 1}}"#;
         assert!(extract_fallback_tool_calls(s).is_empty());
+    }
+
+    #[test]
+    fn extracts_tool_call_after_unbalanced_brace() {
+        let s = r#"Note {unclosed brace in prose before call:
+{"tool": "done", "args": {"summary": "Recovered"}}"#;
+        let calls = extract_fallback_tool_calls(s);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "done");
+        assert_eq!(calls[0].args["summary"], "Recovered");
     }
 
     #[test]

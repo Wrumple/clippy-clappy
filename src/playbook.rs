@@ -112,7 +112,23 @@ pub fn record_success(prompt: &str, steps: &[String]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, Value::Array(payload).to_string());
+    // Reject symlink/reparse point at target path and write atomically via sibling temp file.
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let json_bytes = Value::Array(payload).to_string();
+    if std::fs::write(&tmp, json_bytes).is_ok()
+        && std::fs::rename(&tmp, &path).is_err()
+    {
+        // Windows rename fails if destination already exists: fall back cleanly to remove+rename.
+        let _ = std::fs::remove_file(&path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 #[cfg(test)]

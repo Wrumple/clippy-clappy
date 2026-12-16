@@ -26,7 +26,8 @@ use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    IStream, STATFLAG_NONAME, STATSTG,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Variant::VARIANT;
@@ -55,6 +56,26 @@ pub fn process_setup() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+/// RAII COM MTA guard for worker threads that call UIA or WinRT OCR.
+pub struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    pub fn enter() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
     }
 }
 
@@ -253,6 +274,9 @@ pub fn frame_diff(a: &[u8; THUMB_LEN], b: &[u8; THUMB_LEN]) -> f32 {
 
 /// Fast pure-Rust 2x2-supersampled BGRA downscale (~2-4 ms on 2880x1800 -> 1024x640).
 pub fn downscale_fast(img: &Image, dw: u32, dh: u32) -> Image {
+    if img.w == 0 || img.h == 0 || dw == 0 || dh == 0 {
+        return Image::new(dw.max(1), dh.max(1));
+    }
     if dw == img.w && dh == img.h {
         return img.clone();
     }
@@ -378,7 +402,13 @@ impl WicEncoder {
             frame.Commit().map_err(|e| e.message())?;
             enc.Commit().map_err(|e| e.message())?;
             let hg = GetHGlobalFromStream(&stream).map_err(|e| e.message())?;
-            let sz = GlobalSize(hg);
+            let alloc_sz = GlobalSize(hg);
+            let mut stat = STATSTG::default();
+            let sz = if stream.Stat(&mut stat, STATFLAG_NONAME).is_ok() {
+                (stat.cbSize as usize).min(alloc_sz)
+            } else {
+                alloc_sz
+            };
             let p = GlobalLock(hg) as *const u8;
             if p.is_null() {
                 return Err("WIC stream unreadable".into());
@@ -498,7 +528,6 @@ struct PersistentWgc {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
-    last_image: Option<Image>,
 }
 
 impl PersistentWgc {
@@ -551,12 +580,11 @@ impl PersistentWgc {
                 pool,
                 session,
                 staging: None,
-                last_image: None,
             })
         }
     }
 
-    fn try_grab(&mut self, wait: Duration, allow_cached: bool) -> Result<Option<Image>, String> {
+    fn try_grab(&mut self, wait: Duration) -> Result<Option<Image>, String> {
         let mut newest = None;
         while let Ok(f) = self.pool.TryGetNextFrame() {
             newest = Some(f);
@@ -572,11 +600,6 @@ impl PersistentWgc {
             }
         }
         let Some(frame) = newest else {
-            if allow_cached
-                && let Some(prev) = &self.last_image
-            {
-                return Ok(Some(prev.clone()));
-            }
             return Ok(None);
         };
         unsafe {
@@ -627,7 +650,6 @@ impl PersistentWgc {
                 );
             }
             self.context.Unmap(staging, 0);
-            self.last_image = Some(img.clone());
             Ok(Some(img))
         }
     }
@@ -720,8 +742,17 @@ impl ScreenStream {
             } else {
                 Duration::ZERO
             };
-            match wgc.try_grab(wait, force)? {
+            match wgc.try_grab(wait)? {
                 Some(i) => i,
+                None if force => {
+                    // C3 + M1 fix: never return stale unmasked WGC pixels; reuse already-masked
+                    // frame if available, or fall back to fresh GDI capture (which gets masked below).
+                    if let Some(prev_masked) = &self.last_masked {
+                        prev_masked.clone()
+                    } else {
+                        grab_screen_gdi(self.monitor.rect)?
+                    }
+                }
                 None => return Ok(FramePoll::Unchanged),
             }
         } else {

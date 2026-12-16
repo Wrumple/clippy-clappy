@@ -173,6 +173,12 @@ pub fn resolve_window(query: &str, extra_private: &[String]) -> Option<WinInfo> 
     if q.is_empty() || q == "foreground" {
         let fg = unsafe { GetForegroundWindow() };
         if !fg.0.is_null() {
+            // H1 fix: if the real foreground window is private, return None instead of leaking
+            // to an occluded window underneath it.
+            let mut pg = PrivacyGuard::new(extra_private.to_vec());
+            if pg.is_hwnd_private(fg) {
+                return None;
+            }
             let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
             let raw = if root.0.is_null() { fg.0 as isize } else { root.0 as isize };
             if let Some(w) = wins.iter().find(|w| w.hwnd == raw) {
@@ -239,7 +245,7 @@ pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiEleme
                 break;
             }
             let Ok(el) = arr.GetElement(i) else { continue };
-            if el.CurrentIsPassword().unwrap_or(BOOL(0)).as_bool() {
+            if el.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
                 continue;
             }
             if el.CurrentIsOffscreen().unwrap_or(BOOL(0)).as_bool() {
@@ -293,7 +299,9 @@ pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiEleme
     out
 }
 
-/// Read visible label at physical screen point `(x, y)` (for spend/destructive confirmation checks).
+/// Read visible label at physical screen point `(x, y)` (for spend/destructive confirmation checks),
+/// walking up up to 4 UIA control ancestors so clicks on child `<span>`/`<svg>` inside a button
+/// still see the enclosing button's label.
 pub fn label_at_point(x: i32, y: i32) -> Option<String> {
     unsafe {
         let uia: IUIAutomation =
@@ -301,8 +309,45 @@ pub fn label_at_point(x: i32, y: i32) -> Option<String> {
         if let Ok(u3) = uia.cast::<IUIAutomation3>() {
             let _ = u3.SetAutoSetFocus(false);
         }
-        let el = uia.ElementFromPoint(POINT { x, y }).ok()?;
-        if el.CurrentIsPassword().unwrap_or(BOOL(0)).as_bool() {
+        let mut el = uia.ElementFromPoint(POINT { x, y }).ok()?;
+        let walker = uia.ControlViewWalker().ok();
+        let mut first_nonempty: Option<String> = None;
+        for _ in 0..5 {
+            if el.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
+                return None;
+            }
+            if let Ok(name) = el.CurrentName() {
+                let t = name.to_string();
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    if crate::gate::requires_confirmation(trimmed) {
+                        return Some(trimmed.to_string());
+                    }
+                    if first_nonempty.is_none() {
+                        first_nonempty = Some(trimmed.to_string());
+                    }
+                }
+            }
+            let Some(w) = &walker else { break };
+            let Ok(parent) = w.GetParentElement(&el) else {
+                break;
+            };
+            el = parent;
+        }
+        first_nonempty
+    }
+}
+
+/// Read the currently keyboard-focused UIA control's label (for gating Enter/Space presses).
+pub fn focused_label() -> Option<String> {
+    unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(u3) = uia.cast::<IUIAutomation3>() {
+            let _ = u3.SetAutoSetFocus(false);
+        }
+        let el = uia.GetFocusedElement().ok()?;
+        if el.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
             return None;
         }
         let name = el.CurrentName().ok()?.to_string();
@@ -380,6 +425,9 @@ pub fn read_ocr_elements(
         }
         let cx = origin.0 + ((l + r) * 0.5).round() as i32;
         let cy = origin.1 + ((t + b) * 0.5).round() as i32;
+        if !monitor.contains(cx, cy) {
+            continue;
+        }
         let (nx, ny) = norm_xy(cx, cy, monitor);
         out.push(UiElement {
             name: trimmed.to_string(),
@@ -534,7 +582,7 @@ where
         let mut exact: Option<(IUIAutomationElement, String, i32, i32)> = None;
         for i in 0..len {
             let Ok(el) = arr.GetElement(i) else { continue };
-            if el.CurrentIsPassword().unwrap_or(BOOL(0)).as_bool() {
+            if el.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
                 continue;
             }
             if el.CurrentIsOffscreen().unwrap_or(BOOL(0)).as_bool() {
@@ -569,6 +617,9 @@ where
         let Some((el, matched, cx, cy)) = exact.or(partial) else {
             return Ok(None);
         };
+        let mut priv_guard = PrivacyGuard::new(extra_private.to_vec());
+        priv_guard.check_foreground()?;
+        priv_guard.check_point(cx, cy)?;
         let Ok(pat_unk) = el.GetCurrentPattern(UIA_InvokePatternId) else {
             return Ok(None);
         };
@@ -576,6 +627,9 @@ where
             return Ok(None);
         };
         confirm(&matched, &w.title)?;
+        // Post-modal TOCTOU re-validation before firing Invoke().
+        priv_guard.check_foreground()?;
+        priv_guard.check_point(cx, cy)?;
         if inv.Invoke().is_ok() {
             return Ok(Some((cx, cy, matched)));
         }
@@ -635,6 +689,11 @@ pub fn magnetic_snap(
     monitor: Rect,
     extra_private: &[String],
 ) -> Option<(i32, i32, String)> {
+    // H2 fix: never query or leak UIA names from private/password-manager windows.
+    let mut priv_guard = PrivacyGuard::new(extra_private.to_vec());
+    if priv_guard.check_point(px, py).is_err() {
+        return None;
+    }
     unsafe {
         let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
         else {
@@ -644,7 +703,11 @@ pub fn magnetic_snap(
             let _ = u3.SetAutoSetFocus(false);
         }
         if let Ok(el) = uia.ElementFromPoint(POINT { x: px, y: py })
-            && !el.CurrentIsPassword().unwrap_or(BOOL(0)).as_bool()
+            && !el.CurrentIsPassword().map_or(true, |b| b.as_bool())
+            && !el
+                .CurrentProcessId()
+                .ok()
+                .is_some_and(|pid| pid > 0 && priv_guard.is_pid_private(pid as u32))
             && let Ok(ctype) = el.CurrentControlType()
         {
             let interactive = matches!(

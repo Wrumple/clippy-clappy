@@ -1,13 +1,14 @@
-//! Safety confirmation gate for high-stakes / spending / irreversible buttons.
+//! Safety confirmation gate for high-stakes / spending / irreversible buttons & unapproved apps.
 //!
-//! Catches spending/payment/checkout buttons across multiple languages (including Cyrillic/Greek
-//! look-alike character folding) and asks the user in a topmost, non-activating Win32 prompt
-//! (700 ms arm delay, No by default, auto-declines on lock or fullscreen game).
+//! Catches spending/payment/checkout/delete buttons across multiple languages (stripping zero-width
+//! and combining characters, folding fullwidth/accented/Cyrillic/Greek look-alikes) and asks the
+//! user in a topmost Win32 prompt (400 ms anti-accidental-click delay, No by default, auto-declines
+//! on lock or fullscreen game).
 
 use crate::takeover::TakeoverHandle;
 use std::time::{Duration, Instant};
 
-const SPEND_PREFIXES: &[&str] = &[
+const SPEND_PHRASES: &[&str] = &[
     "place your order",
     "place order",
     "buy now",
@@ -45,24 +46,62 @@ const SPEND_PREFIXES: &[&str] = &[
 ];
 
 const SPEND_EXACT: &[&str] = &["pay", "buy", "purchase", "donate", "order", "bid"];
+const SPEND_AMOUNT_VERBS: &[&str] = &["pay", "buy", "purchase", "donate", "send", "bid"];
+
+fn is_invisible_or_combining(ch: char) -> bool {
+    let u = ch as u32;
+    matches!(
+        u,
+        0x00AD // soft hyphen
+        | 0x034F // combining grapheme joiner
+        | 0x061C // arabic letter mark
+        | 0x180E
+        | 0x200B..=0x200F // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        | 0x202A..=0x202E // bidi overrides
+        | 0x2060..=0x206F // word joiner, invisible operators
+        | 0xFE00..=0xFE0F // variation selectors
+        | 0xFEFF // BOM / ZWNBSP
+        | 0x0300..=0x036F // combining diacritical marks
+    )
+}
+
+fn fold_char(ch: char) -> char {
+    // Fullwidth ASCII letters/digits (`Ａ-Ｚ`, `ａ-ｚ`, `０-９`).
+    let u = ch as u32;
+    if (0xFF10..=0xFF19).contains(&u) {
+        return char::from_u32(u - 0xFF10 + '0' as u32).unwrap_or(ch);
+    }
+    if (0xFF21..=0xFF3A).contains(&u) {
+        return char::from_u32(u - 0xFF21 + 'a' as u32).unwrap_or(ch);
+    }
+    if (0xFF41..=0xFF5A).contains(&u) {
+        return char::from_u32(u - 0xFF41 + 'a' as u32).unwrap_or(ch);
+    }
+    match ch {
+        // Cyrillic & Greek look-alikes + common Latin diacritics
+        'а' | 'А' | 'α' | 'Α' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+        'е' | 'Е' | 'ε' | 'Ε' | 'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+        'о' | 'О' | 'ο' | 'Ο' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'с' | 'С' | 'ç' | 'Ç' => 'c',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        'у' | 'У' | 'ý' | 'ÿ' | 'Ý' => 'y',
+        'і' | 'І' | 'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+        'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+        'ñ' | 'Ñ' => 'n',
+        '&' => ' ',
+        other => other.to_ascii_lowercase(),
+    }
+}
 
 fn normalize_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = true;
     for ch in raw.chars() {
-        // Fold common Cyrillic/Greek look-alikes to Latin.
-        let folded = match ch {
-            'а' | 'А' | 'α' | 'Α' => 'a',
-            'е' | 'Е' | 'ε' | 'Ε' => 'e',
-            'о' | 'О' | 'ο' | 'Ο' => 'o',
-            'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
-            'с' | 'С' => 'c',
-            'х' | 'Х' | 'χ' | 'Χ' => 'x',
-            'у' | 'У' => 'y',
-            'і' | 'І' => 'i',
-            '&' => ' ',
-            other => other.to_ascii_lowercase(),
-        };
+        if ch == '\0' || is_invisible_or_combining(ch) {
+            continue;
+        }
+        let folded = fold_char(ch);
         if folded.is_ascii_alphanumeric() {
             out.push(folded);
             prev_space = false;
@@ -74,6 +113,29 @@ fn normalize_label(raw: &str) -> String {
     out.trim().to_string()
 }
 
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    if haystack == phrase {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let pb = phrase.as_bytes();
+    if pb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || hb[idx - 1] == b' ';
+        let end = idx + pb.len();
+        let right_ok = end == hb.len() || hb[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Returns true if a control's visible label represents a spending or irreversible destructive press.
 pub fn requires_confirmation(label: &str) -> bool {
     let n = normalize_label(label);
@@ -83,9 +145,19 @@ pub fn requires_confirmation(label: &str) -> bool {
     if SPEND_EXACT.contains(&n.as_str()) {
         return true;
     }
-    SPEND_PREFIXES
-        .iter()
-        .any(|p| n == *p || n.starts_with(&format!("{p} ")))
+    if SPEND_PHRASES.iter().any(|p| contains_word_phrase(&n, p)) {
+        return true;
+    }
+    // Catch `"Pay $50"`, `"Buy $19.99"`, `"Donate 10 USD"`, `"Pay €20"` anywhere in the label.
+    let words: Vec<&str> = n.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if SPEND_AMOUNT_VERBS.contains(&pair[0])
+            && pair[1].chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Ask the user in a native Win32 Yes/No dialog (temporarily disarming mouse takeover while they
@@ -98,13 +170,31 @@ pub fn confirm_high_stakes(
     if !requires_confirmation(label) {
         return Ok(());
     }
+    prompt_user_confirm("press", label, window_title, takeover)
+}
+
+/// Always prompt the user before launching an unallowlisted executable or shell target.
+pub fn confirm_untrusted_launch(target: &str, takeover: &TakeoverHandle) -> Result<(), String> {
+    prompt_user_confirm("launch", target, "Windows Shell", takeover)
+}
+
+fn prompt_user_confirm(
+    verb: &str,
+    subject: &str,
+    context: &str,
+    takeover: &TakeoverHandle,
+) -> Result<(), String> {
     if crate::capture::is_session_locked() || crate::capture::is_fullscreen_game() {
-        return Err(format!("refused high-stakes action {label:?} while locked/in game"));
+        return Err(format!(
+            "refused high-stakes {verb} {subject:?} while locked/in game"
+        ));
     }
+    let clean_sub: String = subject.chars().filter(|&c| c != '\0').take(160).collect();
+    let clean_ctx: String = context.chars().filter(|&c| c != '\0').take(120).collect();
     takeover.set_armed(false);
     let shown_at = Instant::now();
     let msg: Vec<u16> = format!(
-        "Clippy Clappy wants to press:\n\n\"{label}\"\n\nin: {window_title}\n\nAllow this action?\0"
+        "Clippy Clappy wants to {verb}:\n\n\"{clean_sub}\"\n\nin: {clean_ctx}\n\nAllow this action?\0"
     )
     .encode_utf16()
     .collect();
@@ -123,11 +213,17 @@ pub fn confirm_high_stakes(
     };
     let elapsed = shown_at.elapsed();
     takeover.set_armed(true);
-    // Reject accidental instant keypresses (< 400 ms).
+    // Reject accidental instant keypresses (< 400 ms) or killed/locked post-modal states.
+    if takeover.is_killed()
+        || crate::capture::is_session_locked()
+        || crate::capture::is_fullscreen_game()
+    {
+        return Err(format!("aborted high-stakes {verb} {clean_sub:?}"));
+    }
     if ans == IDYES && elapsed >= Duration::from_millis(400) {
         Ok(())
     } else {
-        Err(format!("user declined high-stakes action {label:?}"))
+        Err(format!("user declined high-stakes {verb} {clean_sub:?}"))
     }
 }
 
@@ -140,7 +236,15 @@ mod tests {
         assert!(requires_confirmation("Place your order"));
         assert!(requires_confirmation("Buy Now ($24.99)"));
         assert!(requires_confirmation("Раy")); // Cyrillic Р and а
-        assert!(requires_confirmation("Permanently Delete"));
+        assert!(requires_confirmation("P\u{200B}ay")); // Zero-width space
+        assert!(requires_confirmation("P\u{00AD}ay")); // Soft hyphen
+        assert!(requires_confirmation("Pa\u{0301}y")); // Combining acute accent
+        assert!(requires_confirmation("Pây")); // Precomposed accent
+        assert!(requires_confirmation("Ｂｕｙ Ｎｏｗ")); // Fullwidth
+        assert!(requires_confirmation("Pay $50"));
+        assert!(requires_confirmation("Buy $19.99"));
+        assert!(requires_confirmation("1-Click Buy Now"));
+        assert!(requires_confirmation("Yes, Permanently Delete"));
         assert!(!requires_confirmation("Add to Cart"));
         assert!(!requires_confirmation("Payment methods"));
         assert!(!requires_confirmation("Search"));

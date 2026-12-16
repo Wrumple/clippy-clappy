@@ -16,6 +16,14 @@ pub struct AnthropicSession {
     resolved: ResolvedBackend,
     client: HttpClient,
     messages: Vec<Value>,
+    pending_feedback: Vec<String>,
+}
+
+fn is_tool_result_user_msg(msg: &Value) -> bool {
+    msg["role"].as_str() == Some("user")
+        && msg["content"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("tool_result")))
 }
 
 impl AnthropicSession {
@@ -24,6 +32,20 @@ impl AnthropicSession {
             resolved,
             client: HttpClient::new(local_only),
             messages: Vec::new(),
+            pending_feedback: Vec::new(),
+        }
+    }
+
+    fn close_dangling_tool_use(&mut self) {
+        if let Some(last) = self.messages.last_mut()
+            && last["role"].as_str() == Some("assistant")
+            && let Some(blocks) = last.get_mut("content").and_then(Value::as_array_mut)
+            && blocks.iter().any(|b| b["type"].as_str() == Some("tool_use"))
+        {
+            blocks.retain(|b| b["type"].as_str() != Some("tool_use"));
+            if blocks.is_empty() {
+                self.messages.pop();
+            }
         }
     }
 
@@ -47,12 +69,10 @@ impl AnthropicSession {
         if self.messages.len() > MAX_HISTORY_MSGS {
             let drop_n = self.messages.len() - MAX_HISTORY_MSGS;
             self.messages.drain(..drop_n);
-            // Anthropic requires conversation to start with a user message.
-            while self
-                .messages
-                .first()
-                .is_some_and(|m| m["role"].as_str() != Some("user"))
-            {
+            // Anthropic requires conversation to start with a non-tool_result user message.
+            while self.messages.first().is_some_and(|m| {
+                m["role"].as_str() != Some("user") || is_tool_result_user_msg(m)
+            }) {
                 self.messages.remove(0);
             }
         }
@@ -71,13 +91,26 @@ impl VisionModelSession for AnthropicSession {
         tool_results: &[ToolResultMsg],
         on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String> {
+        let saved_messages = self.messages.clone();
+
+        if user_text.is_some() && tool_results.is_empty() {
+            self.close_dangling_tool_use();
+        }
+
         let mut content: Vec<Value> = Vec::new();
         for tr in tool_results {
-            content.push(json!({
-                "type": "tool_result",
-                "tool_use_id": tr.id,
-                "content": tr.output.to_string(),
-            }));
+            if tr.id.starts_with("fallback-") {
+                content.push(json!({
+                    "type": "text",
+                    "text": format!("Tool `{}` result: {}", tr.name, tr.output),
+                }));
+            } else {
+                content.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": tr.id,
+                    "content": tr.output.to_string(),
+                }));
+            }
         }
         if let Some(f) = frame {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&f.jpeg);
@@ -93,6 +126,13 @@ impl VisionModelSession for AnthropicSession {
         let mut txt = String::new();
         if let Some(t) = user_text {
             txt.push_str(t);
+        }
+        if !self.pending_feedback.is_empty() {
+            if !txt.is_empty() {
+                txt.push_str("\n\n");
+            }
+            txt.push_str("Note: ");
+            txt.push_str(&self.pending_feedback.join("\n"));
         }
         if let Some(f) = frame {
             if !txt.is_empty() {
@@ -112,7 +152,14 @@ impl VisionModelSession for AnthropicSession {
             content.push(json!({"type": "text", "text": txt}));
         }
         if !content.is_empty() {
-            self.messages.push(json!({"role": "user", "content": content}));
+            if let Some(last) = self.messages.last_mut()
+                && last["role"].as_str() == Some("user")
+                && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+            {
+                arr.extend(content);
+            } else {
+                self.messages.push(json!({"role": "user", "content": content}));
+            }
         }
 
         self.strip_older_images();
@@ -130,25 +177,34 @@ impl VisionModelSession for AnthropicSession {
             "messages": self.messages,
         });
 
-        let api_key = self
-            .resolved
-            .api_key
-            .as_deref()
-            .ok_or("ANTHROPIC_API_KEY missing")?;
+        let api_key = match self.resolved.api_key.as_deref() {
+            Some(k) => k,
+            None => {
+                self.messages = saved_messages;
+                return Err("ANTHROPIC_API_KEY missing".into());
+            }
+        };
         let headers = [
             ("x-api-key", api_key),
             ("anthropic-version", "2023-06-01"),
         ];
 
         let t0 = Instant::now();
-        let (status, raw) = self.client.post_json(
+        let (status, raw) = match self.client.post_json(
             &self.resolved.endpoint,
             &headers,
             &body.to_string(),
             Duration::from_secs(45),
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                self.messages = saved_messages;
+                return Err(e);
+            }
+        };
         let latency_ms = t0.elapsed().as_millis();
         if !(200..300).contains(&status) {
+            self.messages = saved_messages;
             return Err(format!(
                 "HTTP {status} from {}: {}",
                 self.resolved.label,
@@ -156,8 +212,13 @@ impl VisionModelSession for AnthropicSession {
             ));
         }
 
-        let parsed: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("bad JSON from Anthropic: {e}"))?;
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.messages = saved_messages;
+                return Err(format!("bad JSON from Anthropic: {e}"));
+            }
+        };
         let blocks = parsed["content"].as_array().cloned().unwrap_or_default();
 
         let mut text_parts = Vec::new();
@@ -189,6 +250,7 @@ impl VisionModelSession for AnthropicSession {
             tool_calls = extract_fallback_tool_calls(&text);
         }
 
+        self.pending_feedback.clear();
         self.messages
             .push(json!({"role": "assistant", "content": blocks}));
 
@@ -197,5 +259,45 @@ impl VisionModelSession for AnthropicSession {
             tool_calls,
             latency_ms,
         })
+    }
+
+    fn push_feedback(&mut self, note: &str) {
+        if !note.trim().is_empty() {
+            self.pending_feedback.push(note.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_skips_orphaned_tool_result_and_closes_dangling_tool_use() {
+        let mut s = AnthropicSession::new(
+            ResolvedBackend {
+                kind: crate::config::BackendKind::Anthropic,
+                label: "Claude (test)".into(),
+                endpoint: "https://api.anthropic.com/v1/messages".into(),
+                model: "claude-test".into(),
+                api_key: Some("sk-ant".into()),
+                is_local: false,
+            },
+            false,
+        );
+        for i in 0..15 {
+            s.messages.push(json!({"role": "user", "content": [{"type": "text", "text": format!("u{i}")}]}));
+            s.messages.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("t{i}"), "name": "run_actions", "input": {}}]}));
+            s.messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t{i}"), "content": "{}"}]}));
+            s.messages.push(json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}));
+        }
+        s.strip_older_images();
+        assert!(!s.messages.is_empty());
+        assert_eq!(s.messages[0]["role"], "user");
+        assert!(!is_tool_result_user_msg(&s.messages[0]));
+
+        s.messages.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tu-done", "name": "done", "input": {}}]}));
+        s.close_dangling_tool_use();
+        assert_eq!(s.messages.last().unwrap()["content"][0]["type"], "text");
     }
 }

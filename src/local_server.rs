@@ -2,10 +2,18 @@
 //! Intel / NVIDIA Vulkan GPU offload, Flash Attention, prompt KV-cache reuse).
 
 use crate::transport::HttpClient;
+use std::net::{SocketAddr, TcpStream};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const DEFAULT_LOCAL_PORT: u16 = 8080;
@@ -22,16 +30,14 @@ fn app_data_root() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ClippyClappy"))
 }
 
-/// Locate installed `llama-server.exe` and the best local GGUF + `mmproj` pair on disk.
+/// Locate installed `llama-server.exe` strictly under `%LOCALAPPDATA%\ClippyClappy\llama\`
+/// (never falls back to untrusted CWD!) and the best local GGUF + `mmproj` pair on disk.
 pub fn find_installed_assets() -> Option<LocalModelAssets> {
     let root = app_data_root()?;
-    let llama_dir = root.join("llama");
-    let server_exe = [
-        llama_dir.join("llama-server.exe"),
-        PathBuf::from("llama-server.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())?;
+    let server_exe = root.join("llama").join("llama-server.exe");
+    if !server_exe.is_file() {
+        return None;
+    }
 
     let model_dir = root.join("models");
     let entries: Vec<PathBuf> = std::fs::read_dir(&model_dir)
@@ -133,10 +139,41 @@ pub fn health_ok(port: u16) -> bool {
     matches!(client.get(&url, &[], Duration::from_millis(300)), Ok((200, _)))
 }
 
-/// RAII handle for a managed `llama-server.exe` child process.
-/// Automatically stops the child on Drop unless `detach()` is called.
+fn port_in_use(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+fn create_kill_on_close_job(child: &Child) -> Option<HANDLE> {
+    unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        let proc_h = HANDLE(child.as_raw_handle());
+        if AssignProcessToJobObject(job, proc_h).is_err() {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        Some(job)
+    }
+}
+
+/// RAII handle for a managed `llama-server.exe` child process backed by a Win32 Job Object
+/// (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` prevents leaked VRAM servers even on Ctrl+C / abort).
 pub struct ManagedLlamaServer {
     child: Option<Child>,
+    job: Option<HANDLE>,
     pub port: u16,
     pub endpoint: String,
     pub model_name: String,
@@ -144,6 +181,29 @@ pub struct ManagedLlamaServer {
 
 impl ManagedLlamaServer {
     pub fn start(assets: &LocalModelAssets, port: u16, ctx_size: u32) -> Result<Self, String> {
+        if port_in_use(port) {
+            return Err(format!(
+                "port 127.0.0.1:{port} is already in use by another process"
+            ));
+        }
+        Self::start_inner(assets, port, ctx_size, true)
+    }
+
+    pub fn start_detached(assets: &LocalModelAssets, port: u16, ctx_size: u32) -> Result<Self, String> {
+        if port_in_use(port) {
+            return Err(format!(
+                "port 127.0.0.1:{port} is already in use by another process"
+            ));
+        }
+        Self::start_inner(assets, port, ctx_size, false)
+    }
+
+    fn start_inner(
+        assets: &LocalModelAssets,
+        port: u16,
+        ctx_size: u32,
+        bind_job: bool,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(&assets.server_exe);
         let threads = (std::thread::available_parallelism()
             .map(|n| n.get())
@@ -207,10 +267,20 @@ impl ManagedLlamaServer {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
+        let job = if bind_job {
+            create_kill_on_close_job(&child)
+        } else {
+            None
+        };
 
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
+                if let Some(j) = job {
+                    unsafe {
+                        let _ = CloseHandle(j);
+                    }
+                }
                 let tail = std::fs::read_to_string(&log_path)
                     .unwrap_or_default()
                     .lines()
@@ -228,6 +298,7 @@ impl ManagedLlamaServer {
             if health_ok(port) {
                 return Ok(Self {
                     child: Some(child),
+                    job,
                     port,
                     endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
                     model_name: assets.model_name.clone(),
@@ -236,11 +307,23 @@ impl ManagedLlamaServer {
             std::thread::sleep(Duration::from_millis(120));
         }
         let _ = child.kill();
+        let _ = child.wait();
+        if let Some(j) = job {
+            unsafe {
+                let _ = CloseHandle(j);
+            }
+        }
         Err("timed out waiting for local llama-server /health".into())
     }
 
     pub fn detach(mut self) {
         self.child = None;
+        // Intentionally only safe when spawned via start_detached (job == None).
+        if let Some(j) = self.job.take() {
+            unsafe {
+                let _ = CloseHandle(j);
+            }
+        }
     }
 }
 
@@ -249,6 +332,11 @@ impl Drop for ManagedLlamaServer {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if let Some(j) = self.job.take() {
+            unsafe {
+                let _ = CloseHandle(j);
+            }
         }
     }
 }

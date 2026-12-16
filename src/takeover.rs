@@ -18,7 +18,9 @@ pub struct TakeoverState {
     pub reason: Option<String>,
     pub mouse_accum: i32,
     pub last_mouse_at: Option<Instant>,
+    pub last_abs_mouse: Option<(i32, i32)>,
     pub last_esc_at: Option<Instant>,
+    pub esc_held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,12 +65,34 @@ impl TakeoverState {
         TakeoverEvent::Paused(r)
     }
 
+    pub fn on_real_abs_mouse_move(&mut self, ax: i32, ay: i32, now: Instant) -> TakeoverEvent {
+        let prev = self.last_abs_mouse.replace((ax, ay));
+        let Some((px, py)) = prev else {
+            return TakeoverEvent::None;
+        };
+        // Absolute Raw Input coordinates span 0..65535; scale roughly to screen pixels (~1/32).
+        let dx = (ax - px) / 32;
+        let dy = (ay - py) / 32;
+        self.on_real_mouse_move(dx, dy, now)
+    }
+
+    pub fn on_real_key_up(&mut self, vk: u16) {
+        if vk == 0x1B {
+            self.esc_held = false;
+        }
+    }
+
     pub fn on_real_key_down(&mut self, vk: u16, now: Instant) -> TakeoverEvent {
         const VK_ESCAPE: u16 = 0x1B;
         if self.killed {
             return TakeoverEvent::None;
         }
         if vk == VK_ESCAPE {
+            // Ignore OS key auto-repeat while Esc is still physically held down.
+            if self.esc_held {
+                return TakeoverEvent::None;
+            }
+            self.esc_held = true;
             if let Some(prev) = self.last_esc_at
                 && now.saturating_duration_since(prev) <= DOUBLE_ESC_WINDOW
             {
@@ -288,7 +312,7 @@ fn run_raw_input_loop(
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-        RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::PCWSTR;
@@ -337,6 +361,7 @@ fn run_raw_input_loop(
     fn handle_hardware_input(shared: &Shared, ri: &RAWINPUT) {
         const RI_KEY_BREAK: u16 = 1;
         const VK_ESCAPE: u16 = 0x1B;
+        const MOUSE_MOVE_ABSOLUTE_FLAG: u16 = 0x0001;
         const BUTTON_DOWN_MASK: u16 = 0x0001 | 0x0004 | 0x0010;
         let now = Instant::now();
         let armed = shared.armed.load(Ordering::Acquire);
@@ -346,12 +371,15 @@ fn run_raw_input_loop(
             };
             let ev = if ri.header.dwType == RIM_TYPEMOUSE.0 {
                 if !armed {
+                    st.last_abs_mouse = None;
                     TakeoverEvent::None
                 } else {
                     let m = unsafe { &ri.data.mouse };
                     let btn = unsafe { m.Anonymous.Anonymous.usButtonFlags };
                     if (btn & BUTTON_DOWN_MASK) != 0 {
                         st.on_real_mouse_button()
+                    } else if (m.usFlags.0 & MOUSE_MOVE_ABSOLUTE_FLAG) != 0 {
+                        st.on_real_abs_mouse_move(m.lLastX, m.lLastY, now)
                     } else if m.lLastX != 0 || m.lLastY != 0 {
                         st.on_real_mouse_move(m.lLastX, m.lLastY, now)
                     } else {
@@ -362,9 +390,13 @@ fn run_raw_input_loop(
                 let kb = unsafe { &ri.data.keyboard };
                 let is_up = (kb.Flags & RI_KEY_BREAK) != 0;
                 if is_up {
+                    st.on_real_key_up(kb.VKey);
                     TakeoverEvent::None
                 } else if kb.VKey == VK_ESCAPE {
-                    if !armed {
+                    if st.killed || st.esc_held {
+                        TakeoverEvent::None
+                    } else if !armed {
+                        st.esc_held = true;
                         if let Some(prev) = st.last_esc_at
                             && now.saturating_duration_since(prev) <= DOUBLE_ESC_WINDOW
                         {
@@ -443,10 +475,25 @@ fn run_raw_input_loop(
         let _ = ready.send(Ok(()));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let remove = [
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            },
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            },
+        ];
+        let _ = RegisterRawInputDevices(&remove, size_of::<RAWINPUTDEVICE>() as u32);
         hwnd_slot.store(0, Ordering::Release);
     }
     CTX.with(|c| *c.borrow_mut() = None);
@@ -468,10 +515,25 @@ mod tests {
         s.resume();
         assert!(!s.paused);
         let _ = s.on_real_key_down(0x1B, t0 + Duration::from_millis(100));
+        // Auto-repeat while still held must NOT kill.
+        assert_eq!(
+            s.on_real_key_down(0x1B, t0 + Duration::from_millis(200)),
+            TakeoverEvent::None
+        );
+        assert!(!s.killed);
+        s.on_real_key_up(0x1B);
         assert!(matches!(
             s.on_real_key_down(0x1B, t0 + Duration::from_millis(300)),
             TakeoverEvent::Killed(_)
         ));
+
+        // Absolute mouse first sample must not trigger false pause.
+        let mut s2 = TakeoverState::default();
+        assert_eq!(
+            s2.on_real_abs_mouse_move(32000, 32000, t0),
+            TakeoverEvent::None
+        );
+        assert!(!s2.paused);
         s.resume();
         assert!(s.killed);
     }

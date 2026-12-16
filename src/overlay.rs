@@ -420,6 +420,10 @@ impl LayeredWin {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let dc = CreateCompatibleDC(None);
+            if dc.0.is_null() {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
             Some(Self {
                 hwnd,
                 dc,
@@ -442,6 +446,11 @@ impl LayeredWin {
                 if !self.bmp.0.is_null() {
                     SelectObject(self.dc, self.old);
                     let _ = DeleteObject(self.bmp.into());
+                    self.bmp = HBITMAP::default();
+                    self.old = HGDIOBJ::default();
+                    self.bits = std::ptr::null_mut();
+                    self.w = 0;
+                    self.h = 0;
                 }
                 let bmi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
@@ -458,6 +467,10 @@ impl LayeredWin {
                 let mut bits = std::ptr::null_mut();
                 let bmp = CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
                     .ok()?;
+                if bits.is_null() {
+                    let _ = DeleteObject(bmp.into());
+                    return None;
+                }
                 self.old = SelectObject(self.dc, bmp.into());
                 self.bmp = bmp;
                 self.bits = bits.cast();
@@ -465,7 +478,8 @@ impl LayeredWin {
                 self.h = h;
             }
         }
-        Some(unsafe { std::slice::from_raw_parts_mut(self.bits, (w * h * 4) as usize) })
+        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        Some(unsafe { std::slice::from_raw_parts_mut(self.bits, len) })
     }
 
     fn present(&mut self, x: i32, y: i32) -> bool {

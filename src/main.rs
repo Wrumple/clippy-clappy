@@ -23,8 +23,8 @@ MODEL & NETWORK OPTIONS:
 
 SPEED & VISION OPTIONS:
   --speed <tier>       fastest (default) | default | deliberate
-  --max-edge <px>      Max frame edge sent to model (default: 1024)
-  --jpeg-quality <q>   JPEG quality 30..95 (default: 72)
+  --max-edge <px>      Max frame edge sent to model (default: 784)
+  --jpeg-quality <q>   JPEG quality 30..95 (default: 76)
   --monitor <idx>      Monitor index (default: 0)
   --no-ground          Disable automatic UIA/OCR clickable map alongside frames
   --no-reflex          Disable 0-ms local reflexes (send every command to the model)
@@ -69,8 +69,19 @@ fn main() -> ExitCode {
     let mut prompt_parts: Vec<String> = Vec::new();
 
     let mut i = 0usize;
+    let mut after_double_dash = false;
     while i < args.len() {
         let a = args[i].as_str();
+        if after_double_dash {
+            prompt_parts.push(a.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
         let next = |i: &mut usize, flag: &str| -> Result<String, String> {
             *i += 1;
             args.get(*i)

@@ -88,6 +88,69 @@ pub fn extract_action_hint(text: &str) -> String {
     before_tag.trim().lines().next().unwrap_or("").trim().to_string()
 }
 
+/// Convert occasional single-quoted Python-dict output from small 4B models into valid JSON
+/// without corrupting apostrophes inside double-quoted strings (`"don't"`) or escaped `\'`.
+fn repair_single_quoted_json(src: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Double,
+        Single,
+    }
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut mode = Quote::None;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        match mode {
+            Quote::None => match c {
+                '"' => {
+                    mode = Quote::Double;
+                    out.push('"');
+                }
+                '\'' => {
+                    mode = Quote::Single;
+                    out.push('"');
+                }
+                other => out.push(other),
+            },
+            Quote::Double => match c {
+                '\\' => {
+                    out.push('\\');
+                    if let Some(n) = chars.next() {
+                        out.push(n);
+                    }
+                }
+                '"' => {
+                    mode = Quote::None;
+                    out.push('"');
+                }
+                other => out.push(other),
+            },
+            Quote::Single => match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        if n == '\'' {
+                            out.push('\'');
+                        } else {
+                            out.push('\\');
+                            out.push(n);
+                        }
+                    } else {
+                        out.push('\\');
+                    }
+                }
+                '"' => out.push_str("\\\""),
+                '\'' => {
+                    mode = Quote::None;
+                    out.push('"');
+                }
+                other => out.push(other),
+            },
+        }
+    }
+    out
+}
+
 /// Parse GUI-Owl-1.5's `<tool_call>{"name": "computer_use", "arguments": {...}}</tool_call>`
 /// into Clippy Clappy's canonical `ToolCall` (`run_actions` or `done`).
 pub fn parse_gui_owl_tool_calls(text: &str) -> Vec<ToolCall> {
@@ -111,7 +174,7 @@ pub fn parse_gui_owl_tool_calls(text: &str) -> Vec<ToolCall> {
         let cleaned = body.trim();
         let parsed = serde_json::from_str::<Value>(cleaned).or_else(|_| {
             // Tolerance for occasional single-quoted Python dict output from 4B models.
-            let repaired = cleaned.replace('\'', "\"");
+            let repaired = repair_single_quoted_json(cleaned);
             serde_json::from_str::<Value>(&repaired)
         });
         let Ok(val) = parsed else {
@@ -309,7 +372,7 @@ pub struct GuiOwlSession {
     client: HttpClient,
     instruction: String,
     history: Vec<HistoryTurn>,
-    pending_feedback: Option<String>,
+    pending_feedback: Vec<String>,
     /// Keep at most 2 visual screenshots in prompt (cuts vision prefill by 2x-4x on local GPU!).
     visual_window: usize,
 }
@@ -321,9 +384,17 @@ impl GuiOwlSession {
             client: HttpClient::new(local_only),
             instruction: String::new(),
             history: Vec::new(),
-            pending_feedback: None,
+            pending_feedback: Vec::new(),
             visual_window: 2,
         }
+    }
+
+    fn auth_headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::new();
+        if let Some(key) = &self.resolved.api_key {
+            headers.push(("Authorization", format!("Bearer {key}")));
+        }
+        headers
     }
 
     /// Pre-warm `llama-server`'s KV cache with the static GUI-Owl system prompt (0 ms re-prefill later!).
@@ -338,9 +409,11 @@ impl GuiOwlSession {
             "max_tokens": 1,
             "cache_prompt": true,
         });
+        let headers = self.auth_headers();
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let _ = self.client.post_json(
             &self.resolved.endpoint,
-            &[],
+            &hdr_refs,
             &body.to_string(),
             Duration::from_secs(20),
         );
@@ -369,12 +442,14 @@ impl GuiOwlSession {
             "stop": ["</tool_call>"],
             "cache_prompt": true,
         });
+        let headers = self.auth_headers();
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let t0 = Instant::now();
         let (status, raw) = self
             .client
             .post_json(
                 &self.resolved.endpoint,
-                &[],
+                &hdr_refs,
                 &body.to_string(),
                 Duration::from_secs(15),
             )
@@ -393,13 +468,24 @@ impl GuiOwlSession {
     }
 
     pub fn inject_feedback(&mut self, feedback: impl Into<String>) {
-        self.pending_feedback = Some(feedback.into());
+        let f = feedback.into();
+        if !f.trim().is_empty() {
+            self.pending_feedback.push(f);
+        }
     }
 
+    /// Clear prior task conversation while preserving any queued pre-task feedback (e.g. playbook hints).
     pub fn reset_task(&mut self) {
         self.instruction.clear();
         self.history.clear();
-        self.pending_feedback = None;
+    }
+
+    fn joined_feedback(&self) -> Option<String> {
+        if self.pending_feedback.is_empty() {
+            None
+        } else {
+            Some(self.pending_feedback.join("\n"))
+        }
     }
 
     /// Append-only KV-cache-friendly message builder: keeps system prompt and Turn 0 immutable
@@ -451,9 +537,9 @@ impl GuiOwlSession {
                 "image_url": {"url": format!("data:image/jpeg;base64,{cur_b64}")}
             })];
             let mut tail = String::new();
-            if let Some(fb) = &self.pending_feedback {
+            if let Some(fb) = self.joined_feedback() {
                 tail.push_str("Feedback: ");
-                tail.push_str(fb);
+                tail.push_str(&fb);
             }
             if let Some(g) = grounding_hint {
                 if !tail.is_empty() {
@@ -467,9 +553,9 @@ impl GuiOwlSession {
             messages.push(json!({"role": "user", "content": cur_content}));
         } else {
             let mut tail = format!("Instruction: {}", self.instruction);
-            if let Some(fb) = &self.pending_feedback {
+            if let Some(fb) = self.joined_feedback() {
                 tail.push_str("\nNote: ");
-                tail.push_str(fb);
+                tail.push_str(&fb);
             }
             if let Some(g) = grounding_hint {
                 tail.push('\n');
@@ -500,6 +586,7 @@ impl VisionModelSession for GuiOwlSession {
         tool_results: &[ToolResultMsg],
         on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String> {
+        let saved_fb_len = self.pending_feedback.len();
         if let Some(u) = user_text {
             self.reset_task();
             self.instruction = u.to_string();
@@ -509,14 +596,17 @@ impl VisionModelSession for GuiOwlSession {
             if tr.output["ok"].as_bool() == Some(false)
                 && let Some(err) = tr.output["stopped"].as_str().or_else(|| tr.output["error"].as_str())
             {
-                self.pending_feedback = Some(format!("Previous action failed: {err}"));
+                self.pending_feedback.push(format!("Previous action failed: {err}"));
             }
         }
 
-        let f = frame.ok_or("GUI-Owl requires a screen frame for every visual turn")?;
+        let Some(f) = frame else {
+            self.pending_feedback.truncate(saved_fb_len);
+            return Err("GUI-Owl requires a screen frame for every visual turn".into());
+        };
         let cur_b64 = base64::engine::general_purpose::STANDARD.encode(&f.jpeg);
         // Only attach UIA/OCR list when recovering from a stuck/no-op step so normal turns stay ultra-short & fast!
-        let extra_hint = if self.pending_feedback.is_some() {
+        let extra_hint = if !self.pending_feedback.is_empty() {
             f.grounding_text.as_deref()
         } else {
             None
@@ -533,10 +623,7 @@ impl VisionModelSession for GuiOwlSession {
             "cache_prompt": true,
         });
 
-        let mut headers: Vec<(&str, String)> = Vec::new();
-        if let Some(key) = &self.resolved.api_key {
-            headers.push(("Authorization", format!("Bearer {key}")));
-        }
+        let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
         let t0 = Instant::now();
@@ -551,17 +638,24 @@ impl VisionModelSession for GuiOwlSession {
                     on_token(s);
                 }
             };
-            self.client.post_json_sse(
+            match self.client.post_json_sse(
                 &self.resolved.endpoint,
                 &hdr_refs,
                 &body.to_string(),
                 Duration::from_secs(60),
                 &mut on_data,
-            )?
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.pending_feedback.truncate(saved_fb_len);
+                    return Err(e);
+                }
+            }
         };
         let latency_ms = t0.elapsed().as_millis();
 
         if !(200..300).contains(&sse_res.0) {
+            self.pending_feedback.truncate(saved_fb_len);
             return Err(format!(
                 "HTTP {} from {}: {}",
                 sse_res.0,
@@ -575,8 +669,13 @@ impl VisionModelSession for GuiOwlSession {
             ));
         }
         if let Some(raw_json) = sse_res.1 {
-            let parsed: Value =
-                serde_json::from_str(&raw_json).map_err(|e| format!("bad JSON from GUI-Owl: {e}"))?;
+            let parsed: Value = match serde_json::from_str(&raw_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.pending_feedback.truncate(saved_fb_len);
+                    return Err(format!("bad JSON from GUI-Owl: {e}"));
+                }
+            };
             text = parsed["choices"][0]["message"]["content"]
                 .as_str()
                 .unwrap_or("")
@@ -596,7 +695,7 @@ impl VisionModelSession for GuiOwlSession {
         let tool_calls = parse_gui_owl_tool_calls(&full_assistant);
         let action_summary = extract_action_hint(&full_assistant);
 
-        self.pending_feedback = None;
+        self.pending_feedback.clear();
         self.history.push(HistoryTurn {
             image_b64: cur_b64,
             assistant_output: full_assistant,
@@ -624,6 +723,10 @@ impl VisionModelSession for GuiOwlSession {
 
     fn warmup_cache(&self) {
         self.warmup();
+    }
+
+    fn requires_frame(&self) -> bool {
+        true
     }
 }
 
@@ -661,6 +764,40 @@ mod tests {
         let calls = parse_gui_owl_tool_calls(out);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "done");
+    }
+
+    #[test]
+    fn single_quoted_python_dict_preserves_apostrophes() {
+        let out = r#"<tool_call>{'name': 'computer_use', 'arguments': {'action': 'type', 'text': 'don\'t stop "now"'}}</tool_call>"#;
+        let acts = parse_owl_to_actions(out);
+        assert_eq!(acts.len(), 1);
+        assert!(matches!(&acts[0], Action::Type { text } if text == r#"don't stop "now""#));
+
+        // Double-quoted value containing apostrophe alongside single-quoted keys
+        let mixed = r#"<tool_call>{'name': 'computer_use', 'arguments': {'action': 'type', 'text': "it's ok"}}</tool_call>"#;
+        let acts2 = parse_owl_to_actions(mixed);
+        assert_eq!(acts2.len(), 1);
+        assert!(matches!(&acts2[0], Action::Type { text } if text == "it's ok"));
+    }
+
+    #[test]
+    fn playbook_feedback_survives_task_reset() {
+        let resolved = ResolvedBackend {
+            kind: crate::config::BackendKind::Local,
+            label: "llama.cpp (GUI-Owl-1.5-4B-Instruct)".into(),
+            endpoint: "http://127.0.0.1:8080/v1/chat/completions".into(),
+            model: "GUI-Owl-1.5-4B-Instruct".into(),
+            api_key: None,
+            is_local: true,
+        };
+        let mut sess = GuiOwlSession::new(resolved, true);
+        sess.push_feedback("Prior successful steps: 1. Click Settings");
+        sess.reset_task();
+        sess.instruction = "Open Bluetooth".into();
+        let msgs = sess.build_messages("AAAA", None);
+        let serialized = serde_json::to_string(&msgs).unwrap();
+        assert!(serialized.contains("Prior successful steps: 1. Click Settings"));
+        assert!(sess.requires_frame());
     }
 
     #[test]

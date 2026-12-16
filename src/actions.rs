@@ -8,14 +8,15 @@ use crate::ground;
 use crate::privacy::PrivacyGuard;
 use crate::takeover::TakeoverHandle;
 use serde_json::Value;
-use std::os::windows::process::CommandExt;
 use std::time::Duration;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, SM_SWAPBUTTON, SW_RESTORE,
-    SetCursorPos, SetForegroundWindow, ShowWindow, IsIconic,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, IsIconic, SM_SWAPBUTTON, SW_RESTORE,
+    SW_SHOWNORMAL, SetCursorPos, SetForegroundWindow, ShowWindow,
 };
+use windows::core::PCWSTR;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -99,10 +100,24 @@ pub fn parse_actions(v: &Value) -> Result<Vec<Action>, String> {
             .to_ascii_lowercase();
         let norm = item.get("normalized").and_then(Value::as_bool).unwrap_or(true);
         let i_of = |k: &str| -> Result<i32, String> {
-            item.get(k)
+            let n = item
+                .get(k)
                 .and_then(Value::as_i64)
-                .map(|n| n as i32)
-                .ok_or_else(|| format!("action #{idx} ({kind}) missing integer {k}"))
+                .ok_or_else(|| format!("action #{idx} ({kind}) missing integer {k}"))?;
+            i32::try_from(n).map_err(|_| format!("action #{idx} ({kind}) {k}={n} out of i32 range"))
+        };
+        let opt_i = |k: &str| -> Result<Option<i32>, String> {
+            match item.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => {
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| format!("action #{idx} ({kind}) invalid integer {k}"))?;
+                    i32::try_from(n)
+                        .map(Some)
+                        .map_err(|_| format!("action #{idx} ({kind}) {k}={n} out of i32 range"))
+                }
+            }
         };
         let act = match kind.as_str() {
             "click" | "double_click" | "right_click" => {
@@ -117,7 +132,10 @@ pub fn parse_actions(v: &Value) -> Result<Vec<Action>, String> {
                 let count = if kind == "double_click" {
                     2
                 } else {
-                    item.get("count").and_then(Value::as_u64).unwrap_or(1) as u32
+                    item.get("count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .clamp(1, 3) as u32
                 };
                 Action::Click {
                     x: i_of("x")?,
@@ -134,7 +152,11 @@ pub fn parse_actions(v: &Value) -> Result<Vec<Action>, String> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| format!("action #{idx} ({kind}) missing text/name"))?
                     .to_string();
-                let count = item.get("count").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let count = item
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 3) as u32;
                 Action::ClickText {
                     window: item.get("window").and_then(Value::as_str).map(str::to_string),
                     text,
@@ -147,8 +169,8 @@ pub fn parse_actions(v: &Value) -> Result<Vec<Action>, String> {
                 normalized: norm,
             },
             "drag" => Action::Drag {
-                from_x: item.get("from_x").and_then(Value::as_i64).map(|n| n as i32),
-                from_y: item.get("from_y").and_then(Value::as_i64).map(|n| n as i32),
+                from_x: opt_i("from_x")?,
+                from_y: opt_i("from_y")?,
                 to_x: i_of("to_x")?,
                 to_y: i_of("to_y")?,
                 button: item
@@ -159,10 +181,18 @@ pub fn parse_actions(v: &Value) -> Result<Vec<Action>, String> {
                 normalized: norm,
             },
             "scroll" => Action::Scroll {
-                x: item.get("x").and_then(Value::as_i64).unwrap_or(500) as i32,
-                y: item.get("y").and_then(Value::as_i64).unwrap_or(500) as i32,
-                dy: item.get("dy").and_then(Value::as_i64).unwrap_or(0) as i32,
-                dx: item.get("dx").and_then(Value::as_i64).unwrap_or(0) as i32,
+                x: opt_i("x")?.unwrap_or(500),
+                y: opt_i("y")?.unwrap_or(500),
+                dy: item
+                    .get("dy")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(-50, 50) as i32,
+                dx: item
+                    .get("dx")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(-50, 50) as i32,
                 normalized: norm,
             },
             "type" | "type_text" => {
@@ -289,6 +319,9 @@ fn vk_of(name: &str) -> Option<u16> {
             if c.is_ascii_alphanumeric() {
                 return Some(c.to_ascii_uppercase() as u16);
             }
+            if (c as u32) > 0xFFFF {
+                return None;
+            }
             let r = unsafe { VkKeyScanW(c as u16) };
             if r == -1 {
                 return None;
@@ -360,7 +393,7 @@ fn mouse_buttons(which: &str) -> Result<(MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS), 
     Ok(match which {
         "left" | "primary" | "" => if swapped { r } else { l },
         "right" | "secondary" => if swapped { l } else { r },
-        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         other => return Err(format!("unknown mouse button {other:?}")),
     })
 }
@@ -381,8 +414,10 @@ fn glide_to(x: i32, y: i32, speed: Speed, takeover: &TakeoverHandle) -> Result<(
         if takeover.is_killed() || takeover.is_paused() {
             return Err("paused by user takeover".into());
         }
-        let cx = sx + (x - sx) * i / steps;
-        let cy = sy + (y - sy) * i / steps;
+        let cx = (i64::from(sx) + (i64::from(x) - i64::from(sx)) * i64::from(i) / i64::from(steps))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let cy = (i64::from(sy) + (i64::from(y) - i64::from(sy)) * i64::from(i) / i64::from(steps))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         unsafe { SetCursorPos(cx, cy) }.map_err(|e| e.message())?;
         std::thread::sleep(Duration::from_millis(7));
     }
@@ -393,61 +428,119 @@ fn do_click(x: i32, y: i32, button: &str, count: u32, speed: Speed, takeover: &T
     let (down, up) = mouse_buttons(button)?;
     glide_to(x, y, speed, takeover)?;
     std::thread::sleep(Duration::from_millis(8));
-    for i in 0..count.clamp(1, 3) {
+    let n = count.clamp(1, 3);
+    for i in 0..n {
+        if takeover.is_killed() || takeover.is_paused() {
+            return Err("paused by user takeover".into());
+        }
         send_inputs(&[mouse_in(down, 0), mouse_in(up, 0)])?;
-        if i + 1 < count {
+        if i + 1 < n {
             std::thread::sleep(Duration::from_millis(35));
         }
     }
     Ok(())
 }
 
-fn do_type(text: &str) -> Result<(), String> {
-    let mut ins = Vec::with_capacity(text.len() * 4);
+/// Type text cleanly in character-aligned chunks (never splitting a SHIFT+key sequence),
+/// checking takeover and foreground privacy before every chunk.
+fn do_type(
+    text: &str,
+    takeover: &TakeoverHandle,
+    priv_guard: &mut PrivacyGuard,
+) -> Result<(), String> {
+    let mut chunk: Vec<INPUT> = Vec::with_capacity(200);
+    let flush = |buf: &mut Vec<INPUT>, pg: &mut PrivacyGuard| -> Result<(), String> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if takeover.is_killed() || takeover.is_paused() {
+            buf.clear();
+            return Err("paused by user takeover".into());
+        }
+        pg.check_foreground()?;
+        let r = send_inputs(buf);
+        buf.clear();
+        if r.is_err() {
+            // Release VK_SHIFT defensively in case SendInput stopped mid-chunk.
+            let _ = unsafe { SendInput(&[key_in(VK_SHIFT, true)], size_of::<INPUT>() as i32) };
+        }
+        r?;
+        std::thread::sleep(Duration::from_millis(4));
+        Ok(())
+    };
+
     for ch in text.chars() {
+        let mut evs: Vec<INPUT> = Vec::with_capacity(4);
         match ch {
             '\n' => {
-                ins.push(key_in(VK_RETURN, false));
-                ins.push(key_in(VK_RETURN, true));
+                evs.push(key_in(VK_RETURN, false));
+                evs.push(key_in(VK_RETURN, true));
             }
-            '\r' => {}
+            '\r' => continue,
             '\t' => {
-                ins.push(key_in(VK_TAB, false));
-                ins.push(key_in(VK_TAB, true));
+                evs.push(key_in(VK_TAB, false));
+                evs.push(key_in(VK_TAB, true));
             }
             c if c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E => {
-                // Use real VK keycodes for printable ASCII so Calculator, terminals, and games
-                // that ignore KEYEVENTF_UNICODE receive every character cleanly (OpenDive trick).
                 let scanned = unsafe { VkKeyScanW(c as u16) };
                 let shift_state = (scanned >> 8) & 0xFF;
                 let vk = (scanned as u16) & 0xFF;
                 if scanned != -1 && (shift_state == 0 || shift_state == 1) && vk != 0 {
                     let need_shift = shift_state == 1;
                     if need_shift {
-                        ins.push(key_in(VK_SHIFT, false));
+                        evs.push(key_in(VK_SHIFT, false));
                     }
-                    ins.push(key_in(VIRTUAL_KEY(vk), false));
-                    ins.push(key_in(VIRTUAL_KEY(vk), true));
+                    evs.push(key_in(VIRTUAL_KEY(vk), false));
+                    evs.push(key_in(VIRTUAL_KEY(vk), true));
                     if need_shift {
-                        ins.push(key_in(VK_SHIFT, true));
+                        evs.push(key_in(VK_SHIFT, true));
                     }
                 } else {
-                    ins.push(unicode_in(c as u16, false));
-                    ins.push(unicode_in(c as u16, true));
+                    evs.push(unicode_in(c as u16, false));
+                    evs.push(unicode_in(c as u16, true));
                 }
             }
             _ => {
                 let mut buf = [0u16; 2];
                 for &mut u in ch.encode_utf16(&mut buf) {
-                    ins.push(unicode_in(u, false));
-                    ins.push(unicode_in(u, true));
+                    evs.push(unicode_in(u, false));
+                    evs.push(unicode_in(u, true));
                 }
             }
         }
+        if chunk.len() + evs.len() > 200 {
+            flush(&mut chunk, priv_guard)?;
+        }
+        chunk.extend(evs);
     }
-    for chunk in ins.chunks(200) {
-        send_inputs(chunk)?;
-        std::thread::sleep(Duration::from_millis(4));
+    flush(&mut chunk, priv_guard)
+}
+
+struct MouseUpGuard(MOUSE_EVENT_FLAGS);
+impl Drop for MouseUpGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { SendInput(&[mouse_in(self.0, 0)], size_of::<INPUT>() as i32) };
+    }
+}
+
+fn shell_open_url_or_uri(target: &str) -> Result<(), String> {
+    if target.contains('\0') {
+        return Err("target contains NUL byte".into());
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = format!("{target}\0").encode_utf16().collect();
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(format!("ShellExecuteW failed (code {})", res.0 as isize));
     }
     Ok(())
 }
@@ -535,9 +628,15 @@ pub fn run_batch(
                 priv_guard.check_point(px, py).and_then(|()| {
                     if !dry_run && button != "right"
                         && let Some(lbl) = ground::label_at_point(px, py)
+                        && gate::requires_confirmation(&lbl)
                     {
                         let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
                         gate::confirm_high_stakes(&lbl, &fg_title, takeover)?;
+                        // Post-modal TOCTOU re-validation: verify window & control did not change!
+                        priv_guard.check_point(px, py)?;
+                        if ground::label_at_point(px, py).as_deref() != Some(lbl.as_str()) {
+                            return Err("aborted: target changed while confirmation dialog was open".into());
+                        }
                     }
                     hooks.before_point(px, py, if *count > 1 { "Double-click" } else { "Click" });
                     if dry_run {
@@ -553,7 +652,6 @@ pub fn run_batch(
                 text,
                 count,
             } => {
-                // Fast path (OpenDive): try direct UIA InvokePattern (~10 ms, zero cursor move) first!
                 if !dry_run && *count <= 1 {
                     match ground::try_invoke_text(window.as_deref(), text, extra_private, |matched, fg_title| {
                         gate::confirm_high_stakes(matched, fg_title, takeover)
@@ -566,8 +664,11 @@ pub fn run_batch(
                         Ok(None) => ground::find_text_center(window.as_deref(), text, monitor, extra_private)
                             .and_then(|(px, py, matched, via)| {
                                 priv_guard.check_point(px, py)?;
-                                let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
-                                gate::confirm_high_stakes(&matched, &fg_title, takeover)?;
+                                if gate::requires_confirmation(&matched) {
+                                    let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
+                                    gate::confirm_high_stakes(&matched, &fg_title, takeover)?;
+                                    priv_guard.check_point(px, py)?;
+                                }
                                 hooks.before_point(px, py, &matched);
                                 do_click(px, py, "left", *count, speed, takeover)?;
                                 Ok(format!("clicked {matched:?} via {via} at ({px},{py})"))
@@ -577,9 +678,10 @@ pub fn run_batch(
                     ground::find_text_center(window.as_deref(), text, monitor, extra_private).and_then(
                         |(px, py, matched, via)| {
                             priv_guard.check_point(px, py)?;
-                            if !dry_run {
+                            if !dry_run && gate::requires_confirmation(&matched) {
                                 let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
                                 gate::confirm_high_stakes(&matched, &fg_title, takeover)?;
+                                priv_guard.check_point(px, py)?;
                             }
                             hooks.before_point(px, py, &matched);
                             if dry_run {
@@ -628,13 +730,22 @@ pub fn run_batch(
                             let (down, up) = mouse_buttons(button)?;
                             glide_to(a.0, a.1, speed, takeover)?;
                             send_inputs(&[mouse_in(down, 0)])?;
+                            // RAII guard guarantees mouse button is always released on takeover or error.
+                            let _release = MouseUpGuard(up);
                             for s in 1..=10 {
-                                let cx = a.0 + (b.0 - a.0) * s / 10;
-                                let cy = a.1 + (b.1 - a.1) * s / 10;
+                                if takeover.is_killed() || takeover.is_paused() {
+                                    return Err("paused by user takeover during drag".into());
+                                }
+                                let cx = (i64::from(a.0) + (i64::from(b.0) - i64::from(a.0)) * s / 10)
+                                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                    as i32;
+                                let cy = (i64::from(a.1) + (i64::from(b.1) - i64::from(a.1)) * s / 10)
+                                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                    as i32;
                                 unsafe { SetCursorPos(cx, cy) }.map_err(|e| e.message())?;
                                 std::thread::sleep(Duration::from_millis(10));
                             }
-                            send_inputs(&[mouse_in(up, 0)])?;
+                            drop(_release);
                             Ok(format!("dragged {:?} -> {:?}", a, b))
                         }
                     })
@@ -664,15 +775,33 @@ pub fn run_batch(
                 })
             }
             Action::Type { text } => priv_guard.check_foreground().and_then(|()| {
+                if !dry_run && text.contains('\n')
+                    && let Some(lbl) = ground::focused_label()
+                    && gate::requires_confirmation(&lbl)
+                {
+                    let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
+                    gate::confirm_high_stakes(&lbl, &fg_title, takeover)?;
+                    priv_guard.check_foreground()?;
+                }
                 hooks.status("Typing");
                 if dry_run {
                     Ok(format!("dry-run type {} chars", text.chars().count()))
                 } else {
-                    do_type(text)?;
+                    do_type(text, takeover, &mut priv_guard)?;
                     Ok(format!("typed {} chars", text.chars().count()))
                 }
             }),
             Action::Keys { combo } => priv_guard.check_foreground().and_then(|()| {
+                let lc = combo.trim().to_ascii_lowercase();
+                if !dry_run
+                    && matches!(lc.as_str(), "enter" | "return" | "space")
+                    && let Some(lbl) = ground::focused_label()
+                    && gate::requires_confirmation(&lbl)
+                {
+                    let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
+                    gate::confirm_high_stakes(&lbl, &fg_title, takeover)?;
+                    priv_guard.check_foreground()?;
+                }
                 hooks.status(&format!("Keys {combo}"));
                 if dry_run {
                     Ok(format!("dry-run keys {combo}"))
@@ -683,15 +812,21 @@ pub fn run_batch(
             }),
             Action::Wait { ms } => {
                 let mut left = Duration::from_millis(*ms);
+                let mut interrupted = false;
                 while !left.is_zero() {
                     if takeover.is_killed() || takeover.is_paused() {
+                        interrupted = true;
                         break;
                     }
                     let d = left.min(Duration::from_millis(20));
                     std::thread::sleep(d);
                     left = left.saturating_sub(d);
                 }
-                Ok(format!("waited {ms} ms"))
+                if interrupted {
+                    Err("interrupted by user takeover".into())
+                } else {
+                    Ok(format!("waited {ms} ms"))
+                }
             }
             Action::WaitFor { text, timeout_ms } => {
                 hooks.status(&format!("Waiting for {text}"));
@@ -729,38 +864,41 @@ pub fn run_batch(
                     Ok(format!("focused {}", w.title))
                 }
             }
-            Action::OpenApp { target } => {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Action::OpenApp { target } => (|| -> Result<String, String> {
                 let t = crate::reflex::resolve_app_alias(target.trim());
-                let lower = t.to_ascii_lowercase();
-                if crate::privacy::is_private_process_name(&lower, extra_private) {
-                    Err(format!("refused: {t} is a private app"))
-                } else if dry_run {
-                    Ok(format!("dry-run open {t}"))
-                } else {
-                    hooks.status(&format!("Opening {t}"));
-                    let spawned = if t.starts_with("http://")
-                        || t.starts_with("https://")
-                        || t.contains(':')
-                    {
-                        std::process::Command::new("cmd")
-                            .args(["/c", "start", "", &t])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .spawn()
-                    } else {
-                        std::process::Command::new(&t).spawn().or_else(|_| {
-                            std::process::Command::new("cmd")
-                                .args(["/c", "start", "", &t])
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .spawn()
-                        })
-                    };
-                    match spawned {
-                        Ok(c) => Ok(format!("opened {t} (pid {})", c.id())),
-                        Err(e) => Err(format!("open {t}: {e}")),
-                    }
+                if crate::privacy::is_private_process_name(&t, extra_private) {
+                    return Err(format!("refused: {t} is a private app"));
                 }
-            }
+                if dry_run {
+                    return Ok(format!("dry-run open {t}"));
+                }
+                if crate::reflex::is_safe_http_url(&t) {
+                    hooks.status(&format!("Opening {t}"));
+                    shell_open_url_or_uri(&t)?;
+                    return Ok(format!("opened {t}"));
+                }
+                if crate::reflex::is_allowlisted_app_target(&t) {
+                    hooks.status(&format!("Opening {t}"));
+                    if t.contains(':') {
+                        shell_open_url_or_uri(&t)?;
+                        return Ok(format!("opened {t}"));
+                    }
+                    return std::process::Command::new(&t)
+                        .spawn()
+                        .map(|c| format!("opened {t} (pid {})", c.id()))
+                        .or_else(|_| {
+                            shell_open_url_or_uri(&t)?;
+                            Ok(format!("opened {t}"))
+                        });
+                }
+                // Never execute arbitrary commands/URLs via cmd.exe; require explicit user confirmation.
+                gate::confirm_untrusted_launch(&t, takeover)?;
+                hooks.status(&format!("Opening {t}"));
+                std::process::Command::new(&t)
+                    .spawn()
+                    .map(|c| format!("opened {t} (pid {})", c.id()))
+                    .map_err(|e| format!("open {t}: {e}"))
+            })(),
         };
 
         match res {
@@ -805,7 +943,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_full_micro_action_batch() {
+    fn parses_full_micro_action_batch_and_rejects_overflows() {
         let v = json!([
             {"kind": "click_text", "text": "File"},
             {"kind": "click", "x": 500, "y": 500},
@@ -816,5 +954,17 @@ mod tests {
         let acts = parse_actions(&v).unwrap();
         assert_eq!(acts.len(), 5);
         assert!(matches!(acts[0], Action::ClickText { .. }));
+
+        // M3 regression: out-of-range i32 coordinates must fail instead of wrapping.
+        let bad = json!([{"kind": "click", "x": 4294967296i64, "y": 0, "normalized": false}]);
+        assert!(parse_actions(&bad).is_err());
+
+        // M3 regression: non-BMP emoji must not silently truncate to a random VK.
+        assert!(vk_of("🔥").is_none());
+
+        // H3 regression: middle button up must NOT include MOUSEEVENTF_MIDDLEDOWN.
+        let (down, up) = mouse_buttons("middle").unwrap();
+        assert_eq!(down, MOUSEEVENTF_MIDDLEDOWN);
+        assert_eq!(up, MOUSEEVENTF_MIDDLEUP);
     }
 }

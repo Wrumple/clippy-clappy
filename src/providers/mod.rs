@@ -78,6 +78,11 @@ pub trait VisionModelSession {
 
     /// Pre-warm static system prompt in local server KV cache.
     fn warmup_cache(&self) {}
+
+    /// Whether this provider requires a screen frame on every turn (e.g. GUI-Owl).
+    fn requires_frame(&self) -> bool {
+        false
+    }
 }
 
 /// Fast 150 ms TCP probe so discovery never stalls when no local server is running.

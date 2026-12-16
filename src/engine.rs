@@ -41,8 +41,9 @@ impl ActionHooks for ReflexHooks {
 /// Vulkan `llama-server` + GGUF model, launch it cleanly in the background (`CREATE_NO_WINDOW`).
 fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Option<ManagedLlamaServer>), String> {
     if let Ok(resolved) = providers::resolve_backend(cfg) {
-        // If Auto resolved to a cloud key while local installed assets exist AND local_only/auto wants local:
+        // If Auto resolved to a cloud key while local installed assets exist AND no explicit --endpoint was given:
         if cfg.backend == BackendKind::Auto
+            && cfg.endpoint.is_none()
             && !resolved.is_local
             && cfg.auto_server
             && let Some(assets) = local_server::find_installed_assets()
@@ -100,7 +101,7 @@ pub fn start_local_server_detached() -> Result<(), String> {
     let assets = local_server::find_installed_assets()
         .ok_or("no local llama-server.exe + GGUF model found under %LOCALAPPDATA%\\ClippyClappy")?;
     let t0 = Instant::now();
-    let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, 8192)?;
+    let srv = ManagedLlamaServer::start_detached(&assets, DEFAULT_LOCAL_PORT, 8192)?;
     println!(
         "Started local Vulkan llama-server ({}) on http://127.0.0.1:{} in {} ms",
         srv.model_name,
@@ -307,6 +308,7 @@ fn capture_turn_frame(
 
     let ground_handle = if hybrid_grounding {
         Some(std::thread::spawn(move || {
+            let _com = crate::capture::ComMtaGuard::enter();
             let tg = Instant::now();
             let text = ground::compact_grounding_summary(monitor_rect, &extra);
             (text, tg.elapsed().as_millis())
@@ -503,6 +505,7 @@ fn execute_task(
     let mut repeat_count = 0u8;
     let mut recorded_steps: Vec<String> = Vec::new();
     let mut saw_private_screen = false;
+    let _ = watcher.take_saw_private();
 
     if cfg.use_playbooks
         && let Some(hint) = playbook::find_hint(prompt)
@@ -641,6 +644,12 @@ fn execute_task(
             if out.mutated_screen {
                 mutated = true;
             }
+            if out.result["stopped"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("private"))
+            {
+                saw_private_screen = true;
+            }
             if out.finished {
                 finished = true;
                 if let Some(sum) = out.final_summary {
@@ -665,6 +674,9 @@ fn execute_task(
         }
 
         if finished {
+            if watcher.take_saw_private() {
+                saw_private_screen = true;
+            }
             if cfg.use_playbooks && !cfg.dry_run && !saw_private_screen && !recorded_steps.is_empty() {
                 playbook::record_success(prompt, &recorded_steps);
             }
@@ -689,7 +701,7 @@ fn execute_task(
             }
             need_frame = true;
         } else {
-            need_frame = false;
+            need_frame = session.requires_frame();
         }
     }
 
@@ -791,7 +803,11 @@ pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
 
     let tc = Instant::now();
     let crop_kb = stream
-        .crop_around(mon.rect.w() / 2, mon.rect.h() / 2, 560)
+        .crop_around(
+            mon.rect.l + mon.rect.w() / 2,
+            mon.rect.t + mon.rect.h() / 2,
+            560,
+        )
         .map(|(b, _)| b.len() / 1024)
         .unwrap_or(0);
     let crop_ms = tc.elapsed().as_millis();
@@ -887,7 +903,11 @@ pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
 
     let tc = Instant::now();
     let crop_kb = stream
-        .crop_around(mon.rect.w() / 2, mon.rect.h() / 2, 560)
+        .crop_around(
+            mon.rect.l + mon.rect.w() / 2,
+            mon.rect.t + mon.rect.h() / 2,
+            560,
+        )
         .map(|(b, _)| b.len() / 1024)
         .unwrap_or(0);
     let crop_us = tc.elapsed().as_micros();

@@ -17,6 +17,13 @@ pub struct GeminiHttpSession {
     resolved: ResolvedBackend,
     client: HttpClient,
     contents: Vec<Value>,
+    pending_feedback: Vec<String>,
+}
+
+fn is_function_response_turn(turn: &Value) -> bool {
+    turn["parts"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|p| p.get("functionResponse").is_some()))
 }
 
 impl GeminiHttpSession {
@@ -25,6 +32,20 @@ impl GeminiHttpSession {
             resolved,
             client: HttpClient::new(local_only),
             contents: Vec::new(),
+            pending_feedback: Vec::new(),
+        }
+    }
+
+    fn close_dangling_function_call(&mut self) {
+        if let Some(last) = self.contents.last_mut()
+            && last["role"].as_str() == Some("model")
+            && let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut)
+            && parts.iter().any(|p| p.get("functionCall").is_some())
+        {
+            parts.retain(|p| p.get("functionCall").is_none());
+            if parts.is_empty() {
+                self.contents.pop();
+            }
         }
     }
 
@@ -48,6 +69,11 @@ impl GeminiHttpSession {
         if self.contents.len() > MAX_CONTENTS {
             let drop_n = self.contents.len() - MAX_CONTENTS;
             self.contents.drain(..drop_n);
+            while self.contents.first().is_some_and(|t| {
+                t["role"].as_str() != Some("user") || is_function_response_turn(t)
+            }) {
+                self.contents.remove(0);
+            }
         }
     }
 }
@@ -64,18 +90,37 @@ impl VisionModelSession for GeminiHttpSession {
         tool_results: &[ToolResultMsg],
         on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String> {
+        let saved_contents = self.contents.clone();
+
+        if user_text.is_some() && tool_results.is_empty() {
+            self.close_dangling_function_call();
+        }
+
         let mut parts: Vec<Value> = Vec::new();
         for tr in tool_results {
-            parts.push(json!({
-                "functionResponse": {
-                    "name": tr.name,
-                    "response": tr.output,
-                }
-            }));
+            if tr.id.starts_with("fallback-") {
+                parts.push(json!({
+                    "text": format!("Tool `{}` result: {}", tr.name, tr.output),
+                }));
+            } else {
+                parts.push(json!({
+                    "functionResponse": {
+                        "name": tr.name,
+                        "response": tr.output,
+                    }
+                }));
+            }
         }
         let mut txt = String::new();
         if let Some(t) = user_text {
             txt.push_str(t);
+        }
+        if !self.pending_feedback.is_empty() {
+            if !txt.is_empty() {
+                txt.push_str("\n\n");
+            }
+            txt.push_str("Note: ");
+            txt.push_str(&self.pending_feedback.join("\n"));
         }
         if let Some(f) = frame {
             if !txt.is_empty() {
@@ -104,7 +149,14 @@ impl VisionModelSession for GeminiHttpSession {
             }));
         }
         if !parts.is_empty() {
-            self.contents.push(json!({"role": "user", "parts": parts}));
+            if let Some(last) = self.contents.last_mut()
+                && last["role"].as_str() == Some("user")
+                && let Some(arr) = last.get_mut("parts").and_then(Value::as_array_mut)
+            {
+                arr.extend(parts);
+            } else {
+                self.contents.push(json!({"role": "user", "parts": parts}));
+            }
         }
 
         self.strip_older_images();
@@ -127,35 +179,50 @@ impl VisionModelSession for GeminiHttpSession {
             })
         };
 
-        let api_key = self
-            .resolved
-            .api_key
-            .as_deref()
-            .ok_or("GEMINI_API_KEY missing")?;
+        let api_key = match self.resolved.api_key.as_deref() {
+            Some(k) => k,
+            None => {
+                self.contents = saved_contents;
+                return Err("GEMINI_API_KEY missing".into());
+            }
+        };
         let url = format!("{}?key={api_key}", self.resolved.endpoint);
 
         let t0 = Instant::now();
-        let mut resp = self.client.post_json(
+        let mut resp = match self.client.post_json(
             &url,
             &[],
             &make_body(&gen_cfg).to_string(),
             Duration::from_secs(45),
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                self.contents = saved_contents;
+                return Err(e);
+            }
+        };
         // Older Gemini models that do not support thinkingConfig return 400; retry without it.
         if resp.0 == 400 && resp.1.contains("thinkingConfig") {
             if let Some(m) = gen_cfg.as_object_mut() {
                 m.remove("thinkingConfig");
             }
-            resp = self.client.post_json(
+            resp = match self.client.post_json(
                 &url,
                 &[],
                 &make_body(&gen_cfg).to_string(),
                 Duration::from_secs(45),
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.contents = saved_contents;
+                    return Err(e);
+                }
+            };
         }
         let (status, raw) = resp;
         let latency_ms = t0.elapsed().as_millis();
         if !(200..300).contains(&status) {
+            self.contents = saved_contents;
             return Err(format!(
                 "HTTP {status} from {}: {}",
                 self.resolved.label,
@@ -163,8 +230,13 @@ impl VisionModelSession for GeminiHttpSession {
             ));
         }
 
-        let parsed: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("bad JSON from Gemini: {e}"))?;
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.contents = saved_contents;
+                return Err(format!("bad JSON from Gemini: {e}"));
+            }
+        };
         let content = parsed["candidates"][0]["content"].clone();
         let resp_parts = content["parts"].as_array().cloned().unwrap_or_default();
 
@@ -195,6 +267,7 @@ impl VisionModelSession for GeminiHttpSession {
             tool_calls = extract_fallback_tool_calls(&text);
         }
 
+        self.pending_feedback.clear();
         if !content.is_null() {
             self.contents.push(content);
         }
@@ -204,5 +277,45 @@ impl VisionModelSession for GeminiHttpSession {
             tool_calls,
             latency_ms,
         })
+    }
+
+    fn push_feedback(&mut self, note: &str) {
+        if !note.trim().is_empty() {
+            self.pending_feedback.push(note.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_skips_orphaned_function_response_and_closes_dangling_call() {
+        let mut s = GeminiHttpSession::new(
+            ResolvedBackend {
+                kind: crate::config::BackendKind::Gemini,
+                label: "Gemini (test)".into(),
+                endpoint: "https://generativelanguage.googleapis.com/v1beta/models/g:generateContent".into(),
+                model: "g".into(),
+                api_key: Some("k".into()),
+                is_local: false,
+            },
+            false,
+        );
+        for i in 0..15 {
+            s.contents.push(json!({"role": "user", "parts": [{"text": format!("u{i}")}]}));
+            s.contents.push(json!({"role": "model", "parts": [{"functionCall": {"name": "run_actions", "args": {}}}]}));
+            s.contents.push(json!({"role": "user", "parts": [{"functionResponse": {"name": "run_actions", "response": {}}}]}));
+            s.contents.push(json!({"role": "model", "parts": [{"text": "ok"}]}));
+        }
+        s.strip_older_images();
+        assert!(!s.contents.is_empty());
+        assert_eq!(s.contents[0]["role"], "user");
+        assert!(!is_function_response_turn(&s.contents[0]));
+
+        s.contents.push(json!({"role": "model", "parts": [{"functionCall": {"name": "done", "args": {}}}]}));
+        s.close_dangling_function_call();
+        assert!(s.contents.last().unwrap()["parts"][0].get("text").is_some());
     }
 }

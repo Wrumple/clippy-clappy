@@ -22,6 +22,7 @@ pub struct OpenAiCompatSession {
     client: HttpClient,
     messages: Vec<Value>,
     send_tools_param: bool,
+    pending_feedback: Vec<String>,
 }
 
 impl OpenAiCompatSession {
@@ -36,6 +37,27 @@ impl OpenAiCompatSession {
             client: HttpClient::new(local_only),
             messages: vec![json!({"role": "system", "content": sys})],
             send_tools_param: true,
+            pending_feedback: Vec::new(),
+        }
+    }
+
+    /// Close any trailing unanswered `assistant(tool_calls)` before starting a fresh user task
+    /// (e.g. after `done` or takeover pause), so strict OpenAI/OpenRouter/vLLM servers never 400.
+    fn close_dangling_tool_calls(&mut self) {
+        if let Some(last) = self.messages.last_mut()
+            && last["role"].as_str() == Some("assistant")
+            && last.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        {
+            if let Some(obj) = last.as_object_mut() {
+                obj.remove("tool_calls");
+            }
+            let empty_content = last["content"]
+                .as_str()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(last["content"].is_null());
+            if empty_content {
+                self.messages.pop();
+            }
         }
     }
 
@@ -43,7 +65,13 @@ impl OpenAiCompatSession {
         if self.messages.len() <= MAX_HISTORY_MSGS {
             return;
         }
-        let keep_from = self.messages.len().saturating_sub(MAX_HISTORY_MSGS - 1);
+        let mut keep_from = self.messages.len().saturating_sub(MAX_HISTORY_MSGS - 1);
+        // Always start retained history on a clean `user` message (never an orphaned `tool` or `assistant` turn).
+        while keep_from < self.messages.len()
+            && self.messages[keep_from]["role"].as_str() != Some("user")
+        {
+            keep_from += 1;
+        }
         let mut trimmed = Vec::with_capacity(MAX_HISTORY_MSGS);
         trimmed.push(self.messages[0].clone());
         trimmed.extend(self.messages[keep_from..].iter().cloned());
@@ -137,6 +165,12 @@ impl VisionModelSession for OpenAiCompatSession {
         tool_results: &[ToolResultMsg],
         on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String> {
+        let saved_messages = self.messages.clone();
+
+        if user_text.is_some() && tool_results.is_empty() {
+            self.close_dangling_tool_calls();
+        }
+
         for tr in tool_results {
             if self.send_tools_param && !tr.id.starts_with("fallback-") {
                 self.messages.push(json!({
@@ -153,11 +187,24 @@ impl VisionModelSession for OpenAiCompatSession {
             }
         }
 
-        if user_text.is_some() || frame.is_some() {
+        let feedback_note = if self.pending_feedback.is_empty() {
+            None
+        } else {
+            Some(self.pending_feedback.join("\n"))
+        };
+
+        if user_text.is_some() || frame.is_some() || feedback_note.is_some() {
             let mut parts: Vec<Value> = Vec::new();
             let mut text_block = String::new();
             if let Some(t) = user_text {
                 text_block.push_str(t);
+            }
+            if let Some(fb) = &feedback_note {
+                if !text_block.is_empty() {
+                    text_block.push_str("\n\n");
+                }
+                text_block.push_str("Note: ");
+                text_block.push_str(fb);
             }
             if let Some(f) = frame {
                 if !text_block.is_empty() {
@@ -216,13 +263,19 @@ impl VisionModelSession for OpenAiCompatSession {
             let mut on_data = |payload: &str| {
                 apply_sse_delta(payload, &mut streamed_text, &mut streamed_tools, on_token);
             };
-            self.client.post_json_sse(
+            match self.client.post_json_sse(
                 &self.resolved.endpoint,
                 &hdr_refs,
                 &self.build_request_body(true).to_string(),
                 timeout,
                 &mut on_data,
-            )?
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.messages = saved_messages;
+                    return Err(e);
+                }
+            }
         };
 
         // If a local server rejects `tools` with 400/422, retry seamlessly in prompt-JSON mode.
@@ -233,17 +286,24 @@ impl VisionModelSession for OpenAiCompatSession {
             let mut on_data = |payload: &str| {
                 apply_sse_delta(payload, &mut streamed_text, &mut streamed_tools, on_token);
             };
-            sse_res = self.client.post_json_sse(
+            sse_res = match self.client.post_json_sse(
                 &self.resolved.endpoint,
                 &hdr_refs,
                 &self.build_request_body(true).to_string(),
                 timeout,
                 &mut on_data,
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.messages = saved_messages;
+                    return Err(e);
+                }
+            };
         }
 
         let latency_ms = t0.elapsed().as_millis();
         if !(200..300).contains(&sse_res.0) {
+            self.messages = saved_messages;
             return Err(format!(
                 "HTTP {} from {}: {}",
                 sse_res.0,
@@ -259,10 +319,16 @@ impl VisionModelSession for OpenAiCompatSession {
 
         // Case 1: Server returned a non-SSE full JSON body.
         if let Some(raw_json) = sse_res.1 {
-            let parsed: Value =
-                serde_json::from_str(&raw_json).map_err(|e| format!("bad JSON from model: {e}"))?;
+            let parsed: Value = match serde_json::from_str(&raw_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.messages = saved_messages;
+                    return Err(format!("bad JSON from model: {e}"));
+                }
+            };
             let msg = parsed["choices"][0]["message"].clone();
             if msg.is_null() {
+                self.messages = saved_messages;
                 return Err(format!(
                     "missing choices[0].message in response: {}",
                     raw_json.chars().take(240).collect::<String>()
@@ -300,6 +366,7 @@ impl VisionModelSession for OpenAiCompatSession {
             if tool_calls.is_empty() && !text.is_empty() {
                 tool_calls = extract_fallback_tool_calls(&text);
             }
+            self.pending_feedback.clear();
             self.messages.push(msg);
             return Ok(ModelTurn {
                 text,
@@ -347,6 +414,7 @@ impl VisionModelSession for OpenAiCompatSession {
         if !msg_tool_calls.is_empty() {
             assistant_msg["tool_calls"] = Value::Array(msg_tool_calls);
         }
+        self.pending_feedback.clear();
         self.messages.push(assistant_msg);
 
         Ok(ModelTurn {
@@ -354,5 +422,60 @@ impl VisionModelSession for OpenAiCompatSession {
             tool_calls,
             latency_ms,
         })
+    }
+
+    fn push_feedback(&mut self, note: &str) {
+        if !note.trim().is_empty() {
+            self.pending_feedback.push(note.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_session() -> OpenAiCompatSession {
+        OpenAiCompatSession::new(
+            ResolvedBackend {
+                kind: crate::config::BackendKind::OpenAi,
+                label: "OpenAI (test)".into(),
+                endpoint: "https://api.openai.com/v1/chat/completions".into(),
+                model: "gpt-test".into(),
+                api_key: Some("sk-test".into()),
+                is_local: false,
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn trim_history_never_starts_with_orphaned_tool_or_assistant() {
+        let mut s = dummy_session();
+        for i in 0..12 {
+            s.messages.push(json!({"role": "user", "content": format!("u{i}")}));
+            s.messages.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "run_actions", "arguments": "{}"}}]
+            }));
+            s.messages.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "name": "run_actions", "content": "{}"}));
+        }
+        s.trim_history();
+        assert_eq!(s.messages[0]["role"], "system");
+        assert_eq!(s.messages[1]["role"], "user");
+    }
+
+    #[test]
+    fn dangling_tool_calls_cleaned_before_next_task() {
+        let mut s = dummy_session();
+        s.messages.push(json!({"role": "user", "content": "task 1"}));
+        s.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "done", "arguments": "{}"}}]
+        }));
+        s.close_dangling_tool_calls();
+        assert_eq!(s.messages.last().unwrap()["role"], "user");
     }
 }

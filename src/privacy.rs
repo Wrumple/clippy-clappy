@@ -13,7 +13,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowRect,
+    EnumWindows, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint,
 };
 use windows::core::BOOL;
@@ -41,21 +41,37 @@ pub const DEFAULT_PRIVATE_PROCESSES: &[&str] = &[
 const POST_CLOSE_MEMORY: Duration = Duration::from_millis(500);
 const SCAN_TTL: Duration = Duration::from_millis(450);
 
-/// Pure matcher for private process names (including versioned `sv-face-*.exe` vault windows).
+/// Pure matcher for private process names (including paths, no-`.exe` names, and versioned `sv-face-*.exe`).
 pub fn is_private_process_name(name: &str, extra: &[String]) -> bool {
-    let n = name.trim().to_ascii_lowercase();
-    if n.is_empty() {
+    let trimmed = name.trim().trim_matches('"');
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if base.is_empty() {
         return false;
     }
-    if DEFAULT_PRIVATE_PROCESSES.contains(&n.as_str()) {
+    let with_exe = if base.ends_with(".exe") {
+        base.clone()
+    } else {
+        format!("{base}.exe")
+    };
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+
+    if DEFAULT_PRIVATE_PROCESSES
+        .iter()
+        .any(|p| *p == base || *p == with_exe || p.strip_suffix(".exe") == Some(stem))
+    {
         return true;
     }
-    if n.starts_with("sv-face") || n.starts_with("sv-vault") {
+    if base.starts_with("sv-face") || base.starts_with("sv-vault") || base.starts_with("sv-tray") {
         return true;
     }
     extra.iter().any(|e| {
         let el = e.trim().to_ascii_lowercase();
-        !el.is_empty() && (n == el || n == format!("{el}.exe"))
+        let el_stem = el.strip_suffix(".exe").unwrap_or(&el);
+        !el.is_empty() && (base == el || with_exe == el || stem == el_stem)
     })
 }
 
@@ -67,14 +83,12 @@ pub struct PrivateSet {
 }
 
 impl PrivateSet {
-    pub fn scan(extra: &[String]) -> Self {
+    pub fn try_scan(extra: &[String]) -> Option<Self> {
         let mut pids = HashSet::new();
         let mut all_pids = HashSet::new();
         // SAFETY: Toolhelp snapshot created and closed within this function.
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-                return Self::default();
-            };
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
             let mut pe = PROCESSENTRY32W {
                 dwSize: size_of::<PROCESSENTRY32W>() as u32,
                 ..Default::default()
@@ -98,7 +112,11 @@ impl PrivateSet {
             }
             let _ = CloseHandle(snap);
         }
-        Self { pids, all_pids }
+        Some(Self { pids, all_pids })
+    }
+
+    pub fn scan(extra: &[String]) -> Self {
+        Self::try_scan(extra).unwrap_or_default()
     }
 
     pub fn is_private(&self, pid: u32) -> bool {
@@ -176,16 +194,23 @@ impl PrivacyGuard {
         }
     }
 
+    fn refresh_if_needed(&mut self, unseen_pid: bool) {
+        if unseen_pid || self.scanned_at.elapsed() >= SCAN_TTL {
+            // Fail closed: keep previous PrivateSet if Toolhelp snapshot transiently fails.
+            if let Some(fresh) = PrivateSet::try_scan(&self.extra) {
+                self.set = fresh;
+                self.scanned_at = Instant::now();
+            }
+        }
+    }
+
     /// Collect all screen rectangles that must be blacked out right now (including recently closed
     /// private windows within 500 ms). Immediately re-scans processes if any visible window has an
     /// unseen PID.
     pub fn private_rects(&mut self) -> Vec<Rect> {
         let hwnds = enum_visible_top_windows();
         let unseen = hwnds.iter().any(|&h| !self.set.knows_pid(pid_of(h)));
-        if unseen || self.scanned_at.elapsed() >= SCAN_TTL {
-            self.set = PrivateSet::scan(&self.extra);
-            self.scanned_at = Instant::now();
-        }
+        self.refresh_if_needed(unseen);
         let now = Instant::now();
         let mut live = Vec::new();
         for h in hwnds {
@@ -235,27 +260,34 @@ impl PrivacyGuard {
         if pid == 0 {
             return false;
         }
-        if !self.set.knows_pid(pid) || self.scanned_at.elapsed() >= SCAN_TTL {
-            self.set = PrivateSet::scan(&self.extra);
-            self.scanned_at = Instant::now();
-        }
+        self.refresh_if_needed(!self.set.knows_pid(pid));
         self.set.is_private(pid)
+    }
+
+    /// Returns true if `h`, its `GA_ROOT`, OR its `GA_ROOTOWNER` belongs to a private process
+    /// (catches both CredentialUIBroker owned by Chrome and private-owned child dialogs).
+    pub fn is_hwnd_private(&mut self, h: HWND) -> bool {
+        if h.0.is_null() {
+            return false;
+        }
+        let pid_self = pid_of(h);
+        let root = unsafe { GetAncestor(h, GA_ROOT) };
+        let pid_root = if root.0.is_null() { 0 } else { pid_of(root) };
+        let owner = unsafe { GetAncestor(h, GA_ROOTOWNER) };
+        let pid_owner = if owner.0.is_null() { 0 } else { pid_of(owner) };
+        let unseen = !self.set.knows_pid(pid_self)
+            || !self.set.knows_pid(pid_root)
+            || !self.set.knows_pid(pid_owner);
+        self.refresh_if_needed(unseen);
+        self.set.is_private(pid_self)
+            || self.set.is_private(pid_root)
+            || self.set.is_private(pid_owner)
     }
 
     /// Returns an error if physical screen point `(x, y)` lies over a private window.
     pub fn check_point(&mut self, x: i32, y: i32) -> Result<(), String> {
         let h = unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x, y }) };
-        if h.0.is_null() {
-            return Ok(());
-        }
-        let root = unsafe { GetAncestor(h, GA_ROOTOWNER) };
-        let target = if root.0.is_null() { h } else { root };
-        let pid = pid_of(target);
-        if !self.set.knows_pid(pid) || self.scanned_at.elapsed() >= SCAN_TTL {
-            self.set = PrivateSet::scan(&self.extra);
-            self.scanned_at = Instant::now();
-        }
-        if self.set.is_private(pid) {
+        if self.is_hwnd_private(h) {
             return Err("refused: target point is inside a private/password-manager window".into());
         }
         Ok(())
@@ -264,17 +296,7 @@ impl PrivacyGuard {
     /// Returns an error if the current foreground window belongs to a private app.
     pub fn check_foreground(&mut self) -> Result<(), String> {
         let fg = unsafe { GetForegroundWindow() };
-        if fg.0.is_null() {
-            return Ok(());
-        }
-        let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
-        let target = if root.0.is_null() { fg } else { root };
-        let pid = pid_of(target);
-        if !self.set.knows_pid(pid) || self.scanned_at.elapsed() >= SCAN_TTL {
-            self.set = PrivateSet::scan(&self.extra);
-            self.scanned_at = Instant::now();
-        }
-        if self.set.is_private(pid) {
+        if self.is_hwnd_private(fg) {
             return Err("refused: foreground window is a private/password-manager app".into());
         }
         Ok(())
@@ -289,6 +311,11 @@ mod tests {
     fn private_process_matcher_catches_managers_and_extras() {
         let extra = vec!["mysecretapp".to_string()];
         assert!(is_private_process_name("1Password.exe", &extra));
+        assert!(is_private_process_name("keepassxc", &extra));
+        assert!(is_private_process_name(
+            r"C:\Program Files\KeePassXC\keepassxc.exe",
+            &extra
+        ));
         assert!(is_private_process_name("Bitwarden.exe", &extra));
         assert!(is_private_process_name("sv-face-1234abcd.exe", &extra));
         assert!(is_private_process_name("MySecretApp.exe", &extra));

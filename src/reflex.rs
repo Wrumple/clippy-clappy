@@ -44,19 +44,64 @@ fn known_app_target(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn looks_like_domain(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() || t.contains(' ') {
+/// Returns true if `target` is in the built-in safe application / URI allowlist.
+pub fn is_allowlisted_app_target(target: &str) -> bool {
+    let t = target.trim().to_ascii_lowercase();
+    matches!(
+        t.as_str(),
+        "notepad.exe"
+            | "calc.exe"
+            | "ms-settings:"
+            | "explorer.exe"
+            | "shell:downloads"
+            | "shell:desktop"
+            | "shell:personal"
+            | "wt.exe"
+            | "taskmgr.exe"
+            | "mspaint.exe"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "code"
+            | "spotify:"
+            | "discord:"
+            | "ms-screenclip:"
+    )
+}
+
+/// Validates a safe `http://` or `https://` URL (no control chars, quotes, whitespace, or cmd metachars).
+pub fn is_safe_http_url(url: &str) -> bool {
+    let t = url.trim();
+    let lower = t.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return false;
     }
-    if t.starts_with("http://") || t.starts_with("https://") {
-        return true;
+    if t.len() > 2048 {
+        return false;
     }
-    let Some((_, tld)) = t.rsplit_once('.') else {
+    !t.bytes().any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'"' | b'<' | b'>' | b'|' | b'^' | b'`'))
+}
+
+fn looks_like_domain(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty()
+        || t.bytes().any(|b| {
+            b <= 0x20 || b == 0x7F || matches!(b, b'"' | b'<' | b'>' | b'|' | b'^' | b'`' | b'&' | b';')
+        })
+    {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return is_safe_http_url(t);
+    }
+    let host_part = t.split('/').next().unwrap_or(t);
+    let Some((_, tld)) = host_part.rsplit_once('.') else {
         return false;
     };
     matches!(
-        tld.split('/').next().unwrap_or("").to_ascii_lowercase().as_str(),
+        tld.to_ascii_lowercase().as_str(),
         "com" | "org" | "net" | "io" | "dev" | "ai" | "gg" | "gov" | "edu" | "co" | "app" | "xyz" | "tv" | "me"
     )
 }
@@ -192,7 +237,8 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
             if looks_like_domain(arg) {
                 // Preserve original casing of URL path if user typed one.
                 let orig_arg = raw[prefix.len()..].trim().trim_end_matches(['.', '!', '?']);
-                let url = if orig_arg.starts_with("http://") || orig_arg.starts_with("https://") {
+                let orig_lower = orig_arg.to_ascii_lowercase();
+                let url = if orig_lower.starts_with("http://") || orig_lower.starts_with("https://") {
                     orig_arg.to_string()
                 } else {
                     format!("https://{orig_arg}")
@@ -279,7 +325,8 @@ pub fn extract_launch_prefix(prompt: &str) -> Option<(ReflexPlan, String)> {
             }
             if looks_like_domain(arg) {
                 let orig_arg = first[prefix.len()..].trim();
-                let url = if orig_arg.starts_with("http://") || orig_arg.starts_with("https://") {
+                let orig_lower = orig_arg.to_ascii_lowercase();
+                let url = if orig_lower.starts_with("http://") || orig_lower.starts_with("https://") {
                     orig_arg.to_string()
                 } else {
                     format!("https://{orig_arg}")
@@ -328,5 +375,13 @@ mod tests {
         assert!(matches!(&plan.actions[0], Action::OpenApp { target } if target == "ms-settings:"));
         assert!(matches!(&plan.actions[1], Action::WaitFor { text, .. } if text == "Settings"));
         assert!(rest.contains("check Windows Update"));
+    }
+
+    #[test]
+    fn rejects_shell_metachar_urls_and_handles_uppercase_scheme() {
+        assert!(try_match("open https://example.com&calc.exe").is_none());
+        assert!(try_match("go to a.com/&calc.exe").is_none());
+        let p = try_match("Open HTTPS://Example.com").unwrap();
+        assert!(matches!(&p.actions[0], Action::OpenApp { target } if target == "HTTPS://Example.com"));
     }
 }
