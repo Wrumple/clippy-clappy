@@ -13,6 +13,7 @@ pub mod playbook;
 pub mod privacy;
 pub mod providers;
 pub mod reflex;
+pub mod som;
 pub mod takeover;
 pub mod tools;
 pub mod transport;

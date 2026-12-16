@@ -168,6 +168,10 @@ impl ManagedLlamaServer {
             .arg("512")
             .arg("-fa")
             .arg("on")
+            .arg("-ctk")
+            .arg("f16")
+            .arg("-ctv")
+            .arg("f16")
             .arg("-cram")
             .arg("2048")
             .arg("-t")
@@ -176,7 +180,7 @@ impl ManagedLlamaServer {
             .arg(batch_threads.to_string())
             .arg("--parallel")
             .arg("1")
-            .arg("--no-webui")
+            .arg("--no-ui")
             .arg("--alias")
             .arg(&assets.model_name);
 

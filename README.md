@@ -5,10 +5,17 @@ Insanely fast, model-agnostic, local-first desktop copilot written in pure Rust 
 ## Why it beats Skydive locally
 
 - **0-ms local reflexes:** handles single-step commands (open apps/folders, URLs, web search, scroll, window snap, zoom, shortcuts, focus) in **15-31 ms** with zero model call.
-- **Native MRPO GUI-Owl-1.5 harness:** automatically speaks `GUI-Owl-1.5`'s exact RL-trained `<tools>computer_use</tools>` grammar with KV-cache prefix warmup (`cache_prompt: true`), `temperature: 0.0`, `stop: ["</tool_call>"]`, 28-px Qwen3-VL ViT patch alignment (`1008x616`), and a 2-frame sliding visual window.
-- **Managed Vulkan `llama-server` auto-start:** detects `%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe` + local GGUF + `mmproj` and launches silently (`CREATE_NO_WINDOW`) with full Vulkan GPU offload (`-ngl 99 --mmproj-offload -fa on -cram 2048 --image-max-tokens 768`).
+- **Native MRPO GUI-Owl-1.5 harness:** automatically speaks `GUI-Owl-1.5`'s compact RL-trained `<tools>computer_use</tools>` grammar with append-only KV-cache prefix reuse (`cache_prompt: true`), `temperature: 0.0`, `stop: ["</tool_call>"]`, 28-px Qwen3-VL ViT patch alignment (`784x476`), and a 2-frame sliding visual window.
+- **Managed Vulkan `llama-server` auto-start:** detects `%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe` + local GGUF + `mmproj` and launches silently (`CREATE_NO_WINDOW`) with full Vulkan GPU offload (`-ngl 99 -fa on -ub 512 -ctk f16 -ctv f16 -cram 2048 --mmproj-offload --image-max-tokens 768 --no-ui`).
+- **Pre-launch app/URL prefix:** multi-step prompts like `"Open Settings and check Windows Update"` launch the app and run `wait_for` in ~150 ms before Turn 1, skipping 2-3 model round trips.
 - **Magnetic UIA Snap (~2 ms) + Direct UIA InvokePattern (~10 ms):** clicks snap to exact Windows UI Automation button centers or invoke controls directly without moving the mouse, with local Windows Media OCR fallback for Qt/DirectX/OpenGL/canvas apps.
-- **2x Native-Res Zoom-In Crop Refinement (<2 ms crop):** when a click lands on a dense non-UIA target (icon/SVG/canvas), crops a crisp native `560x560` patch from the already-captured WGC frame and runs a fast one-shot coordinate refinement.
+- **Adaptive Stuck-Turn SoM + 2x Zoom-In Crop (<2 ms crop):** normal turns send clean frames (1-7 px accuracy on 1080p); if an action produces no visual change, burns numbered Set-of-Mark badges and runs a 560x560 native-res zoom refinement automatically.
+
+## Measured local performance (Ryzen AI 9 465 / Radeon 880M Vulkan / 31.2 GB RAM)
+
+- **0-ms local reflexes:** 15-31 ms (open apps/URLs/search/scroll/shortcuts/snap)
+- **WGC + Privacy Blackout + 28-px Downscale + JPEG:** 16.9-25.2 ms median (1.9 ms 560x560 native crop, 75 us idle skip)
+- **Vulkan `GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M` + `mmproj-f16`:** 456.7 t/s prompt eval, 19.5 t/s decode, 940 ms KV warmup, **1.4-2.2 s** cached-frame turn / **2.8-3.8 s** fresh-frame turn, **1.0-7.1 px** click accuracy on 1080p dense UI (**2.2 px** with 2x zoom crop)
 - **Stuck-loop self-recovery + local playbook memory:** detects visual no-ops via WGC thumbnail diff, injects self-correction hints, and saves successful non-private workflows locally so repeat tasks finish faster.
 - **Pure-Win32 `Ctrl+Alt+Space` floating command bar + mid-task steering:** zero Electron/WebView2 (<3 ms pop-up, excluded from capture via `WDA_EXCLUDEFROMCAPTURE`); type anytime while running to steer mid-task.
 - **Persistent WGC + cached WIC pipeline:** ~17-25 ms median full-frame capture on 2880x1800 @ 200% DPI (75 us idle skip) with local privacy blackout before downscale or encode.

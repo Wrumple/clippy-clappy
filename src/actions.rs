@@ -37,8 +37,8 @@ pub enum Action {
         normalized: bool,
     },
     Drag {
-        from_x: i32,
-        from_y: i32,
+        from_x: Option<i32>,
+        from_y: Option<i32>,
         to_x: i32,
         to_y: i32,
         button: String,
@@ -147,8 +147,8 @@ pub fn parse_actions(v: &Value) -> Result<Vec<Action>, String> {
                 normalized: norm,
             },
             "drag" => Action::Drag {
-                from_x: i_of("from_x")?,
-                from_y: i_of("from_y")?,
+                from_x: item.get("from_x").and_then(Value::as_i64).map(|n| n as i32),
+                from_y: item.get("from_y").and_then(Value::as_i64).map(|n| n as i32),
                 to_x: i_of("to_x")?,
                 to_y: i_of("to_y")?,
                 button: item
@@ -403,7 +403,7 @@ fn do_click(x: i32, y: i32, button: &str, count: u32, speed: Speed, takeover: &T
 }
 
 fn do_type(text: &str) -> Result<(), String> {
-    let mut ins = Vec::with_capacity(text.len() * 2);
+    let mut ins = Vec::with_capacity(text.len() * 4);
     for ch in text.chars() {
         match ch {
             '\n' => {
@@ -414,6 +414,27 @@ fn do_type(text: &str) -> Result<(), String> {
             '\t' => {
                 ins.push(key_in(VK_TAB, false));
                 ins.push(key_in(VK_TAB, true));
+            }
+            c if c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E => {
+                // Use real VK keycodes for printable ASCII so Calculator, terminals, and games
+                // that ignore KEYEVENTF_UNICODE receive every character cleanly (OpenDive trick).
+                let scanned = unsafe { VkKeyScanW(c as u16) };
+                let shift_state = (scanned >> 8) & 0xFF;
+                let vk = (scanned as u16) & 0xFF;
+                if scanned != -1 && (shift_state == 0 || shift_state == 1) && vk != 0 {
+                    let need_shift = shift_state == 1;
+                    if need_shift {
+                        ins.push(key_in(VK_SHIFT, false));
+                    }
+                    ins.push(key_in(VIRTUAL_KEY(vk), false));
+                    ins.push(key_in(VIRTUAL_KEY(vk), true));
+                    if need_shift {
+                        ins.push(key_in(VK_SHIFT, true));
+                    }
+                } else {
+                    ins.push(unicode_in(c as u16, false));
+                    ins.push(unicode_in(c as u16, true));
+                }
             }
             _ => {
                 let mut buf = [0u16; 2];
@@ -591,7 +612,10 @@ pub fn run_batch(
                 button,
                 normalized,
             } => {
-                let a = resolve_point(*from_x, *from_y, *normalized, monitor);
+                let a = match (*from_x, *from_y) {
+                    (Some(fx), Some(fy)) => resolve_point(fx, fy, *normalized, monitor),
+                    _ => cursor_pos(),
+                };
                 let b = resolve_point(*to_x, *to_y, *normalized, monitor);
                 priv_guard
                     .check_point(a.0, a.1)

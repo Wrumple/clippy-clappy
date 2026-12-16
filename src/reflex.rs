@@ -237,6 +237,69 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
     None
 }
 
+/// Smart Pre-Launch Prefix Extractor:
+/// For multi-step prompts like `"Open Settings and check Windows Update"` or
+/// `"Go to github.com and search for rust"`, extracts the instant local launch + `wait_for`
+/// step (~150 ms) and returns the remaining sub-task for the vision model, saving 2-3 VLM turns!
+pub fn extract_launch_prefix(prompt: &str) -> Option<(ReflexPlan, String)> {
+    let raw = prompt.trim();
+    let lower = raw.to_ascii_lowercase();
+    let (sep_idx, sep_len) = lower
+        .find(" and then ")
+        .map(|i| (i, 10))
+        .or_else(|| lower.find(" then ").map(|i| (i, 6)))
+        .or_else(|| lower.find(" and ").map(|i| (i, 5)))?;
+
+    let first = raw[..sep_idx].trim();
+    let rest = raw[sep_idx + sep_len..].trim();
+    if first.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let first_lower = first.to_ascii_lowercase();
+    for prefix in ["open ", "launch ", "start ", "go to ", "visit "] {
+        if let Some(arg) = first_lower.strip_prefix(prefix) {
+            let arg = arg.trim();
+            if let Some((label, target)) = known_app_target(arg) {
+                let mut acts = vec![Action::OpenApp {
+                    target: target.into(),
+                }];
+                if !target.starts_with("shell:") && !target.starts_with("ms-screenclip:") {
+                    acts.push(Action::WaitFor {
+                        text: label.into(),
+                        timeout_ms: 3_500,
+                    });
+                }
+                return Some((
+                    ReflexPlan {
+                        summary: format!("Pre-launched {label}"),
+                        actions: acts,
+                    },
+                    format!("In {label} (now open): {rest}"),
+                ));
+            }
+            if looks_like_domain(arg) {
+                let orig_arg = first[prefix.len()..].trim();
+                let url = if orig_arg.starts_with("http://") || orig_arg.starts_with("https://") {
+                    orig_arg.to_string()
+                } else {
+                    format!("https://{orig_arg}")
+                };
+                return Some((
+                    ReflexPlan {
+                        summary: format!("Pre-opened {url}"),
+                        actions: vec![
+                            Action::OpenApp { target: url.clone() },
+                            Action::Wait { ms: 700 },
+                        ],
+                    },
+                    format!("On {url} (now opening in browser): {rest}"),
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +320,13 @@ mod tests {
     fn leaves_multistep_prompts_to_the_model() {
         assert!(try_match("open settings and turn on dark mode").is_none());
         assert!(try_match("click the blue submit button").is_none());
+    }
+
+    #[test]
+    fn extracts_prelaunch_prefix_for_multistep_tasks() {
+        let (plan, rest) = extract_launch_prefix("Open Settings and check Windows Update").unwrap();
+        assert!(matches!(&plan.actions[0], Action::OpenApp { target } if target == "ms-settings:"));
+        assert!(matches!(&plan.actions[1], Action::WaitFor { text, .. } if text == "Settings"));
+        assert!(rest.contains("check Windows Update"));
     }
 }

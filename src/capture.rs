@@ -766,6 +766,25 @@ impl ScreenStream {
         }))
     }
 
+    /// Produce a Set-of-Mark annotated JPEG of the latest captured screen frame (used on stuck/retry turns).
+    pub fn som_jpeg_for(&self, elements: &[crate::ground::UiElement]) -> Result<(Vec<u8>, String), String> {
+        let raw = self
+            .last_masked
+            .as_ref()
+            .ok_or("no cached screen image for SoM")?;
+        let (raw_tw, raw_th) = fit(raw.w, raw.h, self.max_edge);
+        let tw = ((raw_tw / 28).max(1) * 28).min(raw.w);
+        let th = ((raw_th / 28).max(1) * 28).min(raw.h);
+        let scaled = if tw != raw.w || th != raw.h {
+            downscale_fast(raw, tw, th)
+        } else {
+            raw.clone()
+        };
+        let (marked, legend) = crate::som::annotate_som(&scaled, elements);
+        let jpeg = self.encoder.encode_jpeg(&marked, self.jpeg_quality)?;
+        Ok((jpeg, legend))
+    }
+
     /// Crop a crisp full-native-res patch (aligned to 28 px) around screen point `(px, py)`
     /// from the already-privacy-masked WGC buffer in <3 ms for 2x Zoom-In Refinement.
     pub fn crop_around(&self, px: i32, py: i32, size_px: u32) -> Result<(Vec<u8>, Rect), String> {

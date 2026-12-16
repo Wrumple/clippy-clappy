@@ -29,7 +29,8 @@ SPEED & VISION OPTIONS:
   --no-ground          Disable automatic UIA/OCR clickable map alongside frames
   --no-reflex          Disable 0-ms local reflexes (send every command to the model)
   --no-snap            Disable Magnetic UIA Snap (~2 ms exact control centering)
-  --no-zoom-refine     Disable 2x native-res Zoom-In Crop refinement on dense non-UIA targets
+  --zoom-refine        Always run 2x native-res Zoom-In Crop on non-UIA clicks (auto on retries)
+  --no-zoom-refine     Disable 2x native-res Zoom-In Crop refinement
   --no-auto-server     Do not auto-launch local Vulkan llama-server
   --no-composer        Disable Ctrl+Alt+Space floating command bar
   --no-playbooks       Disable local task playbook memory
@@ -140,6 +141,10 @@ fn main() -> ExitCode {
             }
             "--no-snap" => {
                 cfg.magnetic_snap = false;
+                Ok(())
+            }
+            "--zoom-refine" => {
+                cfg.zoom_refine = true;
                 Ok(())
             }
             "--no-zoom-refine" => {

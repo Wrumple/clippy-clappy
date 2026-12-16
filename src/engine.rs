@@ -347,13 +347,16 @@ fn capture_turn_frame(
 
 /// Upgrade any predicted coordinate click in `tc` using:
 /// 1) Magnetic UIA Snap (~2 ms) onto exact interactive Windows control centers;
-/// 2) 2x Native-Res Zoom-In Crop refinement when clicking dense non-UIA targets (icons/canvas/SVG).
+/// 2) 2x Native-Res Zoom-In Crop refinement when explicitly enabled (`--zoom-refine`) OR on
+///    stuck/recovery turns (`force_zoom`).
 fn refine_tool_call_precision(
     cfg: &RunConfig,
     session: &dyn VisionModelSession,
     stream: &ScreenStream,
     tc: &ToolCall,
     monitor: Rect,
+    fallback_hint: &str,
+    force_zoom: bool,
 ) -> ToolCall {
     if tc.name != "run_actions" {
         return tc.clone();
@@ -370,7 +373,11 @@ fn refine_tool_call_precision(
         if is_click
             && let (Some(x), Some(y)) = (a["x"].as_i64(), a["y"].as_i64())
         {
-            let hint = a["hint"].as_str().unwrap_or("").to_string();
+            let hint = a["hint"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_hint)
+                .to_string();
             let (px, py) = actions::resolve_point(x as i32, y as i32, norm, monitor);
 
             // 1. Magnetic UIA Snap (~2 ms)
@@ -392,9 +399,9 @@ fn refine_tool_call_precision(
                 }
             }
 
-            // 2. Coarse-to-fine 2x Zoom-In Crop Refinement on non-UIA targets (canvas / icon / SVG)
+            // 2. Coarse-to-fine 2x Zoom-In Crop Refinement when opted-in OR recovering from a miss
             if !snapped
-                && cfg.zoom_refine
+                && (cfg.zoom_refine || force_zoom)
                 && !hint.is_empty()
                 && let Ok((crop_jpeg, crop_rect)) = stream.crop_around(px, py, 560)
                 && let Some((cx_norm, cy_norm, ref_ms)) = session.refine_click_crop(&crop_jpeg, &hint)
@@ -457,9 +464,41 @@ fn execute_task(
         return Ok(());
     }
 
-    let mut pending_user: Option<&str> = Some(prompt);
+    // 1b. Smart Pre-Launch Prefix: e.g. "Open Settings and check Windows Update" launches Settings
+    // + wait_for in ~150 ms BEFORE Turn 1 so the vision model starts right inside the target app!
+    let mut active_prompt = prompt.to_string();
+    if cfg.use_reflexes
+        && let Some((pre_plan, remaining_task)) = reflex::extract_launch_prefix(prompt)
+    {
+        let t0 = Instant::now();
+        ov.set_status(StatusMode::Acting, &pre_plan.summary);
+        let mut hooks = ReflexHooks {
+            overlay: ov.clone(),
+        };
+        let out = actions::run_batch(
+            &pre_plan.actions,
+            monitor_rect,
+            cfg.speed,
+            tk,
+            &cfg.extra_private,
+            cfg.dry_run,
+            &mut hooks,
+        );
+        if out.stopped.is_none() {
+            eprintln!(
+                "[pre-launch {}ms] {} -> handing off to model",
+                t0.elapsed().as_millis(),
+                pre_plan.summary
+            );
+            active_prompt = remaining_task;
+            stream.wait_until_settled(Duration::from_millis(220));
+        }
+    }
+
+    let mut pending_user: Option<&str> = Some(&active_prompt);
     let mut pending_results: Vec<ToolResultMsg> = Vec::new();
     let mut need_frame = true;
+    let mut use_som_this_turn = false;
     let mut last_action_sig = String::new();
     let mut repeat_count = 0u8;
     let mut recorded_steps: Vec<String> = Vec::new();
@@ -504,10 +543,24 @@ fn execute_task(
 
         ov.set_status(StatusMode::Acting, format!("Step {step_idx}"));
         let (frame_opt, cap_ms, ground_ms) = if need_frame {
-            let (f, c, g, masked_n) =
+            let (mut f, c, g, masked_n) =
                 capture_turn_frame(stream, watcher, cfg.hybrid_grounding, &cfg.extra_private)?;
             if masked_n > 0 {
                 saw_private_screen = true;
+            }
+            // Adaptive Stuck-Turn Set-of-Mark (SoM): burn numbered amber badges onto recovery frame!
+            if use_som_this_turn {
+                if let Some(fg) = ground::resolve_window("foreground", &cfg.extra_private) {
+                    let elems = ground::read_uia_elements(fg.h(), monitor_rect, 24);
+                    if !elems.is_empty()
+                        && let Ok((som_jpeg, legend)) = stream.som_jpeg_for(&elems)
+                    {
+                        f.jpeg = som_jpeg;
+                        f.grounding_text = Some(legend);
+                        eprintln!("[som] overlaid {} numbered recovery targets", elems.len());
+                    }
+                }
+                use_som_this_turn = false;
             }
             (Some(f), c, g)
         } else {
@@ -560,8 +613,17 @@ fn execute_task(
         let mut finished = false;
         let mut sig_this_step = String::new();
 
+        let recovery_turn = repeat_count >= 1;
         for tc in &turn.tool_calls {
-            let refined = refine_tool_call_precision(cfg, &*session, stream, tc, monitor_rect);
+            let refined = refine_tool_call_precision(
+                cfg,
+                &*session,
+                stream,
+                tc,
+                monitor_rect,
+                &active_prompt,
+                recovery_turn,
+            );
             sig_this_step.push_str(&refined.name);
             sig_this_step.push(':');
             sig_this_step.push_str(&refined.args.to_string());
@@ -620,8 +682,9 @@ fn execute_task(
         if mutated {
             let saw_change = stream.wait_until_settled(max_settle(cfg.speed));
             if !saw_change || repeat_count >= 1 {
+                use_som_this_turn = true;
                 session.push_feedback(
-                    "Your last action caused no visible screen change or repeated an earlier step. Pick a different element, try double-clicking, or use a keyboard shortcut.",
+                    "Your last action caused no visible screen change or repeated an earlier step. Use the numbered target badges on this frame, try double-clicking, or use a keyboard shortcut.",
                 );
             }
             need_frame = true;
