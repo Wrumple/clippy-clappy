@@ -307,6 +307,7 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             spk.as_ref(),
             prompt,
             Some(&steer_rx),
+            true,
             &mut sink,
         )?;
         if cfg.once {
@@ -371,6 +372,7 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             spk.as_ref(),
             cmd,
             Some(&steer_rx),
+            true,
             &mut sink,
         ) {
             eprintln!("[error] {e}");
@@ -530,6 +532,7 @@ pub fn execute_task_events(
     speaker: Option<&SpeakerHandle>,
     prompt: &str,
     steer_rx: Option<&mpsc::Receiver<String>>,
+    echo_stdout: bool,
     on_event: &mut dyn FnMut(TaskEvent),
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
@@ -539,12 +542,16 @@ pub fn execute_task_events(
         Intent::Chat => {
             ov.set_status(StatusMode::Acting, "Replying");
             let mut on_tok = |chunk: &str| {
-                print!("{chunk}");
-                let _ = io::stdout().flush();
+                if echo_stdout {
+                    print!("{chunk}");
+                    let _ = io::stdout().flush();
+                }
                 on_event(TaskEvent::Token(chunk.to_string()));
             };
             let (reply, ms) = session.chat_reply(prompt, None, &mut on_tok)?;
-            println!();
+            if echo_stdout {
+                println!();
+            }
             ov.set_status(StatusMode::Listening, session.label());
             ov.set_caption(&reply);
             if let Some(sp) = speaker {
@@ -567,12 +574,16 @@ pub fn execute_task_events(
                 )));
             }
             let mut on_tok = |chunk: &str| {
-                print!("{chunk}");
-                let _ = io::stdout().flush();
+                if echo_stdout {
+                    print!("{chunk}");
+                    let _ = io::stdout().flush();
+                }
                 on_event(TaskEvent::Token(chunk.to_string()));
             };
             let (reply, ms) = session.chat_reply(prompt, Some(&f), &mut on_tok)?;
-            println!();
+            if echo_stdout {
+                println!();
+            }
             ov.set_status(StatusMode::Listening, session.label());
             ov.set_caption(&reply);
             if let Some(sp) = speaker {
@@ -612,7 +623,9 @@ pub fn execute_task_events(
         }
         let ms = t0.elapsed().as_millis();
         ov.set_caption(&plan.summary);
-        println!("[reflex {ms}ms] {}", plan.summary);
+        if echo_stdout {
+            println!("[reflex {ms}ms] {}", plan.summary);
+        }
         if let Some(sp) = speaker {
             sp.speak(&plan.summary);
         }
@@ -658,7 +671,9 @@ pub fn execute_task_events(
                 .unwrap_or_else(|| format!("Clicked {target_text:?}"));
             ov.set_status(StatusMode::Listening, session.label());
             ov.set_caption(&msg);
-            println!("[uia-reflex {ms}ms] {msg}");
+            if echo_stdout {
+                println!("[uia-reflex {ms}ms] {msg}");
+            }
             if let Some(sp) = speaker {
                 sp.speak(&format!("Clicked {target_text}"));
             }
@@ -761,7 +776,9 @@ pub fn execute_task_events(
             }
             let summary = format!("Clicked {:?} ({})", el.name, el.kind);
             ov.set_caption(&summary);
-            println!("[uia-instant {uia_ms}ms] {summary}");
+            if echo_stdout {
+                println!("[uia-instant {uia_ms}ms] {summary}");
+            }
             if let Some(sp) = speaker {
                 sp.speak(&format!("Clicked {}", el.name));
             }
@@ -811,7 +828,9 @@ pub fn execute_task_events(
                         }
                         let summary = format!("Clicked {:?} ({})", el.name, el.kind);
                         ov.set_caption(&summary);
-                        println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        if echo_stdout {
+                            println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        }
                         if let Some(sp) = speaker {
                             sp.speak(&format!("Clicked {}", el.name));
                         }
@@ -857,7 +876,9 @@ pub fn execute_task_events(
                         }
                         let summary = format!("Typed {text:?} into {:?}", el.name);
                         ov.set_caption(&summary);
-                        println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        if echo_stdout {
+                            println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        }
                         if let Some(sp) = speaker {
                             sp.speak(&format!("Typed {text}"));
                         }
@@ -962,8 +983,10 @@ pub fn execute_task_events(
         let mut streamed_any = false;
         let mut cap_buf = String::new();
         let mut on_tok = |chunk: &str| {
-            print!("{chunk}");
-            let _ = io::stdout().flush();
+            if echo_stdout {
+                print!("{chunk}");
+                let _ = io::stdout().flush();
+            }
             streamed_any = true;
             cap_buf.push_str(chunk);
             if cap_buf.len() >= 12 {
@@ -986,7 +1009,7 @@ pub fn execute_task_events(
             &mut on_tok,
         )?;
         pending_results.clear();
-        if streamed_any {
+        if streamed_any && echo_stdout {
             println!();
         }
 
@@ -997,6 +1020,17 @@ pub fn execute_task_events(
         );
 
         if turn.tool_calls.is_empty() {
+            let reply_clean = crate::voice::clean_for_speech(&turn.text);
+            if !reply_clean.is_empty() {
+                if let Some(sp) = speaker {
+                    sp.speak(&reply_clean);
+                }
+                on_event(TaskEvent::Reply {
+                    text: reply_clean,
+                    ms: turn.latency_ms + cap_ms,
+                    tier: "vision",
+                });
+            }
             ov.set_status(StatusMode::Listening, session.label());
             return Ok(());
         }
@@ -1073,7 +1107,9 @@ pub fn execute_task_events(
             if out.finished {
                 finished = true;
                 if let Some(sum) = out.final_summary {
-                    println!("[done] {sum}");
+                    if echo_stdout {
+                        println!("[done] {sum}");
+                    }
                     if let Some(sp) = speaker {
                         sp.speak(&sum);
                     }

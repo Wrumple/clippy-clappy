@@ -317,6 +317,7 @@ fn run_rpc_prompt(
         if cfg.speak_replies { Some(spk) } else { None },
         prompt,
         Some(steer_rx),
+        false,
         &mut on_ev,
     );
     match res {
