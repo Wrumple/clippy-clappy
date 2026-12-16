@@ -5,8 +5,10 @@
 //! - Press Enter to send a task or live steering update mid-run; Esc hides immediately.
 
 use crate::capture::Rect;
+use std::cell::Cell;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -14,6 +16,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, RegisterHotKey, SetFocus, UnregisterHotKey, VK_ESCAPE,
     VK_RETURN, VK_SPACE,
@@ -30,6 +33,40 @@ struct ComposerState {
     bg_brush: HBRUSH,
     tx: mpsc::Sender<String>,
     orig_edit_proc: isize,
+    shown_at: Cell<Option<Instant>>,
+}
+
+/// Force-focus a topmost popup reliably on Windows 11 even when invoked from a background process.
+unsafe fn activate_popup(hwnd: HWND, edit: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let my_tid = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != my_tid {
+                let _ = AttachThreadInput(fg_tid, my_tid, true);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(fg_tid, my_tid, false);
+            }
+        }
+        let _ = SetFocus(Some(edit));
+    }
 }
 
 unsafe extern "system" fn edit_subclass_proc(
@@ -43,6 +80,10 @@ unsafe extern "system" fn edit_subclass_proc(
     if !ptr.is_null() {
         // Shared immutable ref: SetWindowTextW / ShowWindow re-enter WndProc synchronously.
         let st = unsafe { &*ptr };
+        if msg == WM_CHAR && (w.0 == 0x0D || w.0 == 0x1B) {
+            // Swallow Enter / Esc WM_CHAR so single-line EDIT never triggers MessageBeep.
+            return LRESULT(0);
+        }
         if msg == WM_KEYDOWN {
             let vk = w.0 as u16;
             if vk == VK_RETURN.0 {
@@ -79,15 +120,28 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                 if unsafe { IsWindowVisible(hwnd) }.as_bool() {
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                 } else {
-                    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
-                    let _ = unsafe { SetForegroundWindow(hwnd) };
-                    let _ = unsafe { SetFocus(Some(st.edit)) };
+                    st.shown_at.set(Some(Instant::now()));
+                    unsafe { activate_popup(hwnd, st.edit) };
                 }
             }
             return LRESULT(0);
         }
+        WM_SYSCOMMAND if (w.0 & 0xFFF0) == SC_KEYMENU as usize => {
+            // Releasing Alt after Ctrl+Alt+Space must not open a system menu or steal focus.
+            return LRESULT(0);
+        }
         WM_ACTIVATE if (w.0 & 0xFFFF) == 0 => {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            let within_grace = if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                st.shown_at
+                    .get()
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+            } else {
+                false
+            };
+            if !within_grace {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
             return LRESULT(0);
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
@@ -248,6 +302,7 @@ impl FloatingComposer {
                         bg_brush,
                         tx,
                         orig_edit_proc,
+                        shown_at: Cell::new(None),
                     });
                     let ptr = Box::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -261,6 +316,8 @@ impl FloatingComposer {
                     .is_err()
                     {
                         eprintln!("[composer] Ctrl+Alt+Space hotkey already registered by another app");
+                    } else {
+                        eprintln!("[composer] ready (Ctrl+Alt+Space)");
                     }
                     h2.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
                     if s2.load(std::sync::atomic::Ordering::SeqCst) {
