@@ -40,6 +40,53 @@ fn known_app_target(name: &str) -> Option<(&'static str, &'static str)> {
         "spotify" => Some(("Spotify", "spotify:")),
         "discord" => Some(("Discord", "discord:")),
         "snipping tool" | "screenshot" => Some(("Snipping Tool", "ms-screenclip:")),
+        "store" | "microsoft store" => Some(("Microsoft Store", "ms-windows-store:")),
+        "clock" | "timer" | "alarm" => Some(("Clock", "ms-clock:")),
+        "photos" => Some(("Photos", "ms-photos:")),
+        "steam" => Some(("Steam", "steam:")),
+        "obsidian" => Some(("Obsidian", "obsidian:")),
+        _ => None,
+    }
+}
+
+/// Popular websites matched without requiring `.com` (instant ~15 ms launch, zero LLM tokens).
+fn known_site_url(name: &str) -> Option<(&'static str, &'static str)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "youtube" | "yt" => Some(("YouTube", "https://www.youtube.com")),
+        "google" => Some(("Google", "https://www.google.com")),
+        "gmail" => Some(("Gmail", "https://mail.google.com")),
+        "github" | "gh" => Some(("GitHub", "https://github.com")),
+        "reddit" => Some(("Reddit", "https://www.reddit.com")),
+        "twitch" => Some(("Twitch", "https://www.twitch.tv")),
+        "netflix" => Some(("Netflix", "https://www.netflix.com")),
+        "amazon" => Some(("Amazon", "https://www.amazon.com")),
+        "twitter" | "x" => Some(("X", "https://x.com")),
+        "chatgpt" => Some(("ChatGPT", "https://chatgpt.com")),
+        "claude" => Some(("Claude", "https://claude.ai")),
+        "perplexity" => Some(("Perplexity", "https://www.perplexity.ai")),
+        "wikipedia" | "wiki" => Some(("Wikipedia", "https://en.wikipedia.org")),
+        "maps" | "google maps" => Some(("Google Maps", "https://maps.google.com")),
+        "drive" | "google drive" => Some(("Google Drive", "https://drive.google.com")),
+        "docs" | "google docs" => Some(("Google Docs", "https://docs.google.com")),
+        "sheets" | "google sheets" => Some(("Google Sheets", "https://sheets.google.com")),
+        "calendar" | "google calendar" => Some(("Google Calendar", "https://calendar.google.com")),
+        "outlook" => Some(("Outlook", "https://outlook.live.com")),
+        "hacker news" | "hn" => Some(("Hacker News", "https://news.ycombinator.com")),
+        "stackoverflow" | "stack overflow" => Some(("Stack Overflow", "https://stackoverflow.com")),
+        "linkedin" => Some(("LinkedIn", "https://www.linkedin.com")),
+        "instagram" | "ig" => Some(("Instagram", "https://www.instagram.com")),
+        "tiktok" => Some(("TikTok", "https://www.tiktok.com")),
+        "facebook" | "fb" => Some(("Facebook", "https://www.facebook.com")),
+        "whatsapp" => Some(("WhatsApp", "https://web.whatsapp.com")),
+        "slack" => Some(("Slack", "https://app.slack.com")),
+        "notion" => Some(("Notion", "https://www.notion.so")),
+        "figma" => Some(("Figma", "https://www.figma.com")),
+        "linear" => Some(("Linear", "https://linear.app")),
+        "vercel" => Some(("Vercel", "https://vercel.com")),
+        "huggingface" | "hf" | "hugging face" => Some(("Hugging Face", "https://huggingface.co")),
+        "polymarket" => Some(("Polymarket", "https://polymarket.com")),
+        "weather" => Some(("Weather", "https://www.weather.gov")),
+        "news" | "google news" => Some(("Google News", "https://news.google.com")),
         _ => None,
     }
 }
@@ -67,6 +114,11 @@ pub fn is_allowlisted_app_target(target: &str) -> bool {
             | "spotify:"
             | "discord:"
             | "ms-screenclip:"
+            | "ms-windows-store:"
+            | "ms-clock:"
+            | "ms-photos:"
+            | "steam:"
+            | "obsidian:"
     )
 }
 
@@ -166,6 +218,15 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "minimize" | "minimize window" => Some(("Minimized window", "win+down")),
         "maximize" | "maximize window" => Some(("Maximized window", "win+up")),
         "show desktop" => Some(("Toggled desktop", "win+d")),
+        "close window" | "close app" => Some(("Closed window", "alt+f4")),
+        "mute" | "unmute" | "toggle mute" => Some(("Toggled mute", "volumemute")),
+        "volume up" | "louder" => Some(("Volume up", "volumeup")),
+        "volume down" | "quieter" => Some(("Volume down", "volumedown")),
+        "play" | "pause" | "play pause" | "resume media" | "pause media" => {
+            Some(("Toggled playback", "mediaplay"))
+        }
+        "next track" | "next song" | "skip track" => Some(("Next track", "medianext")),
+        "previous track" | "prev track" | "previous song" => Some(("Previous track", "mediaprev")),
         _ => None,
     };
     if let Some((summary, combo)) = simple_hotkey {
@@ -222,7 +283,7 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         _ => {}
     }
 
-    // 3. Open URL / known app
+    // 3. Open URL / known app / popular site (without needing `.com`!)
     for prefix in ["open ", "launch ", "start ", "go to ", "visit "] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let arg = rest.trim();
@@ -231,6 +292,14 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
                     summary: format!("Opened {label}"),
                     actions: vec![Action::OpenApp {
                         target: target.into(),
+                    }],
+                });
+            }
+            if let Some((label, url)) = known_site_url(arg) {
+                return Some(ReflexPlan {
+                    summary: format!("Opened {label}"),
+                    actions: vec![Action::OpenApp {
+                        target: url.into(),
                     }],
                 });
             }
@@ -251,21 +320,74 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         }
     }
 
-    // 4. Web search reflex
-    for prefix in ["search for ", "google ", "web search "] {
+    // 4. Direct site search reflexes (`search youtube for ...`, `youtube ...`, `google ...`, etc.)
+    const SITE_SEARCHES: &[(&str, &str, &str)] = &[
+        ("search youtube for ", "YouTube", "https://www.youtube.com/results?search_query="),
+        ("youtube search ", "YouTube", "https://www.youtube.com/results?search_query="),
+        ("youtube ", "YouTube", "https://www.youtube.com/results?search_query="),
+        ("search reddit for ", "Reddit", "https://www.reddit.com/search/?q="),
+        ("reddit ", "Reddit", "https://www.reddit.com/search/?q="),
+        ("search github for ", "GitHub", "https://github.com/search?q="),
+        ("github ", "GitHub", "https://github.com/search?q="),
+        ("search amazon for ", "Amazon", "https://www.amazon.com/s?k="),
+        ("amazon ", "Amazon", "https://www.amazon.com/s?k="),
+        ("search wikipedia for ", "Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
+        ("wikipedia ", "Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
+        ("search maps for ", "Google Maps", "https://www.google.com/maps/search/"),
+        ("search for ", "Google", "https://www.google.com/search?q="),
+        ("google ", "Google", "https://www.google.com/search?q="),
+        ("web search ", "Google", "https://www.google.com/search?q="),
+    ];
+    for (prefix, site, base) in SITE_SEARCHES {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let q = raw[prefix.len()..].trim().trim_end_matches(['.', '!', '?']);
             if !q.is_empty() && !rest.is_empty() {
-                let url = format!("https://www.google.com/search?q={}", encode_query(q));
+                let url = format!("{base}{}", encode_query(q));
                 return Some(ReflexPlan {
-                    summary: format!("Searched Google for {q:?}"),
+                    summary: format!("Searched {site} for {q:?}"),
                     actions: vec![Action::OpenApp { target: url }],
                 });
             }
         }
     }
+    if let Some(rest) = lower.strip_prefix("play ")
+        && let Some(idx) = rest.rfind(" on youtube")
+    {
+        let q = raw[5..5 + idx].trim();
+        if !q.is_empty() {
+            let url = format!("https://www.youtube.com/results?search_query={}", encode_query(q));
+            return Some(ReflexPlan {
+                summary: format!("Searched YouTube for {q:?}"),
+                actions: vec![Action::OpenApp { target: url }],
+            });
+        }
+    }
 
-    // 5. Switch/focus window reflex
+    // 5. Direct typing & key-combo reflexes (~10 ms, zero model tokens)
+    if let Some(rest) = lower.strip_prefix("type ")
+        && !rest.trim().is_empty()
+    {
+        let text = raw[5..].trim().trim_matches('"').to_string();
+        if !text.is_empty() {
+            return Some(ReflexPlan {
+                summary: format!("Typed {text:?}"),
+                actions: vec![Action::Type { text }],
+            });
+        }
+    }
+    for prefix in ["press ", "hit "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let combo = rest.trim().replace(' ', "+");
+            if crate::actions::is_valid_key_combo(&combo) {
+                return Some(ReflexPlan {
+                    summary: format!("Pressed {combo}"),
+                    actions: vec![Action::Keys { combo }],
+                });
+            }
+        }
+    }
+
+    // 6. Switch/focus window reflex
     for prefix in ["switch to ", "focus "] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let w = raw[prefix.len()..].trim().trim_end_matches(['.', '!', '?']);
@@ -323,6 +445,18 @@ pub fn extract_launch_prefix(prompt: &str) -> Option<(ReflexPlan, String)> {
                     format!("In {label} (now open): {rest}"),
                 ));
             }
+            if let Some((label, url)) = known_site_url(arg) {
+                return Some((
+                    ReflexPlan {
+                        summary: format!("Pre-opened {label}"),
+                        actions: vec![
+                            Action::OpenApp { target: url.into() },
+                            Action::Wait { ms: 700 },
+                        ],
+                    },
+                    format!("On {label} ({url}, now opening in browser): {rest}"),
+                ));
+            }
             if looks_like_domain(arg) {
                 let orig_arg = first[prefix.len()..].trim();
                 let orig_lower = orig_arg.to_ascii_lowercase();
@@ -347,6 +481,53 @@ pub fn extract_launch_prefix(prompt: &str) -> Option<(ReflexPlan, String)> {
     None
 }
 
+/// Extract a crisp direct UIA click target for Tier-0 ~25 ms clicks (`"click Settings"`,
+/// `"click Sign in"`, `"tap New tab"`), skipping visual/spatial descriptions so those go to AI.
+pub fn try_direct_click_target(prompt: &str) -> Option<String> {
+    let raw = prompt.trim().trim_end_matches(['.', '!', '?']).trim();
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for sep in [" and ", " then ", ", ", "; "] {
+        if lower.contains(sep) {
+            return None;
+        }
+    }
+    for prefix in ["click on ", "click ", "tap on ", "tap ", "select "] {
+        if let Some(rest_low) = lower.strip_prefix(prefix) {
+            let orig = raw[prefix.len()..].trim();
+            let cleaned_low = rest_low.trim().trim_start_matches("the ").trim();
+            let cleaned_orig = orig
+                .strip_prefix("the ")
+                .or_else(|| orig.strip_prefix("The "))
+                .unwrap_or(orig)
+                .trim()
+                .trim_end_matches(" button")
+                .trim_end_matches(" tab")
+                .trim_end_matches(" link")
+                .trim_matches('"')
+                .trim();
+            if cleaned_orig.is_empty() || cleaned_orig.split_whitespace().count() > 4 {
+                return None;
+            }
+            const VISUAL_WORDS: &[&str] = &[
+                "icon", "red", "blue", "green", "yellow", "black", "white", "top", "bottom",
+                "left", "right", "middle", "center", "first", "second", "third", "next",
+                "under", "above", "below", "corner", "picture", "image", "video",
+            ];
+            if VISUAL_WORDS
+                .iter()
+                .any(|w| cleaned_low.split_whitespace().any(|tok| tok == *w))
+            {
+                return None;
+            }
+            return Some(cleaned_orig.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +536,22 @@ mod tests {
     fn matches_fast_single_step_reflexes() {
         let p = try_match("open notepad").unwrap();
         assert!(matches!(&p.actions[0], Action::OpenApp { target } if target == "notepad.exe"));
+
+        let yt = try_match("open youtube").unwrap();
+        assert!(matches!(&yt.actions[0], Action::OpenApp { target } if target == "https://www.youtube.com"));
+
+        let yts = try_match("search youtube for rust tutorials").unwrap();
+        assert!(matches!(&yts.actions[0], Action::OpenApp { target } if target == "https://www.youtube.com/results?search_query=rust+tutorials"));
+
+        let tp = try_match("type hello world").unwrap();
+        assert!(matches!(&tp.actions[0], Action::Type { text } if text == "hello world"));
+
+        let kp = try_match("press enter").unwrap();
+        assert!(matches!(&kp.actions[0], Action::Keys { combo } if combo == "enter"));
+
+        assert_eq!(try_direct_click_target("click Settings").as_deref(), Some("Settings"));
+        assert_eq!(try_direct_click_target("click the first video"), None);
+        assert_eq!(try_direct_click_target("click the blue icon"), None);
 
         let g = try_match("go to github.com/tutlouise").unwrap();
         assert!(matches!(&g.actions[0], Action::OpenApp { target } if target == "https://github.com/tutlouise"));

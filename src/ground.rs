@@ -217,11 +217,13 @@ fn uia_type_label(ctype: UIA_CONTROLTYPE_ID) -> &'static str {
     }
 }
 
-/// Fast UI Automation read of interactive controls in `hwnd` (never reads password fields,
-/// auto-set-focus disabled).
+/// Fast batched UI Automation read of interactive controls in `hwnd` using `FindAllBuildCache`
+/// (single cross-process COM IPC instead of ~2,000 per-property RPCs; ~15-25 ms; never reads
+/// password fields; auto-set-focus disabled).
 #[allow(non_upper_case_globals)]
 pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiElement> {
     let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(String, i32, i32)> = std::collections::HashSet::new();
     unsafe {
         let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
         else {
@@ -236,22 +238,31 @@ pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiEleme
         let Ok(cond) = uia.CreateTrueCondition() else {
             return out;
         };
-        let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
+        let Ok(cache) = uia.CreateCacheRequest() else {
             return out;
         };
-        let len = arr.Length().unwrap_or(0).min(400);
+        let _ = cache.AddProperty(UIA_IsPasswordPropertyId);
+        let _ = cache.AddProperty(UIA_IsOffscreenPropertyId);
+        let _ = cache.AddProperty(UIA_ControlTypePropertyId);
+        let _ = cache.AddProperty(UIA_NamePropertyId);
+        let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
+
+        let Ok(arr) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache) else {
+            return out;
+        };
+        let len = arr.Length().unwrap_or(0).min(450);
         for i in 0..len {
             if out.len() >= max_n {
                 break;
             }
             let Ok(el) = arr.GetElement(i) else { continue };
-            if el.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
+            if el.CachedIsPassword().map_or(true, |b| b.as_bool()) {
                 continue;
             }
-            if el.CurrentIsOffscreen().unwrap_or(BOOL(0)).as_bool() {
+            if el.CachedIsOffscreen().unwrap_or(BOOL(0)).as_bool() {
                 continue;
             }
-            let Ok(ctype) = el.CurrentControlType() else {
+            let Ok(ctype) = el.CachedControlType() else {
                 continue;
             };
             let interesting = matches!(
@@ -269,12 +280,12 @@ pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiEleme
             if !interesting {
                 continue;
             }
-            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
             let trimmed = name.trim();
             if trimmed.is_empty() || trimmed.len() > 80 {
                 continue;
             }
-            let Ok(rc) = el.CurrentBoundingRectangle() else {
+            let Ok(rc) = el.CachedBoundingRectangle() else {
                 continue;
             };
             if rc.right <= rc.left || rc.bottom <= rc.top {
@@ -286,6 +297,9 @@ pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiEleme
                 continue;
             }
             let (nx, ny) = norm_xy(cx, cy, monitor);
+            if !seen.insert((trimmed.to_ascii_lowercase(), nx / 12, ny / 12)) {
+                continue;
+            }
             out.push(UiElement {
                 name: trimmed.to_string(),
                 kind: uia_type_label(ctype).to_string(),

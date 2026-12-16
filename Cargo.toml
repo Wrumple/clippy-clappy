@@ -1,6 +1,6 @@
 [package]
 name = "clippy-clappy"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "Insanely fast, local-first, secure desktop AI copilot for any model (GUI-Owl-1.5, local Ollama/llama.cpp/LM Studio/vLLM, OpenAI, Anthropic, Gemini HTTP, OpenRouter)."

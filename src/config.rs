@@ -122,7 +122,7 @@ impl Default for RunConfig {
             local_only: false,
             speed: Speed::Fastest,
             monitor_index: 0,
-            max_edge: 784,
+            max_edge: 640,
             jpeg_quality: 76,
             use_overlay: true,
             dry_run: false,

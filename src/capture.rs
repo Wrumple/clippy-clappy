@@ -769,9 +769,9 @@ impl ScreenStream {
             return Ok(FramePoll::Unchanged);
         }
         let (raw_tw, raw_th) = fit(img.w, img.h, self.max_edge);
-        // Align to Qwen3-VL / GUI-Owl-1.5 28-px ViT patch stride so icons stay razor sharp.
-        let tw = ((raw_tw / 28).max(1) * 28).min(img.w);
-        let th = ((raw_th / 28).max(1) * 28).min(img.h);
+        // Align to Qwen3-VL / GUI-Owl-1.5 32-px ViT patch stride (16px * 2x2 merge) so llama-server skips rescaling.
+        let tw = ((raw_tw / 32).max(1) * 32).min(img.w);
+        let th = ((raw_th / 32).max(1) * 32).min(img.h);
         let scaled = if tw != img.w || th != img.h {
             downscale_fast(&img, tw, th)
         } else {
@@ -804,8 +804,8 @@ impl ScreenStream {
             .as_ref()
             .ok_or("no cached screen image for SoM")?;
         let (raw_tw, raw_th) = fit(raw.w, raw.h, self.max_edge);
-        let tw = ((raw_tw / 28).max(1) * 28).min(raw.w);
-        let th = ((raw_th / 28).max(1) * 28).min(raw.h);
+        let tw = ((raw_tw / 32).max(1) * 32).min(raw.w);
+        let th = ((raw_th / 32).max(1) * 32).min(raw.h);
         let scaled = if tw != raw.w || th != raw.h {
             downscale_fast(raw, tw, th)
         } else {
@@ -824,8 +824,8 @@ impl ScreenStream {
             .as_ref()
             .ok_or("no cached screen image for zoom crop")?;
         let mon = self.monitor.rect;
-        let cw = ((size_px / 28).max(4) * 28).min(img.w) as i32;
-        let ch = ((size_px / 28).max(4) * 28).min(img.h) as i32;
+        let cw = ((size_px / 32).max(4) * 32).min(img.w) as i32;
+        let ch = ((size_px / 32).max(4) * 32).min(img.h) as i32;
         let rx = (px - mon.l).clamp(0, img.w as i32 - 1);
         let ry = (py - mon.t).clamp(0, img.h as i32 - 1);
         let l = (rx - cw / 2).clamp(0, (img.w as i32 - cw).max(0));

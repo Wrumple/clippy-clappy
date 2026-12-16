@@ -75,8 +75,8 @@ fn draw_number_badge(img: &mut Image, cx: i32, cy: i32, num: usize) {
 /// Burn numbered SoM target markers onto a copy of `img` and return `(annotated, legend_text)`.
 pub fn annotate_som(img: &Image, elements: &[UiElement]) -> (Image, String) {
     let mut out = img.clone();
-    let max_n = elements.len().min(24);
-    let mut legend = String::from("Numbered targets overlaid on screenshot (0..1000 coords):");
+    let max_n = elements.len().min(12);
+    let mut legend = String::from("Targets (0..1000):");
 
     if let Some(mut pm) = PixmapMut::from_bytes(&mut out.px, out.w, out.h) {
         let mut ring_paint = Paint::default();

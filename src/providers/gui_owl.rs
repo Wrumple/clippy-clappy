@@ -8,27 +8,62 @@
 
 #[cfg(test)]
 use crate::actions::Action;
-use crate::providers::{ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession};
+use crate::providers::{
+    ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
+};
 use crate::tools::ToolCall;
 use crate::transport::HttpClient;
 use base64::Engine;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-/// Compact MRPO-aligned GUI-Owl-1.5 desktop system prompt (~260 tokens for <1 s KV warmup
-/// and 22-token bare `<tool_call>` replies — proven 1-7 px accuracy at 2.5-3.0x higher speed).
+/// Ultra-compact MRPO-aligned GUI-Owl-1.5 system prompt (~150 tokens for ~600 ms KV warmup,
+/// permanently cached in llama-server Slot 0).
 pub const GUI_OWL_SYSTEM_PROMPT: &str = r#"# Tools
-
-You may call one or more functions to assist with the user query.
 <tools>
-{"type": "function", "function": {"name": "computer_use", "description": "Desktop GUI control. Screen resolution is 1000x1000. Click exact element centers.", "parameters": {"properties": {"action": {"enum": ["key", "type", "mouse_move", "left_click", "left_click_drag", "right_click", "middle_click", "double_click", "triple_click", "scroll", "hscroll", "wait", "terminate", "answer", "interact"], "type": "string"}, "coordinate": {"type": "array"}, "text": {"type": "string"}, "keys": {"type": "array"}, "pixels": {"type": "number"}, "time": {"type": "number"}, "status": {"type": "string", "enum": ["success", "failure"]}}, "required": ["action"], "type": "object"}}}
+{"type":"function","function":{"name":"computer_use","description":"Desktop GUI control (0..1000 coords).","parameters":{"properties":{"action":{"enum":["key","type","mouse_move","left_click","left_click_drag","right_click","middle_click","double_click","triple_click","scroll","hscroll","wait","terminate","answer","interact"],"type":"string"},"coordinate":{"type":"array"},"text":{"type":"string"},"keys":{"type":"array"},"pixels":{"type":"number"},"time":{"type":"number"},"status":{"type":"string","enum":["success","failure"]}},"required":["action"],"type":"object"}}}
 </tools>
+Output ONLY <tool_call>{"name":"computer_use","arguments":{...}}</tool_call>. Call action="terminate" with status="success" when done."#;
 
-Output ONLY a single <tool_call> block with compact JSON and no extra prose:
-<tool_call>
-{"name": "computer_use", "arguments": {"action": "...", ...}}
-</tool_call>
-When the task is complete, call action="terminate" with status="success"."#;
+/// Constant JSON prefix for assistant prefill (cuts local decode from 34 tokens -> ~14 tokens!).
+const OWL_PREFILL_PREFIX: &str =
+    "<tool_call>{\"name\":\"computer_use\",\"arguments\":{\"action\":\"";
+
+/// Ultra-compact text-only UIA router prompt (localdive single-pass pattern, cached in Slot 1, ~260 ms!).
+const UIA_ROUTER_SYSTEM_PROMPT: &str = "\
+Match the user's task to ONE numbered UI control from the current window.\n\
+Reply ONLY:\n\
+- the number (e.g. 3) to click it\n\
+- N|text (e.g. 3|cats) to click it, type text, and press Enter\n\
+- V if not listed, needs vision, or needs multiple steps.";
+
+pub fn parse_uia_pick(raw: &str, len: usize) -> UiaPick {
+    let first = raw.trim().lines().next().unwrap_or("").trim();
+    if first.is_empty() || first.eq_ignore_ascii_case("v") {
+        return UiaPick::NeedVision;
+    }
+    if let Some((num_part, txt)) = first.split_once('|') {
+        if let Ok(n) = num_part.trim().parse::<usize>()
+            && n >= 1
+            && n <= len
+        {
+            let t = txt.trim();
+            if !t.is_empty() {
+                return UiaPick::ClickAndType(n - 1, t.to_string());
+            }
+            return UiaPick::Click(n - 1);
+        }
+        return UiaPick::NeedVision;
+    }
+    let digits: String = first.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if let Ok(n) = digits.parse::<usize>()
+        && n >= 1
+        && n <= len
+    {
+        return UiaPick::Click(n - 1);
+    }
+    UiaPick::NeedVision
+}
 
 pub fn is_gui_owl_model(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
@@ -361,8 +396,6 @@ fn translate_computer_use(args: &Value, hint: &str, seq: usize) -> Option<ToolCa
 }
 
 struct HistoryTurn {
-    image_b64: String,
-    assistant_output: String,
     action_summary: String,
 }
 
@@ -373,19 +406,20 @@ pub struct GuiOwlSession {
     instruction: String,
     history: Vec<HistoryTurn>,
     pending_feedback: Vec<String>,
-    /// Keep at most 2 visual screenshots in prompt (cuts vision prefill by 2x-4x on local GPU!).
-    visual_window: usize,
+    /// Use assistant prefill on local llama-server to cut output tokens by ~55% (auto-disables on 400).
+    use_prefill: bool,
 }
 
 impl GuiOwlSession {
     pub fn new(resolved: ResolvedBackend, local_only: bool) -> Self {
+        let use_prefill = resolved.is_local;
         Self {
             resolved,
             client: HttpClient::new(local_only),
             instruction: String::new(),
             history: Vec::new(),
             pending_feedback: Vec::new(),
-            visual_window: 2,
+            use_prefill,
         }
     }
 
@@ -397,26 +431,73 @@ impl GuiOwlSession {
         headers
     }
 
-    /// Pre-warm `llama-server`'s KV cache with the static GUI-Owl system prompt (0 ms re-prefill later!).
+    /// Pre-warm `llama-server`'s dual KV slots: Slot 0 (visual GUI-Owl) and Slot 1 (text-only UIA router).
     pub fn warmup(&self) {
+        let headers = self.auth_headers();
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        for sys in [GUI_OWL_SYSTEM_PROMPT, UIA_ROUTER_SYSTEM_PROMPT] {
+            let body = json!({
+                "model": self.resolved.model,
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": "ok"}
+                ],
+                "temperature": 0.0,
+                "max_tokens": 1,
+                "cache_prompt": true,
+            });
+            let _ = self.client.post_json(
+                &self.resolved.endpoint,
+                &hdr_refs,
+                &body.to_string(),
+                Duration::from_secs(20),
+            );
+        }
+    }
+
+    /// Single-pass text-only UIA element router (~250-350 ms on Radeon 880M, zero vision tokens).
+    pub fn pick_uia_fast(
+        &self,
+        prompt: &str,
+        win_title: &str,
+        elements: &[crate::ground::UiElement],
+    ) -> Option<(UiaPick, u128)> {
+        if elements.is_empty() {
+            return None;
+        }
+        let max_n = elements.len().min(28);
+        let mut user = format!("Task: {prompt}\nWindow: {win_title}");
+        for (idx, el) in elements.iter().take(max_n).enumerate() {
+            user.push_str(&format!("\n{}: {} [{}]", idx + 1, el.name, el.kind));
+        }
         let body = json!({
             "model": self.resolved.model,
             "messages": [
-                {"role": "system", "content": GUI_OWL_SYSTEM_PROMPT},
-                {"role": "user", "content": "Ready?"}
+                {"role": "system", "content": UIA_ROUTER_SYSTEM_PROMPT},
+                {"role": "user", "content": user}
             ],
             "temperature": 0.0,
-            "max_tokens": 1,
+            "max_tokens": 16,
             "cache_prompt": true,
         });
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let _ = self.client.post_json(
-            &self.resolved.endpoint,
-            &hdr_refs,
-            &body.to_string(),
-            Duration::from_secs(20),
-        );
+        let t0 = Instant::now();
+        let (status, raw) = self
+            .client
+            .post_json(
+                &self.resolved.endpoint,
+                &hdr_refs,
+                &body.to_string(),
+                Duration::from_secs(10),
+            )
+            .ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        let parsed: Value = serde_json::from_str(&raw).ok()?;
+        let content = parsed["choices"][0]["message"]["content"].as_str()?;
+        Some((parse_uia_pick(content, max_n), t0.elapsed().as_millis()))
     }
 
     /// Coarse-to-fine 2x Zoom-In Crop refinement: given a crisp native-res JPEG crop around the
@@ -488,85 +569,50 @@ impl GuiOwlSession {
         }
     }
 
-    /// Append-only KV-cache-friendly message builder: keeps system prompt and Turn 0 immutable
-    /// and puts `[image_url]` before trailing text so `llama-server` achieves near-100% KV prefix
-    /// reuse across turns (0 ms re-prefill on prior frames!).
-    fn build_messages(&self, cur_b64: &str, grounding_hint: Option<&str>) -> Vec<Value> {
+    /// Constant-latency single-frame KV-cached message builder:
+    /// Keeps the 150-token system prompt permanently pinned in Slot 0 (`cache_n = 150`) and sends
+    /// ONLY the current screenshot + compact 1-line history so Step 5 is as fast as Step 1 (~2 s).
+    fn build_messages(&self, cur_b64: &str, grounding_hint: Option<&str>, prefill: bool) -> Vec<Value> {
         let mut messages = vec![json!({
             "role": "system",
             "content": GUI_OWL_SYSTEM_PROMPT,
         })];
 
-        let keep = self.visual_window.min(self.history.len());
-        let early_end = self.history.len().saturating_sub(keep);
-
-        if keep > 0 {
-            let mut intro = format!("Instruction: {}", self.instruction);
-            if early_end > 0 {
-                let mut prev = Vec::new();
-                for (i, h) in self.history.iter().take(early_end).enumerate() {
-                    prev.push(format!("{}. {}", i + 1, h.action_summary));
-                }
-                intro.push_str("\nEarlier steps: ");
-                intro.push_str(&prev.join("; "));
-            }
-            for (idx, h) in self.history[early_end..].iter().enumerate() {
-                if idx == 0 {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", h.image_b64)}},
-                            {"type": "text", "text": intro}
-                        ]
-                    }));
-                } else {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", h.image_b64)}}
-                        ]
-                    }));
-                }
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": h.assistant_output,
-                }));
-            }
-            let mut cur_content = vec![json!({
-                "type": "image_url",
-                "image_url": {"url": format!("data:image/jpeg;base64,{cur_b64}")}
-            })];
-            let mut tail = String::new();
-            if let Some(fb) = self.joined_feedback() {
-                tail.push_str("Feedback: ");
-                tail.push_str(&fb);
-            }
-            if let Some(g) = grounding_hint {
-                if !tail.is_empty() {
-                    tail.push('\n');
-                }
-                tail.push_str(g);
-            }
-            if !tail.is_empty() {
-                cur_content.push(json!({"type": "text", "text": tail}));
-            }
-            messages.push(json!({"role": "user", "content": cur_content}));
-        } else {
-            let mut tail = format!("Instruction: {}", self.instruction);
-            if let Some(fb) = self.joined_feedback() {
-                tail.push_str("\nNote: ");
-                tail.push_str(&fb);
-            }
-            if let Some(g) = grounding_hint {
-                tail.push('\n');
-                tail.push_str(g);
-            }
+        let mut tail = format!("Instruction: {}", self.instruction);
+        if !self.history.is_empty() {
+            let recent: Vec<String> = self
+                .history
+                .iter()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .enumerate()
+                .map(|(i, h)| format!("{}.{}", i + 1, h.action_summary))
+                .collect();
+            tail.push_str("\nPrior: ");
+            tail.push_str(&recent.join("; "));
+        }
+        if let Some(fb) = self.joined_feedback() {
+            tail.push_str("\nNote: ");
+            tail.push_str(&fb);
+        }
+        if let Some(g) = grounding_hint {
+            tail.push('\n');
+            tail.push_str(g);
+        }
+        messages.push(json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{cur_b64}")}},
+                {"type": "text", "text": tail}
+            ]
+        }));
+        if prefill {
             messages.push(json!({
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{cur_b64}")}},
-                    {"type": "text", "text": tail}
-                ]
+                "role": "assistant",
+                "content": OWL_PREFILL_PREFIX,
             }));
         }
 
@@ -611,24 +657,24 @@ impl VisionModelSession for GuiOwlSession {
         } else {
             None
         };
-        let messages = self.build_messages(&cur_b64, extra_hint);
-
-        let body = json!({
+        let mut tried_prefill = self.use_prefill;
+        let first_body = json!({
             "model": self.resolved.model,
-            "messages": messages,
+            "messages": self.build_messages(&cur_b64, extra_hint, tried_prefill),
             "temperature": 0.0,
-            "max_tokens": 80,
+            "max_tokens": if tried_prefill { 48 } else { 72 },
             "stop": ["</tool_call>"],
             "stream": true,
             "cache_prompt": true,
-        });
+        })
+        .to_string();
 
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
         let t0 = Instant::now();
         let mut text = String::new();
-        let sse_res = {
+        let mut sse_res = {
             let mut on_data = |payload: &str| {
                 if let Ok(v) = serde_json::from_str::<Value>(payload)
                     && let Some(s) = v["choices"][0]["delta"]["content"].as_str()
@@ -641,7 +687,7 @@ impl VisionModelSession for GuiOwlSession {
             match self.client.post_json_sse(
                 &self.resolved.endpoint,
                 &hdr_refs,
-                &body.to_string(),
+                &first_body,
                 Duration::from_secs(60),
                 &mut on_data,
             ) {
@@ -652,6 +698,44 @@ impl VisionModelSession for GuiOwlSession {
                 }
             }
         };
+        // If a local backend (Ollama / LM Studio) rejects trailing assistant prefill with 400/422, retry once cleanly.
+        if (sse_res.0 == 400 || sse_res.0 == 422) && tried_prefill {
+            self.use_prefill = false;
+            tried_prefill = false;
+            text.clear();
+            let retry_body = json!({
+                "model": self.resolved.model,
+                "messages": self.build_messages(&cur_b64, extra_hint, false),
+                "temperature": 0.0,
+                "max_tokens": 72,
+                "stop": ["</tool_call>"],
+                "stream": true,
+                "cache_prompt": true,
+            })
+            .to_string();
+            let mut on_data = |payload: &str| {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let Some(s) = v["choices"][0]["delta"]["content"].as_str()
+                    && !s.is_empty()
+                {
+                    text.push_str(s);
+                    on_token(s);
+                }
+            };
+            sse_res = match self.client.post_json_sse(
+                &self.resolved.endpoint,
+                &hdr_refs,
+                &retry_body,
+                Duration::from_secs(60),
+                &mut on_data,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.pending_feedback.truncate(saved_fb_len);
+                    return Err(e);
+                }
+            };
+        }
         let latency_ms = t0.elapsed().as_millis();
 
         if !(200..300).contains(&sse_res.0) {
@@ -685,6 +769,11 @@ impl VisionModelSession for GuiOwlSession {
             }
         }
 
+        // Prepend the prefill prefix only when the backend streamed bare continuation tokens.
+        if tried_prefill && !text.contains("<tool_call>") {
+            text = format!("{OWL_PREFILL_PREFIX}{text}");
+        }
+
         // Re-append closing tag if stopped at `</tool_call>` so conversation history stays valid.
         let full_assistant = if text.contains("<tool_call>") && !text.contains("</tool_call>") {
             format!("{text}</tool_call>")
@@ -693,17 +782,29 @@ impl VisionModelSession for GuiOwlSession {
         };
 
         let tool_calls = parse_gui_owl_tool_calls(&full_assistant);
-        let action_summary = extract_action_hint(&full_assistant);
+        let summary = tool_calls
+            .first()
+            .and_then(|tc| tc.args["actions"].as_array()?.first())
+            .map(|a| {
+                let k = a["kind"].as_str().unwrap_or("act");
+                if let (Some(x), Some(y)) = (a["x"].as_i64(), a["y"].as_i64()) {
+                    format!("{k}({x},{y})")
+                } else if let Some(t) = a["text"].as_str() {
+                    format!("{k}({:?})", t.chars().take(18).collect::<String>())
+                } else if let Some(c) = a["combo"].as_str() {
+                    format!("{k}({c})")
+                } else {
+                    k.to_string()
+                }
+            })
+            .unwrap_or_else(|| {
+                let h = extract_action_hint(&full_assistant);
+                if h.is_empty() { "step".into() } else { h }
+            });
 
         self.pending_feedback.clear();
         self.history.push(HistoryTurn {
-            image_b64: cur_b64,
-            assistant_output: full_assistant,
-            action_summary: if action_summary.is_empty() {
-                "step".into()
-            } else {
-                action_summary
-            },
+            action_summary: summary,
         });
 
         Ok(ModelTurn {
@@ -727,6 +828,15 @@ impl VisionModelSession for GuiOwlSession {
 
     fn requires_frame(&self) -> bool {
         true
+    }
+
+    fn pick_uia_action(
+        &self,
+        prompt: &str,
+        win_title: &str,
+        elements: &[crate::ground::UiElement],
+    ) -> Option<(UiaPick, u128)> {
+        self.pick_uia_fast(prompt, win_title, elements)
     }
 }
 
@@ -794,10 +904,22 @@ mod tests {
         sess.push_feedback("Prior successful steps: 1. Click Settings");
         sess.reset_task();
         sess.instruction = "Open Bluetooth".into();
-        let msgs = sess.build_messages("AAAA", None);
+        let msgs = sess.build_messages("AAAA", None, true);
         let serialized = serde_json::to_string(&msgs).unwrap();
         assert!(serialized.contains("Prior successful steps: 1. Click Settings"));
+        assert_eq!(msgs.last().unwrap()["content"].as_str(), Some(OWL_PREFILL_PREFIX));
         assert!(sess.requires_frame());
+    }
+
+    #[test]
+    fn parses_localdive_uia_router_replies() {
+        assert_eq!(parse_uia_pick("3", 10), UiaPick::Click(2));
+        assert_eq!(
+            parse_uia_pick("2|lofi hip hop", 10),
+            UiaPick::ClickAndType(1, "lofi hip hop".into())
+        );
+        assert_eq!(parse_uia_pick("V", 10), UiaPick::NeedVision);
+        assert_eq!(parse_uia_pick("99", 10), UiaPick::NeedVision);
     }
 
     #[test]

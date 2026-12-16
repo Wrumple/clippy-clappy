@@ -58,6 +58,17 @@ pub struct ModelTurn {
     pub latency_ms: u128,
 }
 
+/// Fast text-only UIA element pick (localdive single-pass pattern, ~250-350 ms on local GPU).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiaPick {
+    /// 0-based index into the supplied `UiElement` slice.
+    Click(usize),
+    /// 0-based index + text to type and submit with Enter.
+    ClickAndType(usize, String),
+    /// Target is visual/ambiguous/multi-step; fall back to full vision loop.
+    NeedVision,
+}
+
 pub trait VisionModelSession {
     fn label(&self) -> &str;
     fn step(
@@ -82,6 +93,16 @@ pub trait VisionModelSession {
     /// Whether this provider requires a screen frame on every turn (e.g. GUI-Owl).
     fn requires_frame(&self) -> bool {
         false
+    }
+
+    /// Optional fast text-only UIA single-pass router (~250-350 ms, zero image encoding).
+    fn pick_uia_action(
+        &self,
+        _prompt: &str,
+        _win_title: &str,
+        _elements: &[crate::ground::UiElement],
+    ) -> Option<(UiaPick, u128)> {
+        None
     }
 }
 

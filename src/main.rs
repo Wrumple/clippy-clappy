@@ -23,7 +23,7 @@ MODEL & NETWORK OPTIONS:
 
 SPEED & VISION OPTIONS:
   --speed <tier>       fastest (default) | default | deliberate
-  --max-edge <px>      Max frame edge sent to model (default: 784)
+  --max-edge <px>      Max frame edge sent to model (default: 640)
   --jpeg-quality <q>   JPEG quality 30..95 (default: 76)
   --monitor <idx>      Monitor index (default: 0)
   --no-ground          Disable automatic UIA/OCR clickable map alongside frames

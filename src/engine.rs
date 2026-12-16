@@ -13,7 +13,9 @@ use crate::ground;
 use crate::local_server::{self, DEFAULT_LOCAL_PORT, ManagedLlamaServer};
 use crate::overlay::{ClappyOverlay, OverlayHandle, StatusMode, verify_live_window};
 use crate::playbook;
-use crate::providers::{self, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession};
+use crate::providers::{
+    self, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
+};
 use crate::reflex;
 use crate::takeover::{TakeoverEvent, TakeoverHandle, TakeoverWatch};
 use crate::tools::{ToolCall, execute_tool};
@@ -73,7 +75,7 @@ fn boot_managed_server(
         "[server] starting local Vulkan llama-server ({}) on 127.0.0.1:{DEFAULT_LOCAL_PORT}...",
         assets.model_name
     );
-    let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, 8192)?;
+    let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, 4096)?;
     let model = override_model
         .map(str::to_string)
         .unwrap_or_else(|| srv.model_name.clone());
@@ -101,7 +103,7 @@ pub fn start_local_server_detached() -> Result<(), String> {
     let assets = local_server::find_installed_assets()
         .ok_or("no local llama-server.exe + GGUF model found under %LOCALAPPDATA%\\ClippyClappy")?;
     let t0 = Instant::now();
-    let srv = ManagedLlamaServer::start_detached(&assets, DEFAULT_LOCAL_PORT, 8192)?;
+    let srv = ManagedLlamaServer::start_detached(&assets, DEFAULT_LOCAL_PORT, 4096)?;
     println!(
         "Started local Vulkan llama-server ({}) on http://127.0.0.1:{} in {} ms",
         srv.model_name,
@@ -472,9 +474,41 @@ fn execute_task(
         return Ok(());
     }
 
-    // 1b. Smart Pre-Launch Prefix: e.g. "Open Settings and check Windows Update" launches Settings
-    // + wait_for in ~150 ms BEFORE Turn 1 so the vision model starts right inside the target app!
+    // 1b. Tier-0 Direct UIA Click (~25 ms, zero LLM tokens!): e.g. "click Settings" / "click New tab".
+    if cfg.use_reflexes
+        && let Some(target_text) = reflex::try_direct_click_target(prompt)
+    {
+        let t0 = Instant::now();
+        let act = vec![actions::Action::ClickText {
+            window: None,
+            text: target_text.clone(),
+            count: 1,
+        }];
+        let mut hooks = ReflexHooks {
+            overlay: ov.clone(),
+        };
+        let out = actions::run_batch(
+            &act,
+            monitor_rect,
+            cfg.speed,
+            tk,
+            &cfg.extra_private,
+            cfg.dry_run,
+            &mut hooks,
+        );
+        if out.stopped.is_none() {
+            let msg = out.log.first().cloned().unwrap_or_else(|| format!("Clicked {target_text:?}"));
+            ov.set_status(StatusMode::Listening, session.label());
+            ov.set_caption(&msg);
+            println!("[uia-reflex {}ms] {msg}", t0.elapsed().as_millis());
+            return Ok(());
+        }
+    }
+
+    // 1c. Smart Pre-Launch Prefix: e.g. "Open Settings and check Windows Update" or "Open YouTube and ..."
+    // launches in ~15 ms BEFORE Turn 1 so the model starts right inside the target app/site!
     let mut active_prompt = prompt.to_string();
+    let mut did_prelaunch = false;
     if cfg.use_reflexes
         && let Some((pre_plan, remaining_task)) = reflex::extract_launch_prefix(prompt)
     {
@@ -499,7 +533,107 @@ fn execute_task(
                 pre_plan.summary
             );
             active_prompt = remaining_task;
+            did_prelaunch = true;
             stream.wait_until_settled(Duration::from_millis(220));
+        }
+    }
+
+    // 1d. Tier-1 `localdive` Single-Pass Text-Only UIA Router (~260 ms, ZERO vision tokens!):
+    // For single-step desktop/browser tasks where the foreground app exposes named UIA controls.
+    let lower_p = active_prompt.to_ascii_lowercase();
+    let is_single_step_uia_candidate = !did_prelaunch
+        && cfg.hybrid_grounding
+        && !lower_p.contains(" and ")
+        && !lower_p.contains(" then ")
+        && !lower_p.contains("annotate")
+        && !lower_p.contains("highlight")
+        && !lower_p.contains("draw")
+        && !lower_p.contains("circle")
+        && !lower_p.contains("drag");
+    if is_single_step_uia_candidate
+        && let Some(fg) = ground::resolve_window("foreground", &cfg.extra_private)
+    {
+        let tu = Instant::now();
+        let elems = ground::read_uia_elements(fg.h(), monitor_rect, 28);
+        let uia_ms = tu.elapsed().as_millis();
+        if elems.len() >= 2
+            && let Some((pick, pick_ms)) = session.pick_uia_action(&active_prompt, &fg.title, &elems)
+        {
+            match pick {
+                UiaPick::Click(idx) => {
+                    let el = &elems[idx];
+                    let act = vec![actions::Action::Click {
+                        x: el.px,
+                        y: el.py,
+                        button: "left".into(),
+                        count: 1,
+                        normalized: false,
+                    }];
+                    let mut hooks = ReflexHooks {
+                        overlay: ov.clone(),
+                    };
+                    let out = actions::run_batch(
+                        &act,
+                        monitor_rect,
+                        cfg.speed,
+                        tk,
+                        &cfg.extra_private,
+                        cfg.dry_run,
+                        &mut hooks,
+                    );
+                    ov.set_status(StatusMode::Listening, session.label());
+                    if let Some(why) = out.stopped {
+                        eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] blocked: {why}");
+                        ov.set_caption(&why);
+                        return Err(why);
+                    }
+                    let summary = format!("Clicked {:?} ({})", el.name, el.kind);
+                    ov.set_caption(&summary);
+                    println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                    return Ok(());
+                }
+                UiaPick::ClickAndType(idx, text) => {
+                    let el = &elems[idx];
+                    let act = vec![
+                        actions::Action::Click {
+                            x: el.px,
+                            y: el.py,
+                            button: "left".into(),
+                            count: 1,
+                            normalized: false,
+                        },
+                        actions::Action::Type { text: text.clone() },
+                        actions::Action::Keys {
+                            combo: "enter".into(),
+                        },
+                    ];
+                    let mut hooks = ReflexHooks {
+                        overlay: ov.clone(),
+                    };
+                    let out = actions::run_batch(
+                        &act,
+                        monitor_rect,
+                        cfg.speed,
+                        tk,
+                        &cfg.extra_private,
+                        cfg.dry_run,
+                        &mut hooks,
+                    );
+                    ov.set_status(StatusMode::Listening, session.label());
+                    if let Some(why) = out.stopped {
+                        eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] blocked: {why}");
+                        ov.set_caption(&why);
+                        return Err(why);
+                    }
+                    let summary = format!("Typed {text:?} into {:?}", el.name);
+                    ov.set_caption(&summary);
+                    println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                    return Ok(());
+                }
+                UiaPick::NeedVision => {
+                    eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] -> escalating to vision");
+                }
+            }
         }
     }
 
@@ -554,8 +688,10 @@ fn execute_task(
 
         ov.set_status(StatusMode::Acting, format!("Step {step_idx}"));
         let (frame_opt, cap_ms, ground_ms) = if need_frame {
+            // Skip slow UIA+OCR grounding thread on normal GUI-Owl visual turns (saves ~140 ms/turn!).
+            let need_ground_thread = cfg.hybrid_grounding && !session.requires_frame();
             let (mut f, c, g, masked_n) =
-                capture_turn_frame(stream, watcher, cfg.hybrid_grounding, &cfg.extra_private)?;
+                capture_turn_frame(stream, watcher, need_ground_thread, &cfg.extra_private)?;
             if masked_n > 0 {
                 saw_private_screen = true;
                 if !announced_privacy {
@@ -565,10 +701,10 @@ fn execute_task(
                     announced_privacy = true;
                 }
             }
-            // Adaptive Stuck-Turn Set-of-Mark (SoM): burn numbered amber badges onto recovery frame!
+            // Adaptive Stuck-Turn Set-of-Mark (SoM): burn up to 12 compact badges ONLY when stuck!
             if use_som_this_turn {
                 if let Some(fg) = ground::resolve_window("foreground", &cfg.extra_private) {
-                    let elems = ground::read_uia_elements(fg.h(), monitor_rect, 24);
+                    let elems = ground::read_uia_elements(fg.h(), monitor_rect, 12);
                     if !elems.is_empty()
                         && let Ok((som_jpeg, legend)) = stream.som_jpeg_for(&elems)
                     {
@@ -631,7 +767,7 @@ fn execute_task(
         let mut step_refusal: Option<String> = None;
         let mut sig_this_step = String::new();
 
-        let recovery_turn = repeat_count >= 1;
+        let recovery_turn = cfg.zoom_refine && repeat_count >= 1;
         for tc in &turn.tool_calls {
             let refined = refine_tool_call_precision(
                 cfg,
@@ -732,10 +868,14 @@ fn execute_task(
 
         if mutated {
             let saw_change = stream.wait_until_settled(max_settle(cfg.speed));
-            if !saw_change || repeat_count >= 1 {
+            if repeat_count >= 1 {
                 use_som_this_turn = true;
                 session.push_feedback(
-                    "Your last action caused no visible screen change or repeated an earlier step. Use the numbered target badges on this frame, try double-clicking, or use a keyboard shortcut.",
+                    "You repeated the same action. Pick a different target badge, type text if a field is focused, or press a shortcut.",
+                );
+            } else if !saw_change {
+                session.push_feedback(
+                    "If an input or address bar is now focused, type text or press Enter instead of clicking it again.",
                 );
             }
             need_frame = true;

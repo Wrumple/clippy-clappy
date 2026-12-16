@@ -304,6 +304,13 @@ fn vk_of(name: &str) -> Option<u16> {
         "right" => 0x27,
         "plus" => 0xBB,
         "minus" => 0xBD,
+        "volumemute" | "mute" => 0xAD,
+        "volumedown" => 0xAE,
+        "volumeup" => 0xAF,
+        "medianext" => 0xB0,
+        "mediaprev" => 0xB1,
+        "mediastop" => 0xB2,
+        "mediaplay" | "playpause" => 0xB3,
         _ => {
             if let Some(f) = n
                 .strip_prefix('f')
@@ -543,6 +550,19 @@ fn shell_open_url_or_uri(target: &str) -> Result<(), String> {
         return Err(format!("ShellExecuteW failed (code {})", res.0 as isize));
     }
     Ok(())
+}
+
+/// Returns true if `combo` is a valid non-empty key combo (`enter`, `ctrl+l`, `alt+f4`, etc.).
+pub fn is_valid_key_combo(combo: &str) -> bool {
+    let c = combo.trim();
+    if c.is_empty() {
+        return false;
+    }
+    if c == "+" {
+        return true;
+    }
+    let parts: Vec<&str> = c.split('+').filter(|p| !p.is_empty()).collect();
+    !parts.is_empty() && parts.iter().all(|p| vk_of(p).is_some())
 }
 
 fn do_keys(combo: &str) -> Result<(), String> {

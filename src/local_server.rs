@@ -229,9 +229,9 @@ impl ManagedLlamaServer {
             .arg("-fa")
             .arg("on")
             .arg("-ctk")
-            .arg("f16")
+            .arg("q8_0")
             .arg("-ctv")
-            .arg("f16")
+            .arg("q8_0")
             .arg("-cram")
             .arg("2048")
             .arg("-t")
@@ -239,7 +239,7 @@ impl ManagedLlamaServer {
             .arg("-tb")
             .arg(batch_threads.to_string())
             .arg("--parallel")
-            .arg("1")
+            .arg("2")
             .arg("--no-ui")
             .arg("--alias")
             .arg(&assets.model_name);
@@ -249,7 +249,7 @@ impl ManagedLlamaServer {
                 .arg(mm)
                 .arg("--mmproj-offload")
                 .arg("--image-max-tokens")
-                .arg("768");
+                .arg("512");
         }
 
         // Write server stderr to a log file so startup failures are diagnosable without flashing windows.
