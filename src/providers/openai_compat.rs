@@ -1,16 +1,9 @@
-//! Universal OpenAI-compatible Chat Completions session over Keep-Alive PQ-TLS / loopback HTTP.
+//! Universal OpenAI-compatible Chat Completions session over Keep-Alive PQ-TLS / loopback HTTP
+//! with real-time SSE streaming (`stream: true`).
 //!
-//! Works with:
-//! - Ollama (`/v1/chat/completions`)
-//! - llama.cpp / `llama-server`
-//! - LM Studio
-//! - vLLM / SGLang
-//! - OpenAI (`gpt-5.4`, `gpt-5.4-mini`, `gpt-4.1`, etc.)
-//! - OpenRouter
-//! - Any `--endpoint`
-//!
-//! Automatically falls back to prompt-based JSON tool extraction if a local server returns 400
-//! on the `tools` parameter or emits plain-text JSON tool blocks.
+//! Works with Ollama, llama.cpp (`llama-server`), LM Studio, vLLM, SGLang, OpenAI, OpenRouter,
+//! and any custom `--endpoint`. Automatically falls back to non-SSE JSON or prompt-based JSON
+//! tool extraction for local VLMs without native function-calling templates.
 
 use crate::providers::{ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession};
 use crate::tools::{
@@ -19,6 +12,7 @@ use crate::tools::{
 use crate::transport::HttpClient;
 use base64::Engine;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const MAX_HISTORY_MSGS: usize = 22;
@@ -49,8 +43,6 @@ impl OpenAiCompatSession {
         if self.messages.len() <= MAX_HISTORY_MSGS {
             return;
         }
-        // Keep system message [0] + latest messages; strip old base64 images from older turns to keep
-        // KV-cache and local VRAM fast.
         let keep_from = self.messages.len().saturating_sub(MAX_HISTORY_MSGS - 1);
         let mut trimmed = Vec::with_capacity(MAX_HISTORY_MSGS);
         trimmed.push(self.messages[0].clone());
@@ -59,7 +51,6 @@ impl OpenAiCompatSession {
     }
 
     fn strip_older_images(&mut self) {
-        // Keep only the single newest image in conversation history so local VLMs stay blazing fast!
         let mut seen_image = false;
         for msg in self.messages.iter_mut().rev() {
             let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
@@ -78,18 +69,59 @@ impl OpenAiCompatSession {
         }
     }
 
-    fn build_request_body(&self) -> Value {
+    fn build_request_body(&self, stream: bool) -> Value {
         let mut body = json!({
             "model": self.resolved.model,
             "messages": self.messages,
             "temperature": 0.1,
             "max_tokens": 512,
+            "stream": stream,
         });
         if self.send_tools_param {
             body["tools"] = openai_tools();
             body["tool_choice"] = json!("auto");
         }
         body
+    }
+}
+
+#[derive(Default)]
+struct StreamToolAccum {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn apply_sse_delta(
+    payload: &str,
+    streamed_text: &mut String,
+    streamed_tools: &mut BTreeMap<usize, StreamToolAccum>,
+    on_token: &mut dyn FnMut(&str),
+) {
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        return;
+    };
+    let delta = &v["choices"][0]["delta"];
+    if let Some(s) = delta["content"].as_str()
+        && !s.is_empty()
+    {
+        streamed_text.push_str(s);
+        on_token(s);
+    }
+    if let Some(tcs) = delta["tool_calls"].as_array() {
+        for tc in tcs {
+            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+            let entry = streamed_tools.entry(idx).or_default();
+            if let Some(id) = tc["id"].as_str() {
+                entry.id.push_str(id);
+            }
+            if let Some(n) = tc["function"]["name"].as_str() {
+                entry.name.push_str(n);
+            }
+            if let Some(a) = tc["function"]["arguments"].as_str() {
+                entry.arguments.push_str(a);
+            }
+        }
     }
 }
 
@@ -103,6 +135,7 @@ impl VisionModelSession for OpenAiCompatSession {
         user_text: Option<&str>,
         frame: Option<&TurnFrame>,
         tool_results: &[ToolResultMsg],
+        on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String> {
         for tr in tool_results {
             if self.send_tools_param && !tr.id.starts_with("fallback-") {
@@ -131,6 +164,10 @@ impl VisionModelSession for OpenAiCompatSession {
                     text_block.push_str("\n\n");
                 }
                 text_block.push_str(&format!("Current screen ({}x{} JPEG).", f.width, f.height));
+                if let Some(act) = &f.activity_log {
+                    text_block.push('\n');
+                    text_block.push_str(act);
+                }
                 if let Some(g) = &f.grounding_text {
                     text_block.push('\n');
                     text_block.push_str(g);
@@ -171,81 +208,149 @@ impl VisionModelSession for OpenAiCompatSession {
         } else {
             Duration::from_secs(45)
         };
-        let mut resp = self.client.post_json(
-            &self.resolved.endpoint,
-            &hdr_refs,
-            &self.build_request_body().to_string(),
-            timeout,
-        )?;
 
-        // If a local server rejects `tools` with 400/422, seamlessly retry in prompt-JSON mode.
-        if (resp.0 == 400 || resp.0 == 422) && self.send_tools_param && self.resolved.is_local {
-            self.send_tools_param = false;
-            resp = self.client.post_json(
+        let mut streamed_text = String::new();
+        let mut streamed_tools: BTreeMap<usize, StreamToolAccum> = BTreeMap::new();
+
+        let mut sse_res = {
+            let mut on_data = |payload: &str| {
+                apply_sse_delta(payload, &mut streamed_text, &mut streamed_tools, on_token);
+            };
+            self.client.post_json_sse(
                 &self.resolved.endpoint,
                 &hdr_refs,
-                &self.build_request_body().to_string(),
+                &self.build_request_body(true).to_string(),
                 timeout,
+                &mut on_data,
+            )?
+        };
+
+        // If a local server rejects `tools` with 400/422, retry seamlessly in prompt-JSON mode.
+        if (sse_res.0 == 400 || sse_res.0 == 422) && self.send_tools_param && self.resolved.is_local {
+            self.send_tools_param = false;
+            streamed_text.clear();
+            streamed_tools.clear();
+            let mut on_data = |payload: &str| {
+                apply_sse_delta(payload, &mut streamed_text, &mut streamed_tools, on_token);
+            };
+            sse_res = self.client.post_json_sse(
+                &self.resolved.endpoint,
+                &hdr_refs,
+                &self.build_request_body(true).to_string(),
+                timeout,
+                &mut on_data,
             )?;
         }
 
         let latency_ms = t0.elapsed().as_millis();
-        if !(200..300).contains(&resp.0) {
+        if !(200..300).contains(&sse_res.0) {
             return Err(format!(
                 "HTTP {} from {}: {}",
-                resp.0,
+                sse_res.0,
                 self.resolved.label,
-                resp.1.chars().take(320).collect::<String>()
+                sse_res
+                    .1
+                    .unwrap_or_default()
+                    .chars()
+                    .take(320)
+                    .collect::<String>()
             ));
         }
 
-        let parsed: Value =
-            serde_json::from_str(&resp.1).map_err(|e| format!("bad JSON from model: {e}"))?;
-        let msg = parsed["choices"][0]["message"].clone();
-        if msg.is_null() {
-            return Err(format!(
-                "missing choices[0].message in response: {}",
-                resp.1.chars().take(240).collect::<String>()
-            ));
-        }
-
-        let text = match &msg["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-
-        let mut tool_calls = Vec::new();
-        if let Some(arr) = msg["tool_calls"].as_array() {
-            for (i, tc) in arr.iter().enumerate() {
-                let id = tc["id"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("call-{i}"));
-                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
-                let args = match &tc["function"]["arguments"] {
-                    Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-                    other => other.clone(),
-                };
-                if !name.is_empty() {
-                    tool_calls.push(ToolCall { id, name, args });
+        // Case 1: Server returned a non-SSE full JSON body.
+        if let Some(raw_json) = sse_res.1 {
+            let parsed: Value =
+                serde_json::from_str(&raw_json).map_err(|e| format!("bad JSON from model: {e}"))?;
+            let msg = parsed["choices"][0]["message"].clone();
+            if msg.is_null() {
+                return Err(format!(
+                    "missing choices[0].message in response: {}",
+                    raw_json.chars().take(240).collect::<String>()
+                ));
+            }
+            let text = match &msg["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                on_token(&text);
+            }
+            let mut tool_calls = Vec::new();
+            if let Some(arr) = msg["tool_calls"].as_array() {
+                for (i, tc) in arr.iter().enumerate() {
+                    let id = tc["id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call-{i}"));
+                    let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                    let args = match &tc["function"]["arguments"] {
+                        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                        other => other.clone(),
+                    };
+                    if !name.is_empty() {
+                        tool_calls.push(ToolCall { id, name, args });
+                    }
                 }
             }
+            if tool_calls.is_empty() && !text.is_empty() {
+                tool_calls = extract_fallback_tool_calls(&text);
+            }
+            self.messages.push(msg);
+            return Ok(ModelTurn {
+                text,
+                tool_calls,
+                latency_ms,
+            });
         }
 
-        // Local VLM fallback: extract JSON / <tool_call> blocks when native tool_calls is empty.
-        if tool_calls.is_empty() && !text.is_empty() {
-            tool_calls = extract_fallback_tool_calls(&text);
+        // Case 2: Reassemble streamed SSE response + tool calls.
+        let mut tool_calls = Vec::new();
+        let mut msg_tool_calls = Vec::new();
+        for (idx, acc) in streamed_tools {
+            if acc.name.is_empty() {
+                continue;
+            }
+            let id = if acc.id.is_empty() {
+                format!("call-{idx}")
+            } else {
+                acc.id
+            };
+            let args: Value = serde_json::from_str(&acc.arguments).unwrap_or_else(|_| json!({}));
+            msg_tool_calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": acc.name,
+                    "arguments": acc.arguments,
+                }
+            }));
+            tool_calls.push(ToolCall {
+                id,
+                name: acc.name,
+                args,
+            });
         }
 
-        self.messages.push(msg);
+        if tool_calls.is_empty() && !streamed_text.is_empty() {
+            tool_calls = extract_fallback_tool_calls(&streamed_text);
+        }
+
+        let mut assistant_msg = json!({
+            "role": "assistant",
+            "content": streamed_text,
+        });
+        if !msg_tool_calls.is_empty() {
+            assistant_msg["tool_calls"] = Value::Array(msg_tool_calls);
+        }
+        self.messages.push(assistant_msg);
 
         Ok(ModelTurn {
-            text,
+            text: streamed_text,
             tool_calls,
             latency_ms,
         })

@@ -4,15 +4,18 @@ Fast, model-agnostic, local-first desktop copilot written in pure Rust for Windo
 
 ## Why it is fast
 
-- **Persistent WGC + cached WIC pipeline:** keeps one D3D11 device, frame pool, staging texture, and WIC encoder warm. Pure-Rust 2x2 downscaling + zero-copy idle skipping keeps frame capture around 20-40 ms on 2880x1800 displays and under 1 ms when idle.
-- **Parallel hybrid grounding:** runs Windows UI Automation (with local Windows Media OCR fallback for Qt/DirectX/OpenGL/canvas apps) in parallel with frame capture so any small local VLM hits exact pixel targets on the first try.
-- **Batched micro-actions:** executes multi-step chains (`click_text` + `type` + `keys`) in one round trip instead of one network call per click.
-- **Keep-Alive PQ-TLS transport:** reuses warm TCP/TLS sockets (`X25519MLKEM768` offered first via `rustls-graviola`) with 0 ms handshake overhead on turns 2..N, plus full-duplex RFC 6455 WebSocket for real-time voice + video.
+- **0-ms local reflexes:** handles single-step commands (open apps, URLs, web search, scroll, shortcuts, focus window) locally in ~10-30 ms with zero LLM call.
+- **Persistent WGC + cached WIC pipeline:** keeps one D3D11 device, frame pool, staging texture, and WIC encoder warm. Pure-Rust 2x2 downscaling + zero-copy idle skipping hits ~17 ms median capture on 2880x1800 displays and 75 us when idle.
+- **Direct UIA InvokePattern + OCR fallback:** `click_text` fires Windows UI Automation `Invoke()` first (~10 ms, zero cursor movement), then falls back to pixel-exact UIA center clicks and local Windows Media OCR for Qt/DirectX/OpenGL/canvas apps.
+- **`wait_for` + smart settle detection:** chains multi-step workflows (`open_app` -> `wait_for` -> `click_text` -> `type` -> `keys`) in one round trip and polls WGC for screen stability instead of blind sleeps.
+- **Live activity log + parallel grounding:** a 4 Hz foreground-window watcher (redacting private windows) and parallel UIA/OCR clickable map give any small local model crisp spatial context.
+- **Keep-Alive PQ-TLS + SSE streaming:** reuses warm TCP/TLS sockets (`X25519MLKEM768` offered first via `rustls-graviola`) and streams SSE tokens incrementally.
 
 ## Works with any model
 
-- **Local servers (auto-discovered first):** Ollama (`:11434`), llama.cpp / `llama-server` (`:8080`, `:8081`), LM Studio (`:1234`), vLLM / SGLang (`:8000`), or any `--endpoint`. Includes automatic fallback JSON tool extraction for local VLMs without native function-calling templates.
-- **Cloud APIs:** OpenAI (`--backend openai`), Anthropic Claude (`--backend anthropic`), Google Gemini HTTP (`--backend gemini`), Google Gemini Live real-time voice + screen (`--backend gemini-live`), OpenRouter (`--backend openrouter`).
+- **Local servers (auto-discovered first):** Ollama (`:11434`), llama.cpp / `llama-server` (`:8080`, `:8081`), LM Studio (`:1234`), vLLM / SGLang (`:8000`), or any `--endpoint`. Includes automatic `<tool_call>` / JSON fallback parsing for local VLMs.
+- **Recommended 2026 local GUI models:** `GUI-Owl-1.5-8B-Instruct` / `4B-Instruct`, `Fara1.5-9B` / `4B`, `MAI-UI-8B`, `Holo2-8B` / `4B`, `Qwen3-VL-30B-A3B` / `Qwen3.5-35B-A3B`.
+- **Cloud APIs:** OpenAI (`--backend openai`), Anthropic Claude (`--backend anthropic`), Google Gemini HTTP (`--backend gemini`), OpenRouter (`--backend openrouter`).
 
 ## Local-first security
 
@@ -28,23 +31,20 @@ Fast, model-agnostic, local-first desktop copilot written in pure Rust for Windo
 # Build release binary
 cargo build --release
 
-# Inspect monitors, local servers, API keys, and audio
+# Inspect monitors, local servers, and API keys
 .\target\release\clippy-clappy.exe --doctor
 
 # Benchmark local capture + privacy + JPEG + UIA/OCR grounding
 .\target\release\clippy-clappy.exe --benchmark
 
-# Run 100% locally against Ollama / llama-server / LM Studio
+# Run 100% locally (0-ms reflexes work immediately; vision tasks use Ollama / llama-server / LM Studio)
 .\target\release\clippy-clappy.exe --local-only "Open Settings and check Windows Update"
 
-# Run against a specific local endpoint & model
-.\target\release\clippy-clappy.exe --local-only --endpoint http://127.0.0.1:8080 --model qwen3-vl
+# Run against a specific local llama-server endpoint
+.\target\release\clippy-clappy.exe --local-only --endpoint http://127.0.0.1:8080 --model GUI-Owl-1.5-8B-Instruct
 
-# Run fast cloud turn-loop (Gemini / OpenAI / Claude / OpenRouter)
-.\target\release\clippy-clappy.exe --backend gemini --no-voice "Highlight the search bar"
-
-# Run real-time voice + vision session (Gemini Live)
-.\target\release\clippy-clappy.exe --backend gemini-live
+# Run with a cloud provider
+.\target\release\clippy-clappy.exe --backend openai "Highlight the search bar"
 ```
 
 ## License

@@ -490,6 +490,139 @@ pub fn find_text_center(
     Err(format!("text {needle:?} not found in {}", w.title))
 }
 
+/// Direct Accessibility InvokePattern activation (OpenDive fast path):
+/// Finds a matching interactive UIA control and calls `Invoke()` directly (~5-15 ms, zero mouse movement)
+/// AFTER running the caller-provided confirmation check (so spend/delete gates still guard it).
+pub fn try_invoke_text<F>(
+    window_query: Option<&str>,
+    needle: &str,
+    extra_private: &[String],
+    confirm: F,
+) -> Result<Option<(i32, i32, String)>, String>
+where
+    F: FnOnce(&str, &str) -> Result<(), String>,
+{
+    let want = needle.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return Ok(None);
+    }
+    let Some(w) = resolve_window(window_query.unwrap_or("foreground"), extra_private) else {
+        return Ok(None);
+    };
+    if is_qt_class(&w.class) {
+        return Ok(None);
+    }
+    unsafe {
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Ok(None);
+        };
+        if let Ok(u3) = uia.cast::<IUIAutomation3>() {
+            let _ = u3.SetAutoSetFocus(false);
+        }
+        let Ok(root) = uia.ElementFromHandle(w.h()) else {
+            return Ok(None);
+        };
+        let Ok(cond) = uia.CreateTrueCondition() else {
+            return Ok(None);
+        };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
+            return Ok(None);
+        };
+        let len = arr.Length().unwrap_or(0).min(350);
+        let mut partial: Option<(IUIAutomationElement, String, i32, i32)> = None;
+        let mut exact: Option<(IUIAutomationElement, String, i32, i32)> = None;
+        for i in 0..len {
+            let Ok(el) = arr.GetElement(i) else { continue };
+            if el.CurrentIsPassword().unwrap_or(BOOL(0)).as_bool() {
+                continue;
+            }
+            if el.CurrentIsOffscreen().unwrap_or(BOOL(0)).as_bool() {
+                continue;
+            }
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let is_exact = lower == want;
+            let is_part = !is_exact && lower.contains(&want);
+            if !is_exact && !is_part {
+                continue;
+            }
+            let Ok(rc) = el.CurrentBoundingRectangle() else {
+                continue;
+            };
+            if rc.right <= rc.left || rc.bottom <= rc.top {
+                continue;
+            }
+            let cx = (rc.left + rc.right) / 2;
+            let cy = (rc.top + rc.bottom) / 2;
+            if is_exact {
+                exact = Some((el, trimmed.to_string(), cx, cy));
+                break;
+            } else if partial.is_none() {
+                partial = Some((el, trimmed.to_string(), cx, cy));
+            }
+        }
+        let Some((el, matched, cx, cy)) = exact.or(partial) else {
+            return Ok(None);
+        };
+        let Ok(pat_unk) = el.GetCurrentPattern(UIA_InvokePatternId) else {
+            return Ok(None);
+        };
+        let Ok(inv) = pat_unk.cast::<IUIAutomationInvokePattern>() else {
+            return Ok(None);
+        };
+        confirm(&matched, &w.title)?;
+        if inv.Invoke().is_ok() {
+            return Ok(Some((cx, cy, matched)));
+        }
+    }
+    Ok(None)
+}
+
+/// Poll every 60 ms until a visible window title or foreground UIA label contains `needle`.
+/// Lets the model chain multi-step actions (e.g. open_app -> wait_for -> click_text) in ONE turn.
+pub fn wait_for_text(
+    needle: &str,
+    monitor: Rect,
+    timeout: std::time::Duration,
+    takeover: &crate::takeover::TakeoverHandle,
+    extra_private: &[String],
+) -> Result<String, String> {
+    let want = needle.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return Err("wait_for requires non-empty text".into());
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if takeover.is_killed() || takeover.is_paused() {
+            return Err("interrupted by user takeover".into());
+        }
+        let wins = list_windows(extra_private);
+        if let Some(w) = wins
+            .iter()
+            .find(|w| w.title.to_ascii_lowercase().contains(&want) || w.process.to_ascii_lowercase().contains(&want))
+        {
+            return Ok(format!("window {:?} ready", w.title));
+        }
+        if let Some(fg) = resolve_window("foreground", extra_private)
+            && !is_qt_class(&fg.class)
+        {
+            let elems = read_uia_elements(fg.h(), monitor, 80);
+            if let Some(el) = elems.iter().find(|e| e.name.to_ascii_lowercase().contains(&want)) {
+                return Ok(format!("control {:?} ready", el.name));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {needle:?}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
 /// Compact one-block summary of active window + top UI elements for hybrid grounding prompts.
 pub fn compact_grounding_summary(monitor: Rect, extra_private: &[String]) -> String {
     let v = read_screen_ui(None, monitor, 30, extra_private);

@@ -59,6 +59,10 @@ pub enum Action {
     Wait {
         ms: u64,
     },
+    WaitFor {
+        text: String,
+        timeout_ms: u64,
+    },
     Focus {
         window: String,
     },
@@ -185,6 +189,21 @@ pub fn parse_actions(v: &Value) -> Result<Vec<Action>, String> {
                     .unwrap_or(150)
                     .min(5_000),
             },
+            "wait_for" | "wait_until" => {
+                let text = item
+                    .get("text")
+                    .or_else(|| item.get("window"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("action #{idx} (wait_for) missing text"))?
+                    .to_string();
+                let timeout_ms = item
+                    .get("timeout_ms")
+                    .or_else(|| item.get("ms"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4_000)
+                    .clamp(200, 15_000);
+                Action::WaitFor { text, timeout_ms }
+            }
             "focus" | "focus_window" => {
                 let window = item
                     .get("window")
@@ -511,22 +530,46 @@ pub fn run_batch(
                 window,
                 text,
                 count,
-            } => ground::find_text_center(window.as_deref(), text, monitor, extra_private).and_then(
-                |(px, py, matched, via)| {
-                    priv_guard.check_point(px, py)?;
-                    if !dry_run {
-                        let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
-                        gate::confirm_high_stakes(&matched, &fg_title, takeover)?;
+            } => {
+                // Fast path (OpenDive): try direct UIA InvokePattern (~10 ms, zero cursor move) first!
+                if !dry_run && *count <= 1 {
+                    match ground::try_invoke_text(window.as_deref(), text, extra_private, |matched, fg_title| {
+                        gate::confirm_high_stakes(matched, fg_title, takeover)
+                    }) {
+                        Ok(Some((px, py, matched))) => {
+                            hooks.before_point(px, py, &matched);
+                            Ok(format!("invoked {matched:?} via uia-invoke at ({px},{py})"))
+                        }
+                        Err(e) => Err(e),
+                        Ok(None) => ground::find_text_center(window.as_deref(), text, monitor, extra_private)
+                            .and_then(|(px, py, matched, via)| {
+                                priv_guard.check_point(px, py)?;
+                                let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
+                                gate::confirm_high_stakes(&matched, &fg_title, takeover)?;
+                                hooks.before_point(px, py, &matched);
+                                do_click(px, py, "left", *count, speed, takeover)?;
+                                Ok(format!("clicked {matched:?} via {via} at ({px},{py})"))
+                            }),
                     }
-                    hooks.before_point(px, py, &matched);
-                    if dry_run {
-                        Ok(format!("dry-run click_text ({via}) {matched:?} at ({px},{py})"))
-                    } else {
-                        do_click(px, py, "left", *count, speed, takeover)?;
-                        Ok(format!("clicked {matched:?} via {via} at ({px},{py})"))
-                    }
-                },
-            ),
+                } else {
+                    ground::find_text_center(window.as_deref(), text, monitor, extra_private).and_then(
+                        |(px, py, matched, via)| {
+                            priv_guard.check_point(px, py)?;
+                            if !dry_run {
+                                let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
+                                gate::confirm_high_stakes(&matched, &fg_title, takeover)?;
+                            }
+                            hooks.before_point(px, py, &matched);
+                            if dry_run {
+                                Ok(format!("dry-run click_text ({via}) {matched:?} at ({px},{py})"))
+                            } else {
+                                do_click(px, py, "left", *count, speed, takeover)?;
+                                Ok(format!("clicked {matched:?} via {via} at ({px},{py})"))
+                            }
+                        },
+                    )
+                }
+            }
             Action::Move { x, y, normalized } => {
                 let (px, py) = resolve_point(*x, *y, *normalized, monitor);
                 priv_guard.check_point(px, py).and_then(|()| {
@@ -624,6 +667,20 @@ pub fn run_batch(
                     left = left.saturating_sub(d);
                 }
                 Ok(format!("waited {ms} ms"))
+            }
+            Action::WaitFor { text, timeout_ms } => {
+                hooks.status(&format!("Waiting for {text}"));
+                if dry_run {
+                    Ok(format!("dry-run wait_for {text:?} ({timeout_ms} ms)"))
+                } else {
+                    ground::wait_for_text(
+                        text,
+                        monitor,
+                        Duration::from_millis(*timeout_ms),
+                        takeover,
+                        extra_private,
+                    )
+                }
             }
             Action::Focus { window } => {
                 let Some(w) = ground::resolve_window(window, extra_private) else {

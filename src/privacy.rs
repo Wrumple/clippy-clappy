@@ -230,6 +230,18 @@ impl PrivacyGuard {
         count
     }
 
+    /// Returns true if `pid` belongs to a private/password-manager/vault process.
+    pub fn is_pid_private(&mut self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if !self.set.knows_pid(pid) || self.scanned_at.elapsed() >= SCAN_TTL {
+            self.set = PrivateSet::scan(&self.extra);
+            self.scanned_at = Instant::now();
+        }
+        self.set.is_private(pid)
+    }
+
     /// Returns an error if physical screen point `(x, y)` lies over a private window.
     pub fn check_point(&mut self, x: i32, y: i32) -> Result<(), String> {
         let h = unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x, y }) };

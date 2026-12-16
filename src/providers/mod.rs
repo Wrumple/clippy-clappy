@@ -1,12 +1,11 @@
 //! Universal model provider layer:
 //! - Auto-discovers local OpenAI-compatible servers (Ollama, llama.cpp / llama-server, LM Studio, vLLM)
-//! - Auto-detects cloud API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`)
+//! - Prioritizes 2026 specialized small GUI models (GUI-Owl-1.5, Fara1.5, MAI-UI, Holo2, UI-TARS, Qwen3.5/Qwen3-VL)
 //! - Respects `--local-only` strictly (refuses cloud backends before any network I/O)
 //! - Unifies multi-turn vision + tool calling across every provider.
 
 pub mod anthropic;
 pub mod gemini_http;
-pub mod gemini_live;
 pub mod openai_compat;
 
 use crate::config::{BackendKind, RunConfig};
@@ -41,6 +40,7 @@ pub struct TurnFrame {
     pub width: u32,
     pub height: u32,
     pub grounding_text: Option<String>,
+    pub activity_log: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +64,7 @@ pub trait VisionModelSession {
         user_text: Option<&str>,
         frame: Option<&TurnFrame>,
         tool_results: &[ToolResultMsg],
+        on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String>;
 }
 
@@ -77,10 +78,30 @@ fn pick_best_vision_model(models: &[String]) -> Option<String> {
     if models.is_empty() {
         return None;
     }
+    // Prefer dedicated 2026 GUI computer-use models first, then strong multimodal backbones.
     const VISION_HINTS: &[&str] = &[
-        "vl", "vision", "gemma3", "gemma-3", "gemma4", "gemma-4", "qwen2.5-vl", "qwen3-vl",
-        "qwen3.5", "llama4", "llama-4", "llava", "pixtral", "minicpm-v", "internvl", "moondream",
-        "phi-4-multimodal", "omni",
+        "gui-owl",
+        "fara1.5",
+        "fara-1.5",
+        "fara",
+        "mai-ui",
+        "holo2",
+        "ui-tars",
+        "opencua",
+        "qwen3.5",
+        "qwen3-vl",
+        "qwen2.5-vl",
+        "gemma4",
+        "gemma-4",
+        "gemma3",
+        "gemma-3",
+        "vl",
+        "vision",
+        "llama4",
+        "pixtral",
+        "minicpm-v",
+        "internvl",
+        "moondream",
     ];
     for hint in VISION_HINTS {
         if let Some(m) = models
@@ -178,7 +199,6 @@ pub fn normalize_chat_endpoint(raw: &str) -> String {
 
 /// Resolve which model backend to run, strictly enforcing `--local-only`.
 pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
-    // Explicit custom endpoint overrides backend when set
     if let Some(ep) = &cfg.endpoint
         && matches!(cfg.backend, BackendKind::Auto | BackendKind::Custom | BackendKind::Local)
     {
@@ -219,7 +239,6 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
                 | BackendKind::OpenRouter
                 | BackendKind::Anthropic
                 | BackendKind::Gemini
-                | BackendKind::GeminiLive
         )
     {
         return Err(format!(
@@ -309,29 +328,8 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
                 is_local: false,
             })
         }
-        BackendKind::GeminiLive => {
-            let key = cfg
-                .api_key
-                .clone()
-                .or_else(|| env_nonempty("GEMINI_API_KEY"))
-                .or_else(|| env_nonempty("GOOGLE_API_KEY"))
-                .ok_or("GEMINI_API_KEY is not set")?;
-            let model = cfg
-                .model
-                .clone()
-                .unwrap_or_else(|| "gemini-4-live".into());
-            Ok(ResolvedBackend {
-                kind: BackendKind::GeminiLive,
-                label: format!("Gemini Live ({model})"),
-                endpoint: gemini_live::GEMINI_LIVE_WS_BASE.into(),
-                model,
-                api_key: Some(key),
-                is_local: false,
-            })
-        }
         BackendKind::Custom => Err("--backend custom requires --endpoint <url>".into()),
         BackendKind::Auto => {
-            // 1. Always check fast local servers FIRST for instant zero-cost local privacy.
             if let Ok(local) = resolve_local(cfg) {
                 return Ok(local);
             }
@@ -341,7 +339,6 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
                         .into(),
                 );
             }
-            // 2. Otherwise pick the fastest available cloud key.
             if env_nonempty("OPENAI_API_KEY").is_some() {
                 let mut c = cfg.clone();
                 c.backend = BackendKind::OpenAi;
@@ -354,11 +351,7 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
             }
             if env_nonempty("GEMINI_API_KEY").is_some() || env_nonempty("GOOGLE_API_KEY").is_some() {
                 let mut c = cfg.clone();
-                c.backend = if cfg.voice {
-                    BackendKind::GeminiLive
-                } else {
-                    BackendKind::Gemini
-                };
+                c.backend = BackendKind::Gemini;
                 return resolve_backend(&c);
             }
             if env_nonempty("OPENROUTER_API_KEY").is_some() {
@@ -366,7 +359,7 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
                 c.backend = BackendKind::OpenRouter;
                 return resolve_backend(&c);
             }
-            Err("no local model server found and no API key set (set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or start Ollama / llama-server / LM Studio)".into())
+            Err("no local model server found and no API key set (start llama-server / Ollama / LM Studio, or set OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY)".into())
         }
     }
 }
@@ -392,7 +385,7 @@ fn resolve_local(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
     })
 }
 
-/// Instantiate a stateful HTTP vision+tool session for non-WebSocket providers.
+/// Instantiate a stateful HTTP vision+tool session.
 pub fn open_http_session(
     resolved: &ResolvedBackend,
     local_only: bool,
@@ -413,9 +406,7 @@ pub fn open_http_session(
             resolved.clone(),
             local_only,
         ))),
-        BackendKind::GeminiLive | BackendKind::Auto => {
-            Err("internal: GeminiLive uses the dedicated streaming loop".into())
-        }
+        BackendKind::Auto => Err("internal: Auto backend must be resolved first".into()),
     }
 }
 
@@ -440,7 +431,7 @@ mod tests {
         let cfg = RunConfig {
             backend: BackendKind::Custom,
             endpoint: Some("http://127.0.0.1:8080".into()),
-            model: Some("qwen3-vl".into()),
+            model: Some("GUI-Owl-1.5-8B-Instruct".into()),
             local_only: true,
             ..RunConfig::default()
         };
@@ -450,8 +441,15 @@ mod tests {
     }
 
     #[test]
-    fn picks_vision_model_first() {
-        let models = vec!["llama3.2:latest".into(), "qwen2.5-vl:7b".into()];
-        assert_eq!(pick_best_vision_model(&models).as_deref(), Some("qwen2.5-vl:7b"));
+    fn picks_gui_specialist_model_first() {
+        let models = vec![
+            "llama3.2:latest".into(),
+            "qwen2.5-vl:7b".into(),
+            "GUI-Owl-1.5-8B-Instruct-Q4_K_M".into(),
+        ];
+        assert_eq!(
+            pick_best_vision_model(&models).as_deref(),
+            Some("GUI-Owl-1.5-8B-Instruct-Q4_K_M")
+        );
     }
 }

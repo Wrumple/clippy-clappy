@@ -15,21 +15,19 @@ USAGE:
   clippy-clappy [OPTIONS] [PROMPT...]
 
 MODEL & NETWORK OPTIONS:
-  --backend <kind>     auto | local | openai | openrouter | anthropic | gemini | gemini-live | custom
-  --model <name>       Model ID (e.g. qwen3-vl, gemma3:12b, gpt-5.4-mini, claude-sonnet-4-6, gemini-3.8-flash, gemini-4-live)
+  --backend <kind>     auto | local | openai | openrouter | anthropic | gemini | custom
+  --model <name>       Model ID (e.g. GUI-Owl-1.5-8B-Instruct, Fara1.5-9B, MAI-UI-8B, Holo2-8B, gpt-5.4-mini, claude-sonnet-4-6)
   --endpoint <url>     Custom OpenAI-compatible URL (e.g. http://127.0.0.1:8080)
   --api-key <key>      Override API key (prefer env vars: OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY)
   --local-only         Hard firewall: refuse ALL non-loopback network traffic at the socket layer
 
-SPEED, VISION & VOICE OPTIONS:
+SPEED & VISION OPTIONS:
   --speed <tier>       fastest (default) | default | deliberate
-  --voice / --no-voice Enable or disable live WASAPI mic+speaker (Gemini Live)
-  --voice-name <name>  Voice preset for live audio (default: Puck)
   --max-edge <px>      Max frame edge sent to model (default: 1024)
   --jpeg-quality <q>   JPEG quality 30..95 (default: 72)
-  --fps <n>            Max live stream FPS (default: 3)
   --monitor <idx>      Monitor index (default: 0)
   --no-ground          Disable automatic UIA/OCR clickable map alongside frames
+  --no-reflex          Disable 0-ms local reflexes (send every command to the model)
   --no-overlay         Disable click-through DPI-aware status pill & annotations
 
 SAFETY & CONTROL:
@@ -39,7 +37,7 @@ SAFETY & CONTROL:
   --max-steps <n>      Max turns per task in fast-loop mode (default: 24)
 
 DIAGNOSTICS:
-  --doctor             Check monitors, local model servers, API keys, and audio
+  --doctor             Check monitors, local model servers, and API keys
   --smoke-test         Verify live WGC capture, overlay OS window, grounding, and model reply
   --benchmark          Measure local WGC + privacy + downscale + JPEG + grounding latency
   --render-overlay <p> Render a static preview PNG of the overlay pill and annotations
@@ -95,15 +93,6 @@ fn main() -> ExitCode {
                     Speed::parse(&v).ok_or_else(|| format!("unknown --speed {v:?}"))?;
                 Ok(())
             }),
-            "--voice" => {
-                cfg.voice = true;
-                Ok(())
-            }
-            "--no-voice" => {
-                cfg.voice = false;
-                Ok(())
-            }
-            "--voice-name" => next(&mut i, a).map(|v| cfg.voice_name = v),
             "--max-edge" => next(&mut i, a).and_then(|v| {
                 cfg.max_edge = v
                     .parse::<u32>()
@@ -116,13 +105,6 @@ fn main() -> ExitCode {
                     .parse::<u8>()
                     .map_err(|_| format!("invalid --jpeg-quality {v:?}"))?
                     .clamp(30, 95);
-                Ok(())
-            }),
-            "--fps" => next(&mut i, a).and_then(|v| {
-                cfg.max_fps = v
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --fps {v:?}"))?
-                    .clamp(1, 10);
                 Ok(())
             }),
             "--monitor" => next(&mut i, a).and_then(|v| {
@@ -141,6 +123,10 @@ fn main() -> ExitCode {
             "--private" => next(&mut i, a).map(|v| cfg.extra_private.push(v)),
             "--no-ground" => {
                 cfg.hybrid_grounding = false;
+                Ok(())
+            }
+            "--no-reflex" => {
+                cfg.use_reflexes = false;
                 Ok(())
             }
             "--no-overlay" => {

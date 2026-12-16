@@ -1,87 +1,78 @@
-//! Fast hybrid desktop-control engine:
-//! - Persistent WGC capture + cached WIC JPEG encoding + privacy masking
-//! - Optional parallel UIA/OCR grounding map attached to every frame so ANY model hits exact pixels
-//! - Keep-Alive HTTP session loop + Gemini Live real-time streaming dispatch
-//! - Built-in `--doctor`, `--smoke-test`, and `--benchmark` diagnostics.
+//! Fast hybrid desktop-control engine (inspired by Skydive & OpenDive):
+//! - 0-ms local reflexes before any model call (open apps, URLs, search, scroll, shortcuts)
+//! - Persistent WGC capture (~17 ms on 2880x1800) + cached WIC JPEG encoding + privacy masking
+//! - Parallel UIA/OCR grounding + 4 Hz foreground activity log attached to every turn
+//! - Direct UIA InvokePattern + `wait_for` + screen-change settle wait
+//! - Keep-Alive PQ-TLS / loopback SSE streaming across any local or cloud vision model.
 
-use crate::audio::{LiveMic, LiveSpeaker, SPEAKER_RATE};
+use crate::actions::{self, ActionHooks};
 use crate::capture::{FramePoll, ScreenStream, monitors};
-use crate::config::{BackendKind, RunConfig, Speed};
+use crate::config::{RunConfig, Speed};
 use crate::ground;
-use crate::overlay::{ClappyOverlay, StatusMode, verify_live_window};
-use crate::providers::{
-    self, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession, gemini_live,
-};
+use crate::overlay::{ClappyOverlay, OverlayHandle, StatusMode, verify_live_window};
+use crate::providers::{self, ToolResultMsg, TurnFrame, VisionModelSession};
+use crate::reflex;
 use crate::takeover::{TakeoverEvent, TakeoverHandle, TakeoverWatch};
 use crate::tools::execute_tool;
+use crate::watcher::ActivityWatcher;
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
-/// Main entrypoint: resolves backend (respecting `--local-only`) and starts either the
-/// real-time Gemini Live streaming loop or the fast Keep-Alive hybrid turn loop.
+struct ReflexHooks {
+    overlay: OverlayHandle,
+}
+
+impl ActionHooks for ReflexHooks {
+    fn before_point(&mut self, x: i32, y: i32, label: &str) {
+        self.overlay.set_status(StatusMode::Acting, label);
+        self.overlay.click_ripple(x, y, label);
+    }
+    fn status(&mut self, text: &str) {
+        self.overlay.set_status(StatusMode::Acting, text);
+    }
+}
+
+/// Main entrypoint: executes 0-ms local reflexes immediately (even without a running model in `--once`),
+/// otherwise resolves the best local or cloud backend and starts the fast Keep-Alive SSE turn loop.
 pub fn run(cfg: RunConfig) -> Result<(), String> {
+    // Fast path: if `--once` prompt hits a local reflex, run it immediately with zero model/network startup!
+    if cfg.once
+        && cfg.use_reflexes
+        && let Some(prompt) = &cfg.initial_prompt
+        && let Some(plan) = reflex::try_match(prompt)
+    {
+        let mons = monitors();
+        let monitor = mons
+            .get(cfg.monitor_index)
+            .or_else(|| mons.first())
+            .cloned()
+            .ok_or("no monitors found")?;
+        let takeover = TakeoverWatch::start()?;
+        let tk = takeover.handle();
+        let ov = OverlayHandle::disabled();
+        let mut hooks = ReflexHooks { overlay: ov };
+        let t0 = Instant::now();
+        let out = actions::run_batch(
+            &plan.actions,
+            monitor.rect,
+            cfg.speed,
+            &tk,
+            &cfg.extra_private,
+            cfg.dry_run,
+            &mut hooks,
+        );
+        if let Some(err) = out.stopped {
+            return Err(err);
+        }
+        println!(
+            "[reflex {}ms] {}",
+            t0.elapsed().as_millis(),
+            plan.summary
+        );
+        return Ok(());
+    }
+
     let resolved = providers::resolve_backend(&cfg)?;
-    if resolved.kind == BackendKind::GeminiLive {
-        return gemini_live::run_live_session(&cfg, &resolved);
-    }
-    run_turn_loop(&cfg, &resolved)
-}
-
-fn settle_delay(speed: Speed) -> Duration {
-    match speed {
-        Speed::Fastest => Duration::from_millis(55),
-        Speed::Default => Duration::from_millis(95),
-        Speed::Deliberate => Duration::from_millis(160),
-    }
-}
-
-fn capture_turn_frame(
-    stream: &mut ScreenStream,
-    hybrid_grounding: bool,
-    extra_private: &[String],
-) -> Result<(TurnFrame, u128, u128), String> {
-    let monitor_rect = stream.monitor().rect;
-    let extra = extra_private.to_vec();
-
-    // Run UIA/OCR grounding concurrently with WGC+JPEG capture so grounding adds near-zero latency!
-    let ground_handle = if hybrid_grounding {
-        Some(std::thread::spawn(move || {
-            let tg = Instant::now();
-            let text = ground::compact_grounding_summary(monitor_rect, &extra);
-            (text, tg.elapsed().as_millis())
-        }))
-    } else {
-        None
-    };
-
-    let tc = Instant::now();
-    let frame = match stream.next_frame(true)? {
-        FramePoll::Frame(f) => f,
-        FramePoll::Unchanged => return Err("failed to grab screen frame".into()),
-    };
-    let cap_ms = tc.elapsed().as_millis();
-
-    let (grounding_text, ground_ms) = match ground_handle {
-        Some(h) => match h.join() {
-            Ok((t, ms)) => (Some(t), ms),
-            Err(_) => (None, 0),
-        },
-        None => (None, 0),
-    };
-
-    Ok((
-        TurnFrame {
-            jpeg: frame.jpeg,
-            width: frame.width,
-            height: frame.height,
-            grounding_text,
-        },
-        cap_ms,
-        ground_ms,
-    ))
-}
-
-fn run_turn_loop(cfg: &RunConfig, resolved: &ResolvedBackend) -> Result<(), String> {
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
         cfg.max_edge,
@@ -89,6 +80,7 @@ fn run_turn_loop(cfg: &RunConfig, resolved: &ResolvedBackend) -> Result<(), Stri
         cfg.extra_private.clone(),
     )?;
     let monitor = stream.monitor().clone();
+    let watcher = ActivityWatcher::start(cfg.extra_private.clone());
 
     let overlay = if cfg.use_overlay {
         ClappyOverlay::start(monitor.rect, monitor.scale)
@@ -113,20 +105,21 @@ fn run_turn_loop(cfg: &RunConfig, resolved: &ResolvedBackend) -> Result<(), Stri
         TakeoverEvent::None => {}
     });
 
-    let mut session = providers::open_http_session(resolved, cfg.local_only)?;
+    let mut session = providers::open_http_session(&resolved, cfg.local_only)?;
     eprintln!(
-        "[ready] {} · {}x{} @ {}% DPI · WGC={} · grounding={} · local_only={}",
+        "[ready] {} · {}x{} @ {}% DPI · WGC={} · grounding={} · reflexes={} · local_only={}",
         session.label(),
         monitor.rect.w(),
         monitor.rect.h(),
         monitor.scale,
         stream.using_wgc(),
         cfg.hybrid_grounding,
+        cfg.use_reflexes,
         cfg.local_only
     );
 
     if let Some(prompt) = &cfg.initial_prompt {
-        execute_task(cfg, &mut *session, &mut stream, &tk, &ov, prompt)?;
+        execute_task(&cfg, &mut *session, &mut stream, &watcher, &tk, &ov, prompt)?;
         if cfg.once {
             return Ok(());
         }
@@ -169,7 +162,7 @@ fn run_turn_loop(cfg: &RunConfig, resolved: &ResolvedBackend) -> Result<(), Stri
         if tk.is_paused() {
             tk.resume();
         }
-        if let Err(e) = execute_task(cfg, &mut *session, &mut stream, &tk, &ov, cmd) {
+        if let Err(e) = execute_task(&cfg, &mut *session, &mut stream, &watcher, &tk, &ov, cmd) {
             eprintln!("[error] {e}");
             ov.set_status(StatusMode::Listening, session.label());
         }
@@ -178,15 +171,106 @@ fn run_turn_loop(cfg: &RunConfig, resolved: &ResolvedBackend) -> Result<(), Stri
     Ok(())
 }
 
+fn max_settle(speed: Speed) -> Duration {
+    match speed {
+        Speed::Fastest => Duration::from_millis(160),
+        Speed::Default => Duration::from_millis(240),
+        Speed::Deliberate => Duration::from_millis(340),
+    }
+}
+
+fn capture_turn_frame(
+    stream: &mut ScreenStream,
+    watcher: &ActivityWatcher,
+    hybrid_grounding: bool,
+    extra_private: &[String],
+) -> Result<(TurnFrame, u128, u128), String> {
+    let monitor_rect = stream.monitor().rect;
+    let extra = extra_private.to_vec();
+
+    // Run UIA/OCR grounding concurrently with WGC+JPEG capture so grounding adds near-zero latency.
+    let ground_handle = if hybrid_grounding {
+        Some(std::thread::spawn(move || {
+            let tg = Instant::now();
+            let text = ground::compact_grounding_summary(monitor_rect, &extra);
+            (text, tg.elapsed().as_millis())
+        }))
+    } else {
+        None
+    };
+
+    let tc = Instant::now();
+    let frame = match stream.next_frame(true)? {
+        FramePoll::Frame(f) => f,
+        FramePoll::Unchanged => return Err("failed to grab screen frame".into()),
+    };
+    let cap_ms = tc.elapsed().as_millis();
+
+    let (grounding_text, ground_ms) = match ground_handle {
+        Some(h) => match h.join() {
+            Ok((t, ms)) => (Some(t), ms),
+            Err(_) => (None, 0),
+        },
+        None => (None, 0),
+    };
+
+    Ok((
+        TurnFrame {
+            jpeg: frame.jpeg,
+            width: frame.width,
+            height: frame.height,
+            grounding_text,
+            activity_log: watcher.summary(),
+        },
+        cap_ms,
+        ground_ms,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_task(
     cfg: &RunConfig,
     session: &mut dyn VisionModelSession,
     stream: &mut ScreenStream,
+    watcher: &ActivityWatcher,
     tk: &TakeoverHandle,
-    ov: &crate::overlay::OverlayHandle,
+    ov: &OverlayHandle,
     prompt: &str,
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
+
+    // 1. Try 0-ms local reflex first (OpenDive fast path).
+    if cfg.use_reflexes
+        && let Some(plan) = reflex::try_match(prompt)
+    {
+        let t0 = Instant::now();
+        ov.set_status(StatusMode::Acting, &plan.summary);
+        let mut hooks = ReflexHooks {
+            overlay: ov.clone(),
+        };
+        let out = actions::run_batch(
+            &plan.actions,
+            monitor_rect,
+            cfg.speed,
+            tk,
+            &cfg.extra_private,
+            cfg.dry_run,
+            &mut hooks,
+        );
+        ov.set_status(StatusMode::Listening, session.label());
+        if let Some(err) = out.stopped {
+            return Err(err);
+        }
+        ov.set_caption(&plan.summary);
+        println!(
+            "[reflex {}ms] {}",
+            t0.elapsed().as_millis(),
+            plan.summary
+        );
+        return Ok(());
+    }
+
+    // 2. Multi-step hybrid vision loop.
     let mut pending_user: Option<&str> = Some(prompt);
     let mut pending_results: Vec<ToolResultMsg> = Vec::new();
     let mut need_frame = true;
@@ -204,26 +288,42 @@ fn execute_task(
 
         ov.set_status(StatusMode::Acting, format!("Step {step_idx}"));
         let (frame_opt, cap_ms, ground_ms) = if need_frame {
-            let (f, c, g) = capture_turn_frame(stream, cfg.hybrid_grounding, &cfg.extra_private)?;
+            let (f, c, g) =
+                capture_turn_frame(stream, watcher, cfg.hybrid_grounding, &cfg.extra_private)?;
             (Some(f), c, g)
         } else {
             (None, 0, 0)
         };
 
-        let turn = session.step(pending_user.take(), frame_opt.as_ref(), &pending_results)?;
+        let mut streamed_any = false;
+        let mut cap_buf = String::new();
+        let mut on_tok = |chunk: &str| {
+            print!("{chunk}");
+            let _ = io::stdout().flush();
+            streamed_any = true;
+            cap_buf.push_str(chunk);
+            if cap_buf.len() >= 12 {
+                let tail: String = cap_buf.chars().rev().take(68).collect::<String>().chars().rev().collect();
+                ov.set_caption(tail.replace('\n', " "));
+            }
+        };
+
+        let turn = session.step(
+            pending_user.take(),
+            frame_opt.as_ref(),
+            &pending_results,
+            &mut on_tok,
+        )?;
         pending_results.clear();
+        if streamed_any {
+            println!();
+        }
 
         eprintln!(
             "[step {step_idx}] capture={cap_ms}ms ground={ground_ms}ms model={}ms tools={}",
             turn.latency_ms,
             turn.tool_calls.len()
         );
-
-        if !turn.text.trim().is_empty() {
-            println!("{}", turn.text.trim());
-            let short: String = turn.text.trim().chars().take(72).collect();
-            ov.set_caption(short);
-        }
 
         if turn.tool_calls.is_empty() {
             ov.set_status(StatusMode::Listening, session.label());
@@ -268,10 +368,10 @@ fn execute_task(
         }
 
         if mutated {
-            std::thread::sleep(settle_delay(cfg.speed));
+            // Smart OpenDive settle wait: returns early once screen repaints & stabilizes.
+            stream.wait_until_settled(max_settle(cfg.speed));
             need_frame = true;
         } else {
-            // Non-mutating tool (e.g. read_screen_ui / annotate): skip redundant frame upload!
             need_frame = false;
         }
     }
@@ -280,7 +380,7 @@ fn execute_task(
     Err(format!("reached max steps ({})", cfg.max_steps))
 }
 
-/// System diagnostics: monitors, DPI, local inference servers, cloud keys, audio endpoints, and privacy firewall.
+/// System diagnostics: monitors, DPI, local inference servers, cloud keys, and resolved backend.
 pub fn run_doctor(cfg: &RunConfig) -> Result<(), String> {
     println!("Clippy Clappy v{} — Doctor", env!("CARGO_PKG_VERSION"));
     let mons = monitors();
@@ -330,20 +430,10 @@ pub fn run_doctor(cfg: &RunConfig) -> Result<(), String> {
         ),
         Err(e) => println!("Resolved backend: unavailable ({e})"),
     }
-
-    let mic_str = match LiveMic::open() {
-        Ok(_) => "ok (16 kHz mono)".to_string(),
-        Err(e) => format!("unavailable ({e})"),
-    };
-    let spk_str = match LiveSpeaker::open(SPEAKER_RATE) {
-        Ok(s) => format!("ok ({} Hz mix)", s.mix_rate()),
-        Err(e) => format!("unavailable ({e}; captions fallback)"),
-    };
-    println!("Audio: mic={mic_str} · speaker={spk_str}");
     Ok(())
 }
 
-/// Fast local + live end-to-end smoke check (capture latency, live overlay OS window, grounding, and model round-trip).
+/// Fast end-to-end smoke check (capture latency, live overlay OS window, grounding, and model reply).
 pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
@@ -396,34 +486,27 @@ pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
 
     match providers::resolve_backend(cfg) {
         Ok(resolved) => {
-            if resolved.kind == BackendKind::GeminiLive {
-                let key = resolved.api_key.as_deref().unwrap_or("");
-                let (setup_ms, reply) =
-                    gemini_live::smoke_check(key, &resolved.model, &f1.jpeg, cfg.local_only)?;
-                println!(
-                    "Model: {} · setup={}ms · reply={:?}",
-                    resolved.label, setup_ms, reply
-                );
-            } else {
-                let mut sess = providers::open_http_session(&resolved, cfg.local_only)?;
-                let tf = TurnFrame {
-                    jpeg: f1.jpeg,
-                    width: f1.width,
-                    height: f1.height,
-                    grounding_text: None,
-                };
-                let turn = sess.step(
-                    Some("In 5 words or fewer, name the main app visible on screen. Do not call any tools."),
-                    Some(&tf),
-                    &[],
-                )?;
-                println!(
-                    "Model: {} · turn={}ms · reply={:?}",
-                    resolved.label,
-                    turn.latency_ms,
-                    turn.text.trim()
-                );
-            }
+            let mut sess = providers::open_http_session(&resolved, cfg.local_only)?;
+            let tf = TurnFrame {
+                jpeg: f1.jpeg,
+                width: f1.width,
+                height: f1.height,
+                grounding_text: None,
+                activity_log: None,
+            };
+            let mut sink = |_s: &str| {};
+            let turn = sess.step(
+                Some("In 5 words or fewer, name the main app visible on screen. Do not call any tools."),
+                Some(&tf),
+                &[],
+                &mut sink,
+            )?;
+            println!(
+                "Model: {} · turn={}ms · reply={:?}",
+                resolved.label,
+                turn.latency_ms,
+                turn.text.trim()
+            );
         }
         Err(e) => {
             println!("Model: skipped ({e})");
@@ -441,7 +524,6 @@ pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
         cfg.extra_private.clone(),
     )?;
     let mon = stream.monitor().clone();
-    // Warm up
     let _ = stream.next_frame(true)?;
 
     let runs = 10u32;

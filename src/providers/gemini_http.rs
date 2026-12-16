@@ -62,6 +62,7 @@ impl VisionModelSession for GeminiHttpSession {
         user_text: Option<&str>,
         frame: Option<&TurnFrame>,
         tool_results: &[ToolResultMsg],
+        on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String> {
         let mut parts: Vec<Value> = Vec::new();
         for tr in tool_results {
@@ -81,6 +82,10 @@ impl VisionModelSession for GeminiHttpSession {
                 txt.push_str("\n\n");
             }
             txt.push_str(&format!("Current screen ({}x{} JPEG).", f.width, f.height));
+            if let Some(act) = &f.activity_log {
+                txt.push('\n');
+                txt.push_str(act);
+            }
             if let Some(g) = &f.grounding_text {
                 txt.push('\n');
                 txt.push_str(g);
@@ -183,6 +188,9 @@ impl VisionModelSession for GeminiHttpSession {
         }
 
         let text = text_parts.join("\n");
+        if !text.is_empty() {
+            on_token(&text);
+        }
         if tool_calls.is_empty() && !text.is_empty() {
             tool_calls = extract_fallback_tool_calls(&text);
         }

@@ -1,9 +1,9 @@
 [package]
 name = "clippy-clappy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Insanely fast, local-first, secure real-time desktop AI collaborator for any model (local Ollama/llama.cpp/LM Studio/vLLM, OpenAI, Anthropic, Gemini Live/HTTP, Codex/Claude CLI)."
+description = "Insanely fast, local-first, secure desktop AI copilot for any model (local Ollama/llama.cpp/LM Studio/vLLM, OpenAI, Anthropic, Gemini HTTP, OpenRouter)."
 repository = "https://github.com/tutlouise/clippy-clappy"
 
 [lib]

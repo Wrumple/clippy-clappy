@@ -41,14 +41,14 @@ impl Speed {
     }
 }
 
-/// Supported model backends — local servers, cloud APIs, live audio/video, and local CLIs.
+/// Supported model backends — local OpenAI-compatible servers first, plus optional cloud APIs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
-    /// Auto-discover local server first (Ollama / llama.cpp / LM Studio), then available cloud keys.
+    /// Auto-discover local server first (Ollama / llama.cpp / LM Studio / vLLM), then available cloud keys.
     Auto,
     /// Any local OpenAI-compatible server (Ollama, llama-server, LM Studio, vLLM, SGLang).
     Local,
-    /// OpenAI API (`gpt-6.1-terra`, `gpt-5.4`, `gpt-4.1-mini`, etc.).
+    /// OpenAI API (`gpt-5.4-mini`, `gpt-5.4`, `gpt-4.1`, etc.).
     OpenAi,
     /// OpenRouter (`https://openrouter.ai/api/v1/chat/completions`).
     OpenRouter,
@@ -56,8 +56,6 @@ pub enum BackendKind {
     Anthropic,
     /// Google Gemini fast HTTP API (`gemini-3.8-flash`, `gemini-2.5-flash`).
     Gemini,
-    /// Google Gemini Live real-time bidirectional voice + video WebSocket (`gemini-4-live`).
-    GeminiLive,
     /// OpenAI-compatible custom endpoint (`--endpoint`).
     Custom,
 }
@@ -71,7 +69,6 @@ impl BackendKind {
             "openrouter" => Some(Self::OpenRouter),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "gemini" | "google" => Some(Self::Gemini),
-            "gemini-live" | "live" => Some(Self::GeminiLive),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -88,16 +85,15 @@ pub struct RunConfig {
     /// Hard-block ALL non-loopback network traffic at the transport layer (100% local privacy).
     pub local_only: bool,
     pub speed: Speed,
-    pub voice: bool,
-    pub voice_name: String,
     pub monitor_index: usize,
-    pub max_fps: u32,
     pub max_edge: u32,
     pub jpeg_quality: u8,
     pub use_overlay: bool,
     pub dry_run: bool,
     /// Automatically attach compact UIA/OCR clickable map alongside frames so any model hits tiny targets.
     pub hybrid_grounding: bool,
+    /// Try 0-ms local reflexes (open app, go to site, scroll, hotkeys) before calling any model.
+    pub use_reflexes: bool,
     /// Extra process names to mask black as private.
     pub extra_private: Vec<String>,
     /// Maximum turns per task in fast-loop mode.
@@ -115,15 +111,13 @@ impl Default for RunConfig {
             api_key: None,
             local_only: false,
             speed: Speed::Fastest,
-            voice: true,
-            voice_name: "Puck".into(),
             monitor_index: 0,
-            max_fps: 3,
             max_edge: 1024,
             jpeg_quality: 72,
             use_overlay: true,
             dry_run: false,
             hybrid_grounding: true,
+            use_reflexes: true,
             extra_private: Vec::new(),
             max_steps: 24,
             once: false,

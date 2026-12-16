@@ -758,6 +758,32 @@ impl ScreenStream {
             captured_at: Instant::now(),
         }))
     }
+
+    /// OpenDive settle wait: after actions mutate the screen, wait briefly for a visual change
+    /// and then one quiet poll so animations settle without wasted fixed sleeps.
+    pub fn wait_until_settled(&mut self, max_wait: Duration) {
+        let start = Instant::now();
+        let mut saw_change = false;
+        let mut quiet_polls = 0u8;
+        while start.elapsed() < max_wait {
+            match self.next_frame(false) {
+                Ok(FramePoll::Frame(_)) => {
+                    saw_change = true;
+                    quiet_polls = 0;
+                }
+                Ok(FramePoll::Unchanged) => {
+                    if saw_change {
+                        quiet_polls += 1;
+                        if quiet_polls >= 2 {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -16,8 +16,8 @@ You see live frames of the user's active screen (with private/vault windows blac
 \n\
 RULES FOR SPEED & ACCURACY:\n\
 1. Coordinates are normalized 0..1000 on the active monitor: (0,0) top-left, (1000,1000) bottom-right.\n\
-2. Prefer `click_text` whenever a target has a visible label — it snaps to exact UIA/OCR pixels.\n\
-3. Batch related micro-actions into ONE `run_actions` call (e.g. click_text + type + keys \"enter\") to cut round trips.\n\
+2. Prefer `click_text` whenever a target has a visible label — it uses instant UIA Invoke (~10 ms, zero mouse movement) or exact UIA/OCR pixels.\n\
+3. Batch related micro-actions into ONE `run_actions` call using `wait_for` between windows/dialogs (e.g. open_app + wait_for + click_text + type + keys \"enter\") to finish multi-step tasks in one round trip.\n\
 4. Call `read_screen_ui` only when you need fresh coordinates for tiny/unlisted elements.\n\
 5. Use `annotate` when the user asks you to point out or explain something without clicking.\n\
 6. Never try to interact with blacked-out private/password/vault regions.\n\
@@ -53,7 +53,7 @@ fn action_item_schema() -> Value {
                 "type": "string",
                 "enum": [
                     "click", "double_click", "right_click", "click_text",
-                    "move", "drag", "scroll", "type", "keys", "wait", "focus", "open_app"
+                    "move", "drag", "scroll", "type", "keys", "wait", "wait_for", "focus", "open_app"
                 ]
             },
             "x": {"type": "integer", "description": "0..1000 normalized X"},
@@ -70,6 +70,7 @@ fn action_item_schema() -> Value {
             "text": {"type": "string"},
             "combo": {"type": "string", "description": "e.g. ctrl+c, enter, alt+tab"},
             "ms": {"type": "integer"},
+            "timeout_ms": {"type": "integer", "description": "Max wait for wait_for (default 4000)"},
             "window": {"type": "string"},
             "target": {"type": "string"}
         },
