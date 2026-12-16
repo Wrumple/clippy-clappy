@@ -242,16 +242,22 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
     }
 
     let mut stdout = io::stdout();
+    let mut need_prompt = true;
     loop {
         if tk.is_killed() {
             break;
         }
-        print!("clippy-clappy> ");
-        let _ = stdout.flush();
-        let line = match steer_rx.recv() {
+        if need_prompt {
+            print!("clippy-clappy> ");
+            let _ = stdout.flush();
+            need_prompt = false;
+        }
+        let line = match steer_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(l) => l,
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        need_prompt = true;
         let cmd = line.trim();
         if cmd.is_empty() {
             continue;
@@ -505,6 +511,8 @@ fn execute_task(
     let mut repeat_count = 0u8;
     let mut recorded_steps: Vec<String> = Vec::new();
     let mut saw_private_screen = false;
+    let mut announced_privacy = false;
+    let mut consecutive_refusals = 0u8;
     let _ = watcher.take_saw_private();
 
     if cfg.use_playbooks
@@ -550,6 +558,12 @@ fn execute_task(
                 capture_turn_frame(stream, watcher, cfg.hybrid_grounding, &cfg.extra_private)?;
             if masked_n > 0 {
                 saw_private_screen = true;
+                if !announced_privacy {
+                    eprintln!(
+                        "[privacy] masked {masked_n} private window(s) (input on private apps is blocked)"
+                    );
+                    announced_privacy = true;
+                }
             }
             // Adaptive Stuck-Turn Set-of-Mark (SoM): burn numbered amber badges onto recovery frame!
             if use_som_this_turn {
@@ -614,6 +628,7 @@ fn execute_task(
 
         let mut mutated = false;
         let mut finished = false;
+        let mut step_refusal: Option<String> = None;
         let mut sig_this_step = String::new();
 
         let recovery_turn = repeat_count >= 1;
@@ -641,14 +656,22 @@ fn execute_task(
                 &cfg.extra_private,
                 cfg.dry_run,
             );
+            for line in format_tool_outcome_lines(&out.result, cfg.dry_run) {
+                eprintln!("{line}");
+            }
+            if let Some(why) = out.result["stopped"].as_str() {
+                ov.set_caption(why);
+                if why.to_ascii_lowercase().contains("private") {
+                    saw_private_screen = true;
+                }
+                if why.starts_with("refused:") {
+                    step_refusal = Some(why.to_string());
+                }
+            } else if let Some(err) = out.result["error"].as_str() {
+                ov.set_caption(err);
+            }
             if out.mutated_screen {
                 mutated = true;
-            }
-            if out.result["stopped"]
-                .as_str()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("private"))
-            {
-                saw_private_screen = true;
             }
             if out.finished {
                 finished = true;
@@ -682,6 +705,22 @@ fn execute_task(
             }
             ov.set_status(StatusMode::Listening, session.label());
             return Ok(());
+        }
+
+        if cfg.dry_run {
+            eprintln!("[dry-run] planned action shown (re-run without --dry-run to execute)");
+            ov.set_status(StatusMode::Listening, session.label());
+            return Ok(());
+        }
+
+        if let Some(refusal) = step_refusal {
+            consecutive_refusals = consecutive_refusals.saturating_add(1);
+            if consecutive_refusals >= 3 {
+                ov.set_status(StatusMode::Listening, session.label());
+                return Err(format!("blocked 3 times ({refusal})"));
+            }
+        } else {
+            consecutive_refusals = 0;
         }
 
         if sig_this_step == last_action_sig && !sig_this_step.is_empty() {
@@ -936,4 +975,68 @@ pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
     println!("  Idle unchanged poll: {idle_us} us (skipped={idle_skipped})");
     println!("  UIA/OCR grounding summary: {ground_ms} ms");
     Ok(())
+}
+
+fn format_tool_outcome_lines(result: &Value, dry_run: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let stopped = result["stopped"].as_str();
+    if let Some(arr) = result["log"].as_array() {
+        for item in arr {
+            let Some(msg) = item.as_str() else {
+                continue;
+            };
+            // Avoid printing the same refusal twice when `stopped` carries the exact message.
+            if let Some(why) = stopped
+                && msg.ends_with(why)
+            {
+                continue;
+            }
+            let tag = if dry_run { "[dry-run]" } else { "[action]" };
+            lines.push(format!("{tag} {msg}"));
+        }
+    }
+    if let Some(why) = stopped {
+        lines.push(format!("[blocked] {why}"));
+    } else if let Some(err) = result["error"].as_str() {
+        lines.push(format!("[tool-error] {err}"));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_action_dry_run_and_blocked_outcomes() {
+        let ok = json!({
+            "ok": true,
+            "stopped": null,
+            "log": ["clicked (100,200) left x1"]
+        });
+        assert_eq!(
+            format_tool_outcome_lines(&ok, false),
+            vec!["[action] clicked (100,200) left x1"]
+        );
+
+        let dry = json!({
+            "ok": true,
+            "stopped": null,
+            "log": ["dry-run click (100,200) left x1"]
+        });
+        assert_eq!(
+            format_tool_outcome_lines(&dry, true),
+            vec!["[dry-run] dry-run click (100,200) left x1"]
+        );
+
+        let blocked = json!({
+            "ok": false,
+            "stopped": "refused: target point is inside a private/password-manager window",
+            "log": ["step #0: refused: target point is inside a private/password-manager window"]
+        });
+        assert_eq!(
+            format_tool_outcome_lines(&blocked, false),
+            vec!["[blocked] refused: target point is inside a private/password-manager window"]
+        );
+    }
 }

@@ -228,6 +228,14 @@ impl FloatingComposer {
                     };
                     let font = CreateFontIndirectW(&lf);
                     let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                    // EM_SETCUEBANNER = 0x1501 (WPARAM 1 keeps cue visible while empty & focused).
+                    let cue: Vec<u16> = "New task\0".encode_utf16().collect();
+                    let _ = SendMessageW(
+                        edit,
+                        0x1501,
+                        Some(WPARAM(1)),
+                        Some(LPARAM(cue.as_ptr() as isize)),
+                    );
 
                     let bg_brush = CreateSolidBrush(COLORREF(0x001A_130F));
                     let orig_edit_proc = SetWindowLongPtrW(
@@ -244,12 +252,16 @@ impl FloatingComposer {
                     let ptr = Box::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
-                    let _ = RegisterHotKey(
+                    if RegisterHotKey(
                         Some(hwnd),
                         HOTKEY_ID,
                         HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
                         u32::from(VK_SPACE.0),
-                    );
+                    )
+                    .is_err()
+                    {
+                        eprintln!("[composer] Ctrl+Alt+Space hotkey already registered by another app");
+                    }
                     h2.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
                     if s2.load(std::sync::atomic::Ordering::SeqCst) {
                         let _ = DestroyWindow(hwnd);

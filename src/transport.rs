@@ -946,7 +946,18 @@ mod tests {
 
             // Request 2: SSE without trailing newline on last data line + Content-Length.
             let (mut s2, _) = listener.accept().unwrap();
-            let _ = s2.read(&mut b);
+            let mut req = Vec::new();
+            while let Ok(n) = s2.read(&mut b) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&b[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    && req.len() >= pos + 4 + 2
+                {
+                    break;
+                }
+            }
             let body = b"data: {\"a\":1}\n\ndata: {\"b\":2}";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
@@ -954,6 +965,8 @@ mod tests {
             );
             let _ = s2.write_all(resp.as_bytes());
             let _ = s2.write_all(body);
+            let _ = s2.flush();
+            let _ = s2.shutdown(std::net::Shutdown::Write);
         });
 
         let client = HttpClient::new(true);
