@@ -34,6 +34,7 @@ struct ComposerState {
     tx: mpsc::Sender<String>,
     orig_edit_proc: isize,
     shown_at: Cell<Option<Instant>>,
+    last_target: std::sync::Arc<std::sync::atomic::AtomicIsize>,
 }
 
 /// Force-focus a topmost popup reliably on Windows 11 even when invoked from a background process.
@@ -120,6 +121,11 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                 if unsafe { IsWindowVisible(hwnd) }.as_bool() {
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                 } else {
+                    let prev = unsafe { GetForegroundWindow() };
+                    if !prev.0.is_null() && prev != hwnd {
+                        st.last_target
+                            .store(prev.0 as isize, std::sync::atomic::Ordering::SeqCst);
+                    }
                     st.shown_at.set(Some(Instant::now()));
                     unsafe { activate_popup(hwnd, st.edit) };
                 }
@@ -180,15 +186,22 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
 
 pub struct FloatingComposer {
     hwnd_raw: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    last_target: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FloatingComposer {
+    pub fn last_target_hwnd(&self) -> isize {
+        self.last_target.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn start(monitor: Rect, dpi_scale_pct: u32, tx: mpsc::Sender<String>) -> Self {
         let hwnd_raw = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let last_target = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let h2 = hwnd_raw.clone();
+        let lt2 = last_target.clone();
         let s2 = shutdown.clone();
         let scale = (dpi_scale_pct as f32 / 100.0).clamp(1.0, 3.0);
 
@@ -303,6 +316,7 @@ impl FloatingComposer {
                         tx,
                         orig_edit_proc,
                         shown_at: Cell::new(None),
+                        last_target: lt2,
                     });
                     let ptr = Box::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -342,6 +356,7 @@ impl FloatingComposer {
 
         Self {
             hwnd_raw,
+            last_target,
             shutdown,
             thread,
         }

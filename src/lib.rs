@@ -1,6 +1,7 @@
 //! Clippy Clappy — insanely fast, model-agnostic, local-first desktop copilot.
 
 pub mod actions;
+pub mod agent_inspect;
 pub mod capture;
 pub mod composer;
 pub mod config;

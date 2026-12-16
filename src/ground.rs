@@ -377,6 +377,50 @@ pub fn focused_label() -> Option<String> {
     }
 }
 
+/// Local on-device Windows Media OCR lines (`Windows.Media.Ocr`, zero cloud calls).
+pub fn read_ocr_lines(img: &Image, _bounds: Rect) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() else {
+        return out;
+    };
+    let Ok(writer) = DataWriter::new() else {
+        return out;
+    };
+    if writer.WriteBytes(&img.px).is_err() {
+        return out;
+    }
+    let Ok(buf) = writer.DetachBuffer() else {
+        return out;
+    };
+    let Ok(bmp) = SoftwareBitmap::CreateCopyFromBuffer(
+        &buf,
+        BitmapPixelFormat::Bgra8,
+        img.w as i32,
+        img.h as i32,
+    ) else {
+        return out;
+    };
+    let Ok(op) = engine.RecognizeAsync(&bmp) else {
+        return out;
+    };
+    let Ok(res) = op.join() else {
+        return out;
+    };
+    let Ok(lines) = res.Lines() else {
+        return out;
+    };
+    let count = lines.Size().unwrap_or(0).min(120);
+    for i in 0..count {
+        let Ok(line) = lines.GetAt(i) else { continue };
+        let text = line.Text().map(|s| s.to_string()).unwrap_or_default();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 /// Local on-device Windows Media OCR (`Windows.Media.Ocr`, zero cloud calls).
 pub fn read_ocr_elements(
     img: &Image,

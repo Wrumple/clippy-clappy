@@ -252,6 +252,27 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                             Err(e) => emit(json!({"ev": "error", "text": e})),
                         }
                     }
+                    "inspect" => {
+                        let hwnd_opt = v["hwnd"].as_i64().map(|h| h as isize);
+                        let ask = v["text"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("What is this agent doing right now? Give a brief TLDR.");
+                        let mut one_cfg = cfg.clone();
+                        one_cfg.inspect_hwnd = hwnd_opt;
+                        spk.stop();
+                        run_rpc_prompt(
+                            &one_cfg,
+                            &mut *session,
+                            &mut stream,
+                            &watcher,
+                            &tk,
+                            &ov,
+                            &spk,
+                            ask,
+                            &steer_rx,
+                        );
+                    }
                     "send" => {
                         let text = v["text"].as_str().unwrap_or("").trim().to_string();
                         if text.is_empty() {
@@ -317,6 +338,7 @@ fn run_rpc_prompt(
         if cfg.speak_replies { Some(spk) } else { None },
         prompt,
         Some(steer_rx),
+        0,
         false,
         &mut on_ev,
     );

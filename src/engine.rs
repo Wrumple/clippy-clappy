@@ -175,6 +175,81 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         return Ok(());
     }
 
+    // Ultra-fast `--once --inspect-hwnd <N>` path (e.g. from Click to Do "What's it doing?"):
+    // Skips WGC setup, screen capture, and warmup completely; boots llama-server detached if needed
+    // so repeat inspections finish in ~1-2 s instead of rebooting every time!
+    if cfg.once
+        && let Some(target_hwnd) = cfg.inspect_hwnd
+    {
+        let snap = crate::agent_inspect::inspect_window(Some(target_hwnd), 0, &cfg.extra_private)?;
+        let ask = cfg
+            .initial_prompt
+            .as_deref()
+            .unwrap_or("What is this agent or window working on right now? Give a brief TLDR.");
+        if cfg.auto_server
+            && matches!(cfg.backend, BackendKind::Auto | BackendKind::Local)
+            && !local_server::health_ok(DEFAULT_LOCAL_PORT)
+            && let Some(assets) = local_server::find_installed_assets()
+            && let Ok(srv) = local_server::ManagedLlamaServer::start_detached(
+                &assets,
+                DEFAULT_LOCAL_PORT,
+                4096,
+            )
+        {
+            srv.detach();
+        }
+        let (reply, llm_ms) = match resolve_or_boot_backend(&cfg) {
+            Ok((res, _keep_srv_alive)) => match providers::open_http_session(&res, cfg.local_only) {
+                Ok(mut sess) => {
+                    let mut sink = |_c: &str| {};
+                    match sess.tldr_reply(&snap.to_tldr_prompt(ask), &mut sink) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("[inspect] llm fallback: {e}");
+                            (crate::agent_inspect::heuristic_tldr(&snap), 0)
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[inspect] session fallback: {e}");
+                    (crate::agent_inspect::heuristic_tldr(&snap), 0)
+                }
+            },
+            Err(e) => {
+                eprintln!("[inspect] backend fallback: {e}");
+                (crate::agent_inspect::heuristic_tldr(&snap), 0)
+            }
+        };
+        println!(
+            "[inspect extract={}ms ({}) llm={}ms] {}",
+            snap.extract_ms, snap.source, llm_ms, reply
+        );
+        let mons = monitors();
+        let overlay = if cfg.use_overlay
+            && let Some(mon) = mons.get(cfg.monitor_index).or_else(|| mons.first())
+        {
+            let ov = ClappyOverlay::start(mon.rect, mon.scale);
+            ov.handle().set_status(StatusMode::Listening, "TLDR");
+            ov.handle().set_caption(&reply);
+            Some(ov)
+        } else {
+            None
+        };
+        if cfg.speak_replies {
+            let sp = Speaker::start();
+            let h = sp.handle();
+            h.speak(&reply);
+            let wait_end = Instant::now() + Duration::from_secs(10);
+            std::thread::sleep(Duration::from_millis(120));
+            while h.is_speaking() && Instant::now() < wait_end {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        } else if overlay.is_some() {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        return Ok(());
+    }
+
     let (resolved, _managed_srv) = resolve_or_boot_backend(&cfg)?;
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
@@ -297,6 +372,9 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
 
     if let Some(prompt) = &cfg.initial_prompt {
         let mut sink = |_ev: TaskEvent| {};
+        let last_hwnd = _composer
+            .as_ref()
+            .map_or(0, FloatingComposer::last_target_hwnd);
         execute_task_events(
             &cfg,
             &mut *session,
@@ -307,6 +385,7 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             spk.as_ref(),
             prompt,
             Some(&steer_rx),
+            last_hwnd,
             true,
             &mut sink,
         )?;
@@ -362,6 +441,9 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             tk.resume();
         }
         let mut sink = |_ev: TaskEvent| {};
+        let last_hwnd = _composer
+            .as_ref()
+            .map_or(0, FloatingComposer::last_target_hwnd);
         if let Err(e) = execute_task_events(
             &cfg,
             &mut *session,
@@ -372,6 +454,7 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             spk.as_ref(),
             cmd,
             Some(&steer_rx),
+            last_hwnd,
             true,
             &mut sink,
         ) {
@@ -532,13 +615,81 @@ pub fn execute_task_events(
     speaker: Option<&SpeakerHandle>,
     prompt: &str,
     steer_rx: Option<&mpsc::Receiver<String>>,
+    last_external_hwnd: isize,
     echo_stdout: bool,
     on_event: &mut dyn FnMut(TaskEvent),
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
 
-    // 0. Conversational Intent Fast-Path (text-only ~300 ms, or 1-frame visual Q&A with no clicking!)
+    // 0. Conversational & Active-Agent Inspection Fast-Paths
     match reflex::classify_intent(prompt) {
+        Intent::InspectActive => {
+            ov.set_status(StatusMode::Acting, "Reading window");
+            let snap = crate::agent_inspect::inspect_window(
+                cfg.inspect_hwnd,
+                last_external_hwnd,
+                &cfg.extra_private,
+            )?;
+            let who = snap
+                .detected_agent
+                .as_deref()
+                .unwrap_or(snap.title.as_str());
+            on_event(TaskEvent::Status(format!(
+                "Inspecting {} ({}, {}ms)",
+                who, snap.source, snap.extract_ms
+            )));
+            let (reply, llm_ms, tier) = if snap.source != "title-only" {
+                let mut on_tok = |chunk: &str| {
+                    if echo_stdout {
+                        print!("{chunk}");
+                        let _ = io::stdout().flush();
+                    }
+                    on_event(TaskEvent::Token(chunk.to_string()));
+                };
+                match session.tldr_reply(&snap.to_tldr_prompt(prompt), &mut on_tok) {
+                    Ok((r, ms)) => {
+                        if echo_stdout {
+                            println!();
+                        }
+                        (r, ms, "inspect")
+                    }
+                    Err(_) => {
+                        let fb = crate::agent_inspect::heuristic_tldr(&snap);
+                        if echo_stdout {
+                            println!("{fb}");
+                        }
+                        (fb, 0, "inspect-instant")
+                    }
+                }
+            } else {
+                // Window had no UIA or OCR text: fall back to a 1-frame visual summary.
+                let (f, cap_ms, _, _) =
+                    capture_turn_frame(stream, watcher, false, &cfg.extra_private)?;
+                let mut on_tok = |chunk: &str| {
+                    if echo_stdout {
+                        print!("{chunk}");
+                        let _ = io::stdout().flush();
+                    }
+                    on_event(TaskEvent::Token(chunk.to_string()));
+                };
+                let (r, ms) = session.chat_reply(prompt, Some(&f), &mut on_tok)?;
+                if echo_stdout {
+                    println!();
+                }
+                (r, ms + cap_ms, "vision-tldr")
+            };
+            ov.set_status(StatusMode::Listening, session.label());
+            ov.set_caption(&reply);
+            if let Some(sp) = speaker {
+                sp.speak(&reply);
+            }
+            on_event(TaskEvent::Reply {
+                text: reply,
+                ms: snap.extract_ms + llm_ms,
+                tier,
+            });
+            return Ok(());
+        }
         Intent::Chat => {
             ov.set_status(StatusMode::Acting, "Replying");
             let mut on_tok = |chunk: &str| {

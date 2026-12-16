@@ -41,6 +41,7 @@ VOICE & CONVERSATION:
   --speak              Read conversational replies and short action confirmations aloud
   --record-rl          Record non-private trajectories for offline RL under %LOCALAPPDATA%\\ClippyClappy\\rl-trajectories
   --rpc                JSON-lines stdin/stdout IPC mode (for Siege Vault and external UIs)
+  --inspect-hwnd <n>   Inspect a specific window HWND (agent/terminal TLDR) and exit with --once
 
 LOCAL SERVER:
   --server-start       Start persistent local Vulkan llama-server in the background and exit
@@ -202,6 +203,11 @@ fn main() -> ExitCode {
                 rpc_mode = true;
                 Ok(())
             }
+            "--inspect-hwnd" => next(&mut i, a).and_then(|v| {
+                v.parse::<isize>()
+                    .map(|h| cfg.inspect_hwnd = Some(h))
+                    .map_err(|_| format!("invalid --inspect-hwnd {v:?}"))
+            }),
             "--server-start" => {
                 server_start = true;
                 Ok(())

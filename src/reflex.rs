@@ -15,6 +15,8 @@ pub struct ReflexPlan {
 pub enum Intent {
     /// Desktop action (reflex, UIA click, or GUI-Owl computer use).
     Action,
+    /// Fast text-only inspection + TLDR of the active agent, terminal, or window (<40ms extract + ~500ms LLM).
+    InspectActive,
     /// Question about what is currently on the screen (1-frame conversational Q&A, no clicking).
     VisualQuestion,
     /// Pure conversational chat / general Q&A (text-only ~300 ms, zero image tokens).
@@ -113,6 +115,64 @@ pub fn classify_intent(prompt: &str) -> Intent {
         .to_ascii_lowercase();
     if low.is_empty() {
         return Intent::Chat;
+    }
+
+    // Fast active agent / terminal / window TLDR inspection (UIA TextPattern + process tree, zero ViT!).
+    const INSPECT_EXACT: &[&str] = &[
+        "tldr",
+        "tl;dr",
+        "tldr this",
+        "tl;dr this",
+        "status",
+        "agent status",
+        "what's it doing",
+        "whats it doing",
+        "what is it doing",
+        "what's this doing",
+        "whats this doing",
+        "what is this doing",
+    ];
+    if INSPECT_EXACT.contains(&low.as_str()) {
+        return Intent::InspectActive;
+    }
+    const INSPECT_CUES: &[&str] = &[
+        "this agent doing",
+        "the agent doing",
+        "agent working on",
+        "is it working on",
+        "it's working on",
+        "is this working on",
+        "this terminal doing",
+        "the terminal doing",
+        "this window doing",
+        "codex doing",
+        "claude doing",
+        "agy doing",
+        "antigravity doing",
+        "opencode doing",
+        "aider doing",
+        "codex working on",
+        "claude working on",
+        "agy working on",
+        "what is this running",
+        "what's this running",
+        "whats this running",
+        "what's running here",
+        "whats running here",
+        "summarize this agent",
+        "summarize this terminal",
+        "summarize what this",
+        "tldr of this",
+        "tldr for this",
+        "give me a tldr",
+        "status of this agent",
+        "status of the agent",
+        "what's this agent",
+        "whats this agent",
+        "what is this agent",
+    ];
+    if INSPECT_CUES.iter().any(|c| low.contains(c)) {
+        return Intent::InspectActive;
     }
 
     // Visual screen questions (answer conversationally with a screenshot, never click).
@@ -713,6 +773,10 @@ mod tests {
         assert_eq!(classify_intent("Hey how are you?"), Intent::Chat);
         assert_eq!(classify_intent("What's on my screen right now?"), Intent::VisualQuestion);
         assert_eq!(classify_intent("hey clippy can you open youtube"), Intent::Action);
+        assert_eq!(classify_intent("whats this agent doing"), Intent::InspectActive);
+        assert_eq!(classify_intent("Hey Clippy, what is codex working on right now?"), Intent::InspectActive);
+        assert_eq!(classify_intent("tldr"), Intent::InspectActive);
+        assert_eq!(classify_intent("give me a tldr of this terminal"), Intent::InspectActive);
 
         let yts = try_match("search youtube for rust tutorials").unwrap();
         assert!(matches!(&yts.actions[0], Action::OpenApp { target } if target == "https://www.youtube.com/results?search_query=rust+tutorials"));

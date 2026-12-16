@@ -115,6 +115,15 @@ pub trait VisionModelSession {
         let turn = self.step(Some(prompt), frame, &[], on_token)?;
         Ok((turn.text, turn.latency_ms))
     }
+
+    /// Ultra-fast text-only TLDR summary for an inspected coding agent, terminal, or window.
+    fn tldr_reply(
+        &mut self,
+        snapshot_prompt: &str,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<(String, u128), String> {
+        self.chat_reply(snapshot_prompt, None, on_token)
+    }
 }
 
 /// Fast 150 ms TCP probe so discovery never stalls when no local server is running.

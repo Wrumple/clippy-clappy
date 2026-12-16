@@ -116,6 +116,8 @@ pub struct RunConfig {
     pub max_steps: usize,
     pub once: bool,
     pub initial_prompt: Option<String>,
+    /// Optional explicit window handle (`--inspect-hwnd <N>`) to inspect and TLDR directly.
+    pub inspect_hwnd: Option<isize>,
 }
 
 impl Default for RunConfig {
@@ -146,6 +148,7 @@ impl Default for RunConfig {
             max_steps: 24,
             once: false,
             initial_prompt: None,
+            inspect_hwnd: None,
         }
     }
 }

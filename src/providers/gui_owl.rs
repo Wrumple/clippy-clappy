@@ -37,6 +37,11 @@ Reply ONLY:\n\
 - N|text (e.g. 3|cats) to click it, type text, and press Enter\n\
 - V if not listed, needs vision, or needs multiple steps.";
 
+/// Fast text-only system prompt for summarizing what a coding agent or terminal is doing right now.
+const TLDR_SYSTEM_PROMPT: &str = "\
+Give a crisp 1-sentence TLDR (max 24 words) of what this coding agent or terminal is doing right now.\n\
+Start with Working:, Waiting for you:, Error:, or Done:. State the concrete task and active step or blocker. No paths or markdown.";
+
 pub fn parse_uia_pick(raw: &str, len: usize) -> UiaPick {
     let first = raw.trim().lines().next().unwrap_or("").trim();
     if first.is_empty() || first.eq_ignore_ascii_case("v") {
@@ -938,6 +943,63 @@ impl VisionModelSession for GuiOwlSession {
                 self.chat_history.drain(..drop_n);
             }
         }
+        Ok((if clean.is_empty() { text } else { clean }, latency_ms))
+    }
+
+    fn tldr_reply(
+        &mut self,
+        snapshot_prompt: &str,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<(String, u128), String> {
+        let body = json!({
+            "model": self.resolved.model,
+            "messages": [
+                {"role": "system", "content": TLDR_SYSTEM_PROMPT},
+                {"role": "user", "content": snapshot_prompt}
+            ],
+            "temperature": 0.1,
+            "max_tokens": 52,
+            "stream": true,
+            "cache_prompt": true,
+        });
+        let headers = self.auth_headers();
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let t0 = Instant::now();
+        let mut text = String::new();
+        let sse_res = {
+            let mut on_data = |payload: &str| {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let Some(s) = v["choices"][0]["delta"]["content"].as_str()
+                    && !s.is_empty()
+                {
+                    text.push_str(s);
+                    on_token(s);
+                }
+            };
+            self.client.post_json_sse(
+                &self.resolved.endpoint,
+                &hdr_refs,
+                &body.to_string(),
+                Duration::from_secs(30),
+                &mut on_data,
+            )?
+        };
+        let latency_ms = t0.elapsed().as_millis();
+        if !(200..300).contains(&sse_res.0) {
+            return Err(format!("HTTP {} from {}", sse_res.0, self.resolved.label));
+        }
+        if let Some(raw_json) = sse_res.1 {
+            let parsed: Value =
+                serde_json::from_str(&raw_json).map_err(|e| format!("bad JSON: {e}"))?;
+            text = parsed["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if !text.is_empty() {
+                on_token(&text);
+            }
+        }
+        let clean = crate::voice::clean_for_speech(&text);
         Ok((if clean.is_empty() { text } else { clean }, latency_ms))
     }
 }
