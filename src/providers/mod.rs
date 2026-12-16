@@ -104,6 +104,17 @@ pub trait VisionModelSession {
     ) -> Option<(UiaPick, u128)> {
         None
     }
+
+    /// Conversational voice/text reply (text-only ~300 ms when `frame` is None; visual Q&A when Some).
+    fn chat_reply(
+        &mut self,
+        prompt: &str,
+        frame: Option<&TurnFrame>,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<(String, u128), String> {
+        let turn = self.step(Some(prompt), frame, &[], on_token)?;
+        Ok((turn.text, turn.latency_ms))
+    }
 }
 
 /// Fast 150 ms TCP probe so discovery never stalls when no local server is running.

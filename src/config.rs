@@ -104,6 +104,12 @@ pub struct RunConfig {
     pub use_composer: bool,
     /// Save & reuse local non-private playbooks under `%LOCALAPPDATA%\ClippyClappy\playbooks.json`.
     pub use_playbooks: bool,
+    /// Continuous hands-free local microphone listening (Windows SAPI 5.4 offline recognizer).
+    pub use_voice: bool,
+    /// Speak conversational replies & short action confirmations aloud (<40 ms local SAPI TTS).
+    pub speak_replies: bool,
+    /// Record non-private verified trajectories for offline RL / fine-tuning under `%LOCALAPPDATA%\ClippyClappy\rl-trajectories`.
+    pub record_rl: bool,
     /// Extra process names to mask black as private.
     pub extra_private: Vec<String>,
     /// Maximum turns per task in fast-loop mode.
@@ -133,6 +139,9 @@ impl Default for RunConfig {
             auto_server: true,
             use_composer: true,
             use_playbooks: true,
+            use_voice: false,
+            speak_replies: false,
+            record_rl: false,
             extra_private: Vec::new(),
             max_steps: 24,
             once: false,

@@ -10,6 +10,170 @@ pub struct ReflexPlan {
     pub actions: Vec<Action>,
 }
 
+/// High-level conversational vs desktop-action routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intent {
+    /// Desktop action (reflex, UIA click, or GUI-Owl computer use).
+    Action,
+    /// Question about what is currently on the screen (1-frame conversational Q&A, no clicking).
+    VisualQuestion,
+    /// Pure conversational chat / general Q&A (text-only ~300 ms, zero image tokens).
+    Chat,
+}
+
+/// Strip natural spoken fillers ("hey clippy", "can you please", "for me", "right now") so
+/// conversational speech hits <5 ms reflexes instead of falling through to slow vision turns.
+pub fn strip_conversational_wrappers(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    const PREFIXES: &[&str] = &[
+        "hey clippy clappy",
+        "hey clippy",
+        "hey clappy",
+        "hi clippy",
+        "ok clippy",
+        "okay clippy",
+        "clippy clappy",
+        "clippy",
+        "clappy",
+        "hey",
+        "please",
+        "can you please",
+        "could you please",
+        "would you please",
+        "can you",
+        "could you",
+        "would you",
+        "will you",
+        "go ahead and",
+        "just",
+        "now",
+    ];
+    loop {
+        let low = s.to_ascii_lowercase();
+        let mut matched = false;
+        for p in PREFIXES {
+            if let Some(rest) = low.strip_prefix(p)
+                && rest.chars().next().is_some_and(|c| c.is_whitespace() || c == ',' || c == ':')
+            {
+                s = s[p.len()..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == ':')
+                    .to_string();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    const SUFFIXES: &[&str] = &[
+        "for me please",
+        "for me",
+        "right now",
+        "real quick",
+        "please",
+        "thanks",
+        "thank you",
+    ];
+    loop {
+        let trimmed = s.trim_end_matches(['.', '!', '?']).trim();
+        let low = trimmed.to_ascii_lowercase();
+        let mut matched = false;
+        for suf in SUFFIXES {
+            if let Some(head) = low.strip_suffix(suf)
+                && head.ends_with(|c: char| c.is_whitespace() || c == ',')
+            {
+                s = trimmed[..head.len()]
+                    .trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+                    .to_string();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    s
+}
+
+/// Classify whether a spoken/typed message is pure conversational chat (~300 ms text-only),
+/// a visual question about the screen (1-shot frame answer, no clicking), or a desktop action.
+pub fn classify_intent(prompt: &str) -> Intent {
+    if try_match(prompt).is_some()
+        || extract_launch_prefix(prompt).is_some()
+        || try_direct_click_target(prompt).is_some()
+    {
+        return Intent::Action;
+    }
+    let clean = strip_conversational_wrappers(prompt);
+    let low = clean
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_ascii_lowercase();
+    if low.is_empty() {
+        return Intent::Chat;
+    }
+
+    // Visual screen questions (answer conversationally with a screenshot, never click).
+    const VISUAL_CUES: &[&str] = &[
+        "on my screen",
+        "on the screen",
+        "am i looking at",
+        "what is this",
+        "what's this",
+        "whats this",
+        "what does this say",
+        "what does it say",
+        "read this",
+        "read the screen",
+        "summarize this",
+        "explain this error",
+        "explain this page",
+        "what error is",
+        "describe my screen",
+        "describe the screen",
+        "see my screen",
+        "look at my screen",
+        "can you see",
+    ];
+    if VISUAL_CUES.iter().any(|c| low.contains(c)) {
+        return Intent::VisualQuestion;
+    }
+
+    // Explicit desktop action verbs always stay Action.
+    const ACTION_VERBS: &[&str] = &[
+        "click ", "double click ", "right click ", "tap ", "press ", "hit ", "type ", "enter ",
+        "scroll ", "drag ", "move ", "open ", "launch ", "start ", "close ", "switch ", "focus ",
+        "go to ", "visit ", "navigate ", "search ", "select ", "toggle ", "turn on ", "turn off ",
+        "enable ", "disable ", "mute", "unmute", "minimize", "maximize", "copy", "paste", "undo",
+        "redo", "save", "download ", "install ", "play ", "pause", "annotate ", "highlight ",
+        "draw ", "circle ",
+    ];
+    if ACTION_VERBS.iter().any(|v| low.starts_with(v) || low == v.trim()) {
+        return Intent::Action;
+    }
+
+    // Conversational greetings, thanks, and general questions (text-only ~300 ms!).
+    const CHAT_EXACT: &[&str] = &[
+        "hi", "hello", "hey", "yo", "sup", "thanks", "thank you", "cool", "nice", "awesome",
+        "good morning", "good afternoon", "good evening", "how are you", "who are you",
+        "what can you do", "are you there", "you there",
+    ];
+    if CHAT_EXACT.contains(&low.as_str()) {
+        return Intent::Chat;
+    }
+    const CHAT_STARTS: &[&str] = &[
+        "what ", "what's ", "whats ", "who ", "why ", "how ", "when ", "where ", "explain ",
+        "tell me ", "can we ", "do you ", "is ", "are ", "could ", "should ", "define ",
+        "write a ", "give me ", "help me understand ",
+    ];
+    if CHAT_STARTS.iter().any(|p| low.starts_with(p)) || prompt.trim_end().ends_with('?') {
+        return Intent::Chat;
+    }
+    Intent::Action
+}
+
 /// Resolve friendly app names ("Settings", "VS Code", "Chrome") to exact Windows launch targets.
 pub fn resolve_app_alias(raw: &str) -> String {
     if let Some((_, target)) = known_app_target(raw) {
@@ -175,7 +339,8 @@ fn encode_query(q: &str) -> String {
 /// Try to resolve a simple single-step user prompt into instant local actions (zero LLM call).
 /// Returns `None` for any multi-step, conditional, or ambiguous task so the vision model handles it.
 pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
-    let raw = prompt.trim();
+    let stripped = strip_conversational_wrappers(prompt);
+    let raw = stripped.trim();
     if raw.is_empty() || raw.len() > 120 {
         return None;
     }
@@ -410,7 +575,8 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
 /// `"Go to github.com and search for rust"`, extracts the instant local launch + `wait_for`
 /// step (~150 ms) and returns the remaining sub-task for the vision model, saving 2-3 VLM turns!
 pub fn extract_launch_prefix(prompt: &str) -> Option<(ReflexPlan, String)> {
-    let raw = prompt.trim();
+    let stripped = strip_conversational_wrappers(prompt);
+    let raw = stripped.trim();
     let lower = raw.to_ascii_lowercase();
     let (sep_idx, sep_len) = lower
         .find(" and then ")
@@ -484,7 +650,8 @@ pub fn extract_launch_prefix(prompt: &str) -> Option<(ReflexPlan, String)> {
 /// Extract a crisp direct UIA click target for Tier-0 ~25 ms clicks (`"click Settings"`,
 /// `"click Sign in"`, `"tap New tab"`), skipping visual/spatial descriptions so those go to AI.
 pub fn try_direct_click_target(prompt: &str) -> Option<String> {
-    let raw = prompt.trim().trim_end_matches(['.', '!', '?']).trim();
+    let stripped = strip_conversational_wrappers(prompt);
+    let raw = stripped.trim().trim_end_matches(['.', '!', '?']).trim();
     if raw.is_empty() || raw.len() > 64 {
         return None;
     }
@@ -539,6 +706,13 @@ mod tests {
 
         let yt = try_match("open youtube").unwrap();
         assert!(matches!(&yt.actions[0], Action::OpenApp { target } if target == "https://www.youtube.com"));
+
+        // Conversational wrappers should still fire instant reflexes!
+        let yt_chat = try_match("Hey Clippy, can you open youtube for me please?").unwrap();
+        assert!(matches!(&yt_chat.actions[0], Action::OpenApp { target } if target == "https://www.youtube.com"));
+        assert_eq!(classify_intent("Hey how are you?"), Intent::Chat);
+        assert_eq!(classify_intent("What's on my screen right now?"), Intent::VisualQuestion);
+        assert_eq!(classify_intent("hey clippy can you open youtube"), Intent::Action);
 
         let yts = try_match("search youtube for rust tutorials").unwrap();
         assert!(matches!(&yts.actions[0], Action::OpenApp { target } if target == "https://www.youtube.com/results?search_query=rust+tutorials"));

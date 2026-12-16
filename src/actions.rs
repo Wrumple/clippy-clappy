@@ -534,21 +534,25 @@ fn shell_open_url_or_uri(target: &str) -> Result<(), String> {
     if target.contains('\0') {
         return Err("target contains NUL byte".into());
     }
-    let op: Vec<u16> = "open\0".encode_utf16().collect();
-    let file: Vec<u16> = format!("{target}\0").encode_utf16().collect();
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(op.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) <= 32 {
-        return Err(format!("ShellExecuteW failed (code {})", res.0 as isize));
-    }
+    // Dispatch ShellExecuteW off-thread so DDE / browser handoff never stalls <5 ms reflexes.
+    let owned = target.to_string();
+    std::thread::Builder::new()
+        .name("clappy-open".into())
+        .spawn(move || {
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let file: Vec<u16> = format!("{owned}\0").encode_utf16().collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(file.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        })
+        .map_err(|e| format!("spawn open thread: {e}"))?;
     Ok(())
 }
 

@@ -399,12 +399,18 @@ struct HistoryTurn {
     action_summary: String,
 }
 
+/// Conversational voice/chat system prompt (short natural spoken replies, no tool tags).
+const CHAT_SYSTEM_PROMPT: &str = "\
+You are Clippy Clappy, a fast, friendly, local desktop assistant.\n\
+Reply conversationally in 1-3 short, plain spoken sentences with no markdown or <tool_call> tags.";
+
 /// Native multi-turn GUI-Owl-1.5 session tuned for maximum local Vulkan speed + accuracy.
 pub struct GuiOwlSession {
     resolved: ResolvedBackend,
     client: HttpClient,
     instruction: String,
     history: Vec<HistoryTurn>,
+    chat_history: Vec<(String, String)>,
     pending_feedback: Vec<String>,
     /// Use assistant prefill on local llama-server to cut output tokens by ~55% (auto-disables on 400).
     use_prefill: bool,
@@ -418,6 +424,7 @@ impl GuiOwlSession {
             client: HttpClient::new(local_only),
             instruction: String::new(),
             history: Vec::new(),
+            chat_history: Vec::new(),
             pending_feedback: Vec::new(),
             use_prefill,
         }
@@ -840,6 +847,98 @@ impl VisionModelSession for GuiOwlSession {
         elements: &[crate::ground::UiElement],
     ) -> Option<(UiaPick, u128)> {
         self.pick_uia_fast(prompt, win_title, elements)
+    }
+
+    fn chat_reply(
+        &mut self,
+        prompt: &str,
+        frame: Option<&TurnFrame>,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<(String, u128), String> {
+        let mut messages = vec![json!({
+            "role": "system",
+            "content": CHAT_SYSTEM_PROMPT,
+        })];
+        for (u, a) in self.chat_history.iter().rev().take(6).rev() {
+            messages.push(json!({"role": "user", "content": u}));
+            messages.push(json!({"role": "assistant", "content": a}));
+        }
+        if let Some(f) = frame {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&f.jpeg);
+            messages.push(json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}},
+                    {"type": "text", "text": prompt}
+                ]
+            }));
+        } else {
+            messages.push(json!({"role": "user", "content": prompt}));
+        }
+        let body = json!({
+            "model": self.resolved.model,
+            "messages": messages,
+            "temperature": 0.35,
+            "max_tokens": 120,
+            "stream": true,
+            "cache_prompt": true,
+        });
+        let headers = self.auth_headers();
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let t0 = Instant::now();
+        let mut text = String::new();
+        let sse_res = {
+            let mut on_data = |payload: &str| {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let Some(s) = v["choices"][0]["delta"]["content"].as_str()
+                    && !s.is_empty()
+                {
+                    text.push_str(s);
+                    on_token(s);
+                }
+            };
+            self.client.post_json_sse(
+                &self.resolved.endpoint,
+                &hdr_refs,
+                &body.to_string(),
+                Duration::from_secs(45),
+                &mut on_data,
+            )?
+        };
+        let latency_ms = t0.elapsed().as_millis();
+        if !(200..300).contains(&sse_res.0) {
+            return Err(format!(
+                "HTTP {} from {}: {}",
+                sse_res.0,
+                self.resolved.label,
+                sse_res
+                    .1
+                    .unwrap_or_default()
+                    .chars()
+                    .take(240)
+                    .collect::<String>()
+            ));
+        }
+        if let Some(raw_json) = sse_res.1 {
+            let parsed: Value =
+                serde_json::from_str(&raw_json).map_err(|e| format!("bad JSON: {e}"))?;
+            text = parsed["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if !text.is_empty() {
+                on_token(&text);
+            }
+        }
+        let clean = crate::voice::clean_for_speech(&text);
+        if !clean.is_empty() {
+            self.chat_history.push((prompt.to_string(), clean.clone()));
+            if self.chat_history.len() > 12 {
+                let drop_n = self.chat_history.len() - 12;
+                self.chat_history.drain(..drop_n);
+            }
+        }
+        Ok((if clean.is_empty() { text } else { clean }, latency_ms))
     }
 }
 

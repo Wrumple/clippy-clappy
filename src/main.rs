@@ -2,7 +2,7 @@
 
 use clippy_clappy::capture;
 use clippy_clappy::config::{BackendKind, RunConfig, Speed};
-use clippy_clappy::{engine, overlay};
+use clippy_clappy::{engine, overlay, rpc};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -36,6 +36,12 @@ SPEED & VISION OPTIONS:
   --no-playbooks       Disable local task playbook memory
   --no-overlay         Disable click-through DPI-aware status pill & annotations
 
+VOICE & CONVERSATION:
+  --voice              Hands-free local microphone listening (offline SAPI + instant barge-in)
+  --speak              Read conversational replies and short action confirmations aloud
+  --record-rl          Record non-private trajectories for offline RL under %LOCALAPPDATA%\\ClippyClappy\\rl-trajectories
+  --rpc                JSON-lines stdin/stdout IPC mode (for Siege Vault and external UIs)
+
 LOCAL SERVER:
   --server-start       Start persistent local Vulkan llama-server in the background and exit
 
@@ -65,6 +71,7 @@ fn main() -> ExitCode {
     let mut smoke = false;
     let mut benchmark = false;
     let mut server_start = false;
+    let mut rpc_mode = false;
     let mut render_overlay: Option<PathBuf> = None;
     let mut prompt_parts: Vec<String> = Vec::new();
 
@@ -174,6 +181,27 @@ fn main() -> ExitCode {
                 cfg.use_playbooks = false;
                 Ok(())
             }
+            "--voice" => {
+                cfg.use_voice = true;
+                cfg.speak_replies = true;
+                Ok(())
+            }
+            "--speak" => {
+                cfg.speak_replies = true;
+                Ok(())
+            }
+            "--no-speak" => {
+                cfg.speak_replies = false;
+                Ok(())
+            }
+            "--record-rl" => {
+                cfg.record_rl = true;
+                Ok(())
+            }
+            "--rpc" => {
+                rpc_mode = true;
+                Ok(())
+            }
             "--server-start" => {
                 server_start = true;
                 Ok(())
@@ -222,6 +250,8 @@ fn main() -> ExitCode {
 
     let res = if let Some(path) = render_overlay {
         overlay::render_preview_png(&path).map(|()| println!("wrote {}", path.display()))
+    } else if rpc_mode {
+        rpc::run(cfg)
     } else if server_start {
         engine::start_local_server_detached()
     } else if doctor {

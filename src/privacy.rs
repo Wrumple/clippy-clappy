@@ -179,26 +179,28 @@ fn enum_visible_top_windows() -> Vec<HWND> {
 pub struct PrivacyGuard {
     extra: Vec<String>,
     set: PrivateSet,
+    scanned: bool,
     scanned_at: Instant,
     remembered: Vec<(Rect, Instant)>,
 }
 
 impl PrivacyGuard {
     pub fn new(extra: Vec<String>) -> Self {
-        let set = PrivateSet::scan(&extra);
         Self {
             extra,
-            set,
+            set: PrivateSet::default(),
+            scanned: false,
             scanned_at: Instant::now(),
             remembered: Vec::new(),
         }
     }
 
     fn refresh_if_needed(&mut self, unseen_pid: bool) {
-        if unseen_pid || self.scanned_at.elapsed() >= SCAN_TTL {
+        if !self.scanned || unseen_pid || self.scanned_at.elapsed() >= SCAN_TTL {
             // Fail closed: keep previous PrivateSet if Toolhelp snapshot transiently fails.
             if let Some(fresh) = PrivateSet::try_scan(&self.extra) {
                 self.set = fresh;
+                self.scanned = true;
                 self.scanned_at = Instant::now();
             }
         }

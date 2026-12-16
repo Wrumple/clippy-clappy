@@ -16,9 +16,11 @@ use crate::playbook;
 use crate::providers::{
     self, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
 };
-use crate::reflex;
+use crate::reflex::{self, Intent};
+use crate::rl;
 use crate::takeover::{TakeoverEvent, TakeoverHandle, TakeoverWatch};
 use crate::tools::{ToolCall, execute_tool};
+use crate::voice::{Speaker, SpeakerHandle, VoiceEvent, VoiceListener};
 use crate::watcher::ActivityWatcher;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -39,9 +41,27 @@ impl ActionHooks for ReflexHooks {
     }
 }
 
+/// Structured live task events emitted by `execute_task_events` (used by both CLI and `--rpc`).
+#[derive(Clone, Debug)]
+pub enum TaskEvent {
+    Status(String),
+    Token(String),
+    Action {
+        text: String,
+        ms: u128,
+        tier: &'static str,
+    },
+    Blocked(String),
+    Reply {
+        text: String,
+        ms: u128,
+        tier: &'static str,
+    },
+}
+
 /// Resolve backend; if local server isn't running yet and `auto_server` is enabled with installed
 /// Vulkan `llama-server` + GGUF model, launch it cleanly in the background (`CREATE_NO_WINDOW`).
-fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Option<ManagedLlamaServer>), String> {
+pub fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Option<ManagedLlamaServer>), String> {
     if let Ok(resolved) = providers::resolve_backend(cfg) {
         // If Auto resolved to a cloud key while local installed assets exist AND no explicit --endpoint was given:
         if cfg.backend == BackendKind::Auto
@@ -147,6 +167,11 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             return Err(err);
         }
         println!("[reflex {}ms] {}", t0.elapsed().as_millis(), plan.summary);
+        if cfg.speak_replies {
+            let sp = Speaker::start();
+            sp.handle().speak(&plan.summary);
+            std::thread::sleep(Duration::from_millis(900));
+        }
         return Ok(());
     }
 
@@ -198,6 +223,13 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         cfg.local_only
     );
 
+    let speaker = if cfg.speak_replies || cfg.use_voice {
+        Some(Speaker::start())
+    } else {
+        None
+    };
+    let spk = speaker.as_ref().map(Speaker::handle);
+
     let (steer_tx, steer_rx) = mpsc::channel::<String>();
     let _composer = if !cfg.once && cfg.use_composer {
         Some(FloatingComposer::start(
@@ -205,6 +237,46 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             monitor.scale,
             steer_tx.clone(),
         ))
+    } else {
+        None
+    };
+    let _voice = if !cfg.once && cfg.use_voice {
+        let (vtx, vrx) = mpsc::channel::<VoiceEvent>();
+        let tx_voice = steer_tx.clone();
+        let ov_v = ov.clone();
+        let spk_v = spk.clone();
+        std::thread::Builder::new()
+            .name("clappy-voice-bridge".into())
+            .spawn(move || {
+                while let Ok(ev) = vrx.recv() {
+                    match ev {
+                        VoiceEvent::Ready => eprintln!("[voice] listening (offline SAPI mic)"),
+                        VoiceEvent::Partial(p) => {
+                            if let Some(s) = &spk_v
+                                && s.is_speaking()
+                            {
+                                s.stop();
+                            }
+                            ov_v.set_caption(&p);
+                        }
+                        VoiceEvent::Final(f) => {
+                            if let Some(s) = &spk_v {
+                                s.stop();
+                            }
+                            eprintln!("[heard] {f}");
+                            if tx_voice.send(f).is_err() {
+                                break;
+                            }
+                        }
+                        VoiceEvent::Error(e) => {
+                            eprintln!("[voice] error: {e}");
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+        Some(VoiceListener::start(vtx))
     } else {
         None
     };
@@ -224,17 +296,26 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
     }
 
     if let Some(prompt) = &cfg.initial_prompt {
-        execute_task(
+        let mut sink = |_ev: TaskEvent| {};
+        execute_task_events(
             &cfg,
             &mut *session,
             &mut stream,
             &watcher,
             &tk,
             &ov,
+            spk.as_ref(),
             prompt,
             Some(&steer_rx),
+            &mut sink,
         )?;
         if cfg.once {
+            if let Some(s) = &spk {
+                let wait_end = Instant::now() + Duration::from_secs(6);
+                while s.is_speaking() && Instant::now() < wait_end {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
             return Ok(());
         }
     }
@@ -279,15 +360,18 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         if tk.is_paused() {
             tk.resume();
         }
-        if let Err(e) = execute_task(
+        let mut sink = |_ev: TaskEvent| {};
+        if let Err(e) = execute_task_events(
             &cfg,
             &mut *session,
             &mut stream,
             &watcher,
             &tk,
             &ov,
+            spk.as_ref(),
             cmd,
             Some(&steer_rx),
+            &mut sink,
         ) {
             eprintln!("[error] {e}");
             ov.set_status(StatusMode::Listening, session.label());
@@ -436,17 +520,73 @@ fn refine_tool_call_precision(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_task(
+pub fn execute_task_events(
     cfg: &RunConfig,
     session: &mut dyn VisionModelSession,
     stream: &mut ScreenStream,
     watcher: &ActivityWatcher,
     tk: &TakeoverHandle,
     ov: &OverlayHandle,
+    speaker: Option<&SpeakerHandle>,
     prompt: &str,
     steer_rx: Option<&mpsc::Receiver<String>>,
+    on_event: &mut dyn FnMut(TaskEvent),
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
+
+    // 0. Conversational Intent Fast-Path (text-only ~300 ms, or 1-frame visual Q&A with no clicking!)
+    match reflex::classify_intent(prompt) {
+        Intent::Chat => {
+            ov.set_status(StatusMode::Acting, "Replying");
+            let mut on_tok = |chunk: &str| {
+                print!("{chunk}");
+                let _ = io::stdout().flush();
+                on_event(TaskEvent::Token(chunk.to_string()));
+            };
+            let (reply, ms) = session.chat_reply(prompt, None, &mut on_tok)?;
+            println!();
+            ov.set_status(StatusMode::Listening, session.label());
+            ov.set_caption(&reply);
+            if let Some(sp) = speaker {
+                sp.speak(&reply);
+            }
+            on_event(TaskEvent::Reply {
+                text: reply,
+                ms,
+                tier: "chat",
+            });
+            return Ok(());
+        }
+        Intent::VisualQuestion => {
+            ov.set_status(StatusMode::Acting, "Looking");
+            let (f, cap_ms, _, masked_n) =
+                capture_turn_frame(stream, watcher, false, &cfg.extra_private)?;
+            if masked_n > 0 {
+                on_event(TaskEvent::Status(format!(
+                    "Masked {masked_n} private window(s)"
+                )));
+            }
+            let mut on_tok = |chunk: &str| {
+                print!("{chunk}");
+                let _ = io::stdout().flush();
+                on_event(TaskEvent::Token(chunk.to_string()));
+            };
+            let (reply, ms) = session.chat_reply(prompt, Some(&f), &mut on_tok)?;
+            println!();
+            ov.set_status(StatusMode::Listening, session.label());
+            ov.set_caption(&reply);
+            if let Some(sp) = speaker {
+                sp.speak(&reply);
+            }
+            on_event(TaskEvent::Reply {
+                text: reply,
+                ms: ms + cap_ms,
+                tier: "vision-chat",
+            });
+            return Ok(());
+        }
+        Intent::Action => {}
+    }
 
     if cfg.use_reflexes
         && let Some(plan) = reflex::try_match(prompt)
@@ -467,10 +607,23 @@ fn execute_task(
         );
         ov.set_status(StatusMode::Listening, session.label());
         if let Some(err) = out.stopped {
+            on_event(TaskEvent::Blocked(err.clone()));
             return Err(err);
         }
+        let ms = t0.elapsed().as_millis();
         ov.set_caption(&plan.summary);
-        println!("[reflex {}ms] {}", t0.elapsed().as_millis(), plan.summary);
+        println!("[reflex {ms}ms] {}", plan.summary);
+        if let Some(sp) = speaker {
+            sp.speak(&plan.summary);
+        }
+        on_event(TaskEvent::Action {
+            text: plan.summary.clone(),
+            ms,
+            tier: "reflex",
+        });
+        if cfg.record_rl && !cfg.dry_run {
+            rl::record_step(prompt, 1, "reflex", &json!(plan.summary), true, true, ms, None, false);
+        }
         return Ok(());
     }
 
@@ -497,10 +650,23 @@ fn execute_task(
             &mut hooks,
         );
         if out.stopped.is_none() {
-            let msg = out.log.first().cloned().unwrap_or_else(|| format!("Clicked {target_text:?}"));
+            let ms = t0.elapsed().as_millis();
+            let msg = out
+                .log
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("Clicked {target_text:?}"));
             ov.set_status(StatusMode::Listening, session.label());
             ov.set_caption(&msg);
-            println!("[uia-reflex {}ms] {msg}", t0.elapsed().as_millis());
+            println!("[uia-reflex {ms}ms] {msg}");
+            if let Some(sp) = speaker {
+                sp.speak(&format!("Clicked {target_text}"));
+            }
+            on_event(TaskEvent::Action {
+                text: msg,
+                ms,
+                tier: "uia-reflex",
+            });
             return Ok(());
         }
     }
@@ -596,6 +762,14 @@ fn execute_task(
             let summary = format!("Clicked {:?} ({})", el.name, el.kind);
             ov.set_caption(&summary);
             println!("[uia-instant {uia_ms}ms] {summary}");
+            if let Some(sp) = speaker {
+                sp.speak(&format!("Clicked {}", el.name));
+            }
+            on_event(TaskEvent::Action {
+                text: summary,
+                ms: uia_ms,
+                tier: "uia-instant",
+            });
             return Ok(());
         }
 
@@ -638,6 +812,14 @@ fn execute_task(
                         let summary = format!("Clicked {:?} ({})", el.name, el.kind);
                         ov.set_caption(&summary);
                         println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        if let Some(sp) = speaker {
+                            sp.speak(&format!("Clicked {}", el.name));
+                        }
+                        on_event(TaskEvent::Action {
+                            text: summary,
+                            ms: uia_ms + pick_ms,
+                            tier: "uia-fast",
+                        });
                         return Ok(());
                     }
                     UiaPick::ClickAndType(idx, text) => {
@@ -676,6 +858,14 @@ fn execute_task(
                         let summary = format!("Typed {text:?} into {:?}", el.name);
                         ov.set_caption(&summary);
                         println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        if let Some(sp) = speaker {
+                            sp.speak(&format!("Typed {text}"));
+                        }
+                        on_event(TaskEvent::Action {
+                            text: summary,
+                            ms: uia_ms + pick_ms,
+                            tier: "uia-fast",
+                        });
                         return Ok(());
                     }
                     UiaPick::NeedVision => {
@@ -843,6 +1033,28 @@ fn execute_task(
             );
             for line in format_tool_outcome_lines(&out.result, cfg.dry_run) {
                 eprintln!("{line}");
+                if let Some(rest) = line.strip_prefix("[blocked] ") {
+                    on_event(TaskEvent::Blocked(rest.to_string()));
+                } else if let Some(rest) = line.strip_prefix("[action] ").or_else(|| line.strip_prefix("[dry-run] ")) {
+                    on_event(TaskEvent::Action {
+                        text: rest.to_string(),
+                        ms: turn.latency_ms + cap_ms,
+                        tier: "vision",
+                    });
+                }
+            }
+            if cfg.record_rl && !cfg.dry_run {
+                rl::record_step(
+                    prompt,
+                    step_idx,
+                    "vision",
+                    &refined.args,
+                    out.result["ok"].as_bool().unwrap_or(false),
+                    out.mutated_screen,
+                    turn.latency_ms,
+                    frame_opt.as_ref().map(|f| f.jpeg.as_slice()),
+                    saw_private_screen,
+                );
             }
             if let Some(why) = out.result["stopped"].as_str() {
                 ov.set_caption(why);
@@ -862,6 +1074,14 @@ fn execute_task(
                 finished = true;
                 if let Some(sum) = out.final_summary {
                     println!("[done] {sum}");
+                    if let Some(sp) = speaker {
+                        sp.speak(&sum);
+                    }
+                    on_event(TaskEvent::Reply {
+                        text: sum,
+                        ms: turn.latency_ms,
+                        tier: "done",
+                    });
                 }
             }
             pending_results.push(ToolResultMsg {
