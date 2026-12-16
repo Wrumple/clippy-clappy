@@ -1,27 +1,23 @@
 # Clippy Clappy
 
-Fast, model-agnostic, local-first desktop copilot written in pure Rust for Windows.
+Insanely fast, model-agnostic, local-first desktop copilot written in pure Rust for Windows — purpose-tuned for **GUI-Owl-1.5-4B-Instruct** on local Vulkan GPUs (`llama-server`), and compatible with every local or cloud vision model.
 
-## Why it is fast
+## Why it beats Skydive locally
 
-- **0-ms local reflexes:** handles single-step commands (open apps, URLs, web search, scroll, shortcuts, focus window) locally in ~10-30 ms with zero LLM call.
-- **Persistent WGC + cached WIC pipeline:** keeps one D3D11 device, frame pool, staging texture, and WIC encoder warm. Pure-Rust 2x2 downscaling + zero-copy idle skipping hits ~17 ms median capture on 2880x1800 displays and 75 us when idle.
-- **Direct UIA InvokePattern + OCR fallback:** `click_text` fires Windows UI Automation `Invoke()` first (~10 ms, zero cursor movement), then falls back to pixel-exact UIA center clicks and local Windows Media OCR for Qt/DirectX/OpenGL/canvas apps.
-- **`wait_for` + smart settle detection:** chains multi-step workflows (`open_app` -> `wait_for` -> `click_text` -> `type` -> `keys`) in one round trip and polls WGC for screen stability instead of blind sleeps.
-- **Live activity log + parallel grounding:** a 4 Hz foreground-window watcher (redacting private windows) and parallel UIA/OCR clickable map give any small local model crisp spatial context.
-- **Keep-Alive PQ-TLS + SSE streaming:** reuses warm TCP/TLS sockets (`X25519MLKEM768` offered first via `rustls-graviola`) and streams SSE tokens incrementally.
-
-## Works with any model
-
-- **Local servers (auto-discovered first):** Ollama (`:11434`), llama.cpp / `llama-server` (`:8080`, `:8081`), LM Studio (`:1234`), vLLM / SGLang (`:8000`), or any `--endpoint`. Includes automatic `<tool_call>` / JSON fallback parsing for local VLMs.
-- **Recommended 2026 local GUI models:** `GUI-Owl-1.5-8B-Instruct` / `4B-Instruct`, `Fara1.5-9B` / `4B`, `MAI-UI-8B`, `Holo2-8B` / `4B`, `Qwen3-VL-30B-A3B` / `Qwen3.5-35B-A3B`.
-- **Cloud APIs:** OpenAI (`--backend openai`), Anthropic Claude (`--backend anthropic`), Google Gemini HTTP (`--backend gemini`), OpenRouter (`--backend openrouter`).
+- **0-ms local reflexes:** handles single-step commands (open apps/folders, URLs, web search, scroll, window snap, zoom, shortcuts, focus) in **15-31 ms** with zero model call.
+- **Native MRPO GUI-Owl-1.5 harness:** automatically speaks `GUI-Owl-1.5`'s exact RL-trained `<tools>computer_use</tools>` grammar with KV-cache prefix warmup (`cache_prompt: true`), `temperature: 0.0`, `stop: ["</tool_call>"]`, 28-px Qwen3-VL ViT patch alignment (`1008x616`), and a 2-frame sliding visual window.
+- **Managed Vulkan `llama-server` auto-start:** detects `%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe` + local GGUF + `mmproj` and launches silently (`CREATE_NO_WINDOW`) with full Vulkan GPU offload (`-ngl 99 --mmproj-offload -fa on -cram 2048 --image-max-tokens 768`).
+- **Magnetic UIA Snap (~2 ms) + Direct UIA InvokePattern (~10 ms):** clicks snap to exact Windows UI Automation button centers or invoke controls directly without moving the mouse, with local Windows Media OCR fallback for Qt/DirectX/OpenGL/canvas apps.
+- **2x Native-Res Zoom-In Crop Refinement (<2 ms crop):** when a click lands on a dense non-UIA target (icon/SVG/canvas), crops a crisp native `560x560` patch from the already-captured WGC frame and runs a fast one-shot coordinate refinement.
+- **Stuck-loop self-recovery + local playbook memory:** detects visual no-ops via WGC thumbnail diff, injects self-correction hints, and saves successful non-private workflows locally so repeat tasks finish faster.
+- **Pure-Win32 `Ctrl+Alt+Space` floating command bar + mid-task steering:** zero Electron/WebView2 (<3 ms pop-up, excluded from capture via `WDA_EXCLUDEFROMCAPTURE`); type anytime while running to steer mid-task.
+- **Persistent WGC + cached WIC pipeline:** ~17-25 ms median full-frame capture on 2880x1800 @ 200% DPI (75 us idle skip) with local privacy blackout before downscale or encode.
 
 ## Local-first security
 
 - **`--local-only` hard firewall:** blocks every non-loopback host and resolved IP at the socket layer (prevents DNS rebinding).
-- **Local privacy blackout:** masks password managers, Windows Credential UI, vault apps, and `--private` processes to solid black before downscaling or encoding, and refuses clicks/typing into them.
-- **Zero-hook Raw Input takeover:** physical mouse move (>14 px), click, or keypress pauses execution immediately without low-level hooks that lag games; double-Esc kills the session.
+- **Local privacy blackout:** masks password managers, Windows Credential UI, vault apps, and `--private` processes to solid black before downscaling or encoding, refuses input into them, and never records private tasks to playbooks.
+- **Zero-hook Raw Input takeover:** physical mouse move (>14 px), click, or keypress pauses immediately without low-level hooks that lag games; double-Esc kills the session.
 - **High-stakes confirmation gate:** native Windows confirmation dialog before clicking payment, purchase, transfer, or destructive delete controls (with look-alike Cyrillic/Greek folding).
 - **Game-safe:** automatically stows the overlay and refuses input when a fullscreen game or locked screen is active.
 
@@ -31,20 +27,20 @@ Fast, model-agnostic, local-first desktop copilot written in pure Rust for Windo
 # Build release binary
 cargo build --release
 
-# Inspect monitors, local servers, and API keys
+# Inspect monitors, Vulkan local engine, running servers, and API keys
 .\target\release\clippy-clappy.exe --doctor
 
-# Benchmark local capture + privacy + JPEG + UIA/OCR grounding
+# Benchmark WGC capture, 560x560 native crop, idle skip, and UIA/OCR grounding
 .\target\release\clippy-clappy.exe --benchmark
 
-# Run 100% locally (0-ms reflexes work immediately; vision tasks use Ollama / llama-server / LM Studio)
-.\target\release\clippy-clappy.exe --local-only "Open Settings and check Windows Update"
+# Run 100% locally (auto-starts Vulkan llama-server + GUI-Owl-1.5-4B-Instruct if installed)
+.\target\release\clippy-clappy.exe --local-only
 
-# Run against a specific local llama-server endpoint
-.\target\release\clippy-clappy.exe --local-only --endpoint http://127.0.0.1:8080 --model GUI-Owl-1.5-8B-Instruct
+# Run a single local task once
+.\target\release\clippy-clappy.exe --local-only --once "Open Settings and check Windows Update"
 
-# Run with a cloud provider
-.\target\release\clippy-clappy.exe --backend openai "Highlight the search bar"
+# Start persistent background Vulkan llama-server (stays warm across runs)
+.\target\release\clippy-clappy.exe --server-start
 ```
 
 ## License

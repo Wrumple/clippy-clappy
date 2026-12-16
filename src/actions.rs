@@ -8,6 +8,7 @@ use crate::ground;
 use crate::privacy::PrivacyGuard;
 use crate::takeover::TakeoverHandle;
 use serde_json::Value;
+use std::os::windows::process::CommandExt;
 use std::time::Duration;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -705,7 +706,8 @@ pub fn run_batch(
                 }
             }
             Action::OpenApp { target } => {
-                let t = target.trim();
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let t = crate::reflex::resolve_app_alias(target.trim());
                 let lower = t.to_ascii_lowercase();
                 if crate::privacy::is_private_process_name(&lower, extra_private) {
                     Err(format!("refused: {t} is a private app"))
@@ -713,14 +715,19 @@ pub fn run_batch(
                     Ok(format!("dry-run open {t}"))
                 } else {
                     hooks.status(&format!("Opening {t}"));
-                    let spawned = if t.starts_with("http://") || t.starts_with("https://") {
+                    let spawned = if t.starts_with("http://")
+                        || t.starts_with("https://")
+                        || t.contains(':')
+                    {
                         std::process::Command::new("cmd")
-                            .args(["/c", "start", "", t])
+                            .args(["/c", "start", "", &t])
+                            .creation_flags(CREATE_NO_WINDOW)
                             .spawn()
                     } else {
-                        std::process::Command::new(t).spawn().or_else(|_| {
+                        std::process::Command::new(&t).spawn().or_else(|_| {
                             std::process::Command::new("cmd")
-                                .args(["/c", "start", "", t])
+                                .args(["/c", "start", "", &t])
+                                .creation_flags(CREATE_NO_WINDOW)
                                 .spawn()
                         })
                     };

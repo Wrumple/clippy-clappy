@@ -28,7 +28,15 @@ SPEED & VISION OPTIONS:
   --monitor <idx>      Monitor index (default: 0)
   --no-ground          Disable automatic UIA/OCR clickable map alongside frames
   --no-reflex          Disable 0-ms local reflexes (send every command to the model)
+  --no-snap            Disable Magnetic UIA Snap (~2 ms exact control centering)
+  --no-zoom-refine     Disable 2x native-res Zoom-In Crop refinement on dense non-UIA targets
+  --no-auto-server     Do not auto-launch local Vulkan llama-server
+  --no-composer        Disable Ctrl+Alt+Space floating command bar
+  --no-playbooks       Disable local task playbook memory
   --no-overlay         Disable click-through DPI-aware status pill & annotations
+
+LOCAL SERVER:
+  --server-start       Start persistent local Vulkan llama-server in the background and exit
 
 SAFETY & CONTROL:
   --private <proc>     Extra process name to black out & block input on (repeatable)
@@ -55,6 +63,7 @@ fn main() -> ExitCode {
     let mut doctor = false;
     let mut smoke = false;
     let mut benchmark = false;
+    let mut server_start = false;
     let mut render_overlay: Option<PathBuf> = None;
     let mut prompt_parts: Vec<String> = Vec::new();
 
@@ -129,6 +138,30 @@ fn main() -> ExitCode {
                 cfg.use_reflexes = false;
                 Ok(())
             }
+            "--no-snap" => {
+                cfg.magnetic_snap = false;
+                Ok(())
+            }
+            "--no-zoom-refine" => {
+                cfg.zoom_refine = false;
+                Ok(())
+            }
+            "--no-auto-server" => {
+                cfg.auto_server = false;
+                Ok(())
+            }
+            "--no-composer" => {
+                cfg.use_composer = false;
+                Ok(())
+            }
+            "--no-playbooks" => {
+                cfg.use_playbooks = false;
+                Ok(())
+            }
+            "--server-start" => {
+                server_start = true;
+                Ok(())
+            }
             "--no-overlay" => {
                 cfg.use_overlay = false;
                 Ok(())
@@ -173,6 +206,8 @@ fn main() -> ExitCode {
 
     let res = if let Some(path) = render_overlay {
         overlay::render_preview_png(&path).map(|()| println!("wrote {}", path.display()))
+    } else if server_start {
+        engine::start_local_server_detached()
     } else if doctor {
         engine::run_doctor(&cfg)
     } else if benchmark {

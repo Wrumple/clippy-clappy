@@ -1,9 +1,9 @@
 [package]
 name = "clippy-clappy"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
-description = "Insanely fast, local-first, secure desktop AI copilot for any model (local Ollama/llama.cpp/LM Studio/vLLM, OpenAI, Anthropic, Gemini HTTP, OpenRouter)."
+description = "Insanely fast, local-first, secure desktop AI copilot for any model (GUI-Owl-1.5, local Ollama/llama.cpp/LM Studio/vLLM, OpenAI, Anthropic, Gemini HTTP, OpenRouter)."
 repository = "https://github.com/tutlouise/clippy-clappy"
 
 [lib]
@@ -17,7 +17,6 @@ path = "src/main.rs"
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"
-getrandom = "0.3"
 tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
 rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"

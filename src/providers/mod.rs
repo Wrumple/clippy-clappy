@@ -6,6 +6,7 @@
 
 pub mod anthropic;
 pub mod gemini_http;
+pub mod gui_owl;
 pub mod openai_compat;
 
 use crate::config::{BackendKind, RunConfig};
@@ -66,6 +67,17 @@ pub trait VisionModelSession {
         tool_results: &[ToolResultMsg],
         on_token: &mut dyn FnMut(&str),
     ) -> Result<ModelTurn, String>;
+
+    /// Optional 2x Zoom-In Crop refinement for tiny/non-UIA click targets.
+    fn refine_click_crop(&self, _crop_jpeg: &[u8], _action_hint: &str) -> Option<(i32, i32, u128)> {
+        None
+    }
+
+    /// Inject loop/no-op recovery feedback into the next turn.
+    fn push_feedback(&mut self, _note: &str) {}
+
+    /// Pre-warm static system prompt in local server KV cache.
+    fn warmup_cache(&self) {}
 }
 
 /// Fast 150 ms TCP probe so discovery never stalls when no local server is running.
@@ -402,10 +414,19 @@ pub fn open_http_session(
         BackendKind::Local
         | BackendKind::OpenAi
         | BackendKind::OpenRouter
-        | BackendKind::Custom => Ok(Box::new(openai_compat::OpenAiCompatSession::new(
-            resolved.clone(),
-            local_only,
-        ))),
+        | BackendKind::Custom => {
+            if gui_owl::is_gui_owl_model(&resolved.model) {
+                Ok(Box::new(gui_owl::GuiOwlSession::new(
+                    resolved.clone(),
+                    local_only,
+                )))
+            } else {
+                Ok(Box::new(openai_compat::OpenAiCompatSession::new(
+                    resolved.clone(),
+                    local_only,
+                )))
+            }
+        }
         BackendKind::Auto => Err("internal: Auto backend must be resolved first".into()),
     }
 }

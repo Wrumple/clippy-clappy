@@ -666,6 +666,7 @@ pub struct ScreenStream {
     encoder: WicEncoder,
     privacy: PrivacyGuard,
     last_thumb: Option<[u8; THUMB_LEN]>,
+    last_masked: Option<Image>,
     seq: u64,
 }
 
@@ -694,6 +695,7 @@ impl ScreenStream {
             encoder,
             privacy,
             last_thumb: None,
+            last_masked: None,
             seq: 0,
         })
     }
@@ -735,16 +737,21 @@ impl ScreenStream {
         if !force && diff < self.diff_threshold {
             return Ok(FramePoll::Unchanged);
         }
-        let (tw, th) = fit(img.w, img.h, self.max_edge);
+        let (raw_tw, raw_th) = fit(img.w, img.h, self.max_edge);
+        // Align to Qwen3-VL / GUI-Owl-1.5 28-px ViT patch stride so icons stay razor sharp.
+        let tw = ((raw_tw / 28).max(1) * 28).min(img.w);
+        let th = ((raw_th / 28).max(1) * 28).min(img.h);
         let scaled = if tw != img.w || th != img.h {
             downscale_fast(&img, tw, th)
         } else {
-            for p in img.px.as_chunks_mut::<4>().0 {
+            let mut copy = img.clone();
+            for p in copy.px.as_chunks_mut::<4>().0 {
                 p[3] = 255;
             }
-            img
+            copy
         };
         let jpeg = self.encoder.encode_jpeg(&scaled, self.jpeg_quality)?;
+        self.last_masked = Some(img);
         self.last_thumb = Some(thumb);
         self.seq += 1;
         Ok(FramePoll::Frame(StreamFrame {
@@ -759,9 +766,41 @@ impl ScreenStream {
         }))
     }
 
+    /// Crop a crisp full-native-res patch (aligned to 28 px) around screen point `(px, py)`
+    /// from the already-privacy-masked WGC buffer in <3 ms for 2x Zoom-In Refinement.
+    pub fn crop_around(&self, px: i32, py: i32, size_px: u32) -> Result<(Vec<u8>, Rect), String> {
+        let img = self
+            .last_masked
+            .as_ref()
+            .ok_or("no cached screen image for zoom crop")?;
+        let mon = self.monitor.rect;
+        let cw = ((size_px / 28).max(4) * 28).min(img.w) as i32;
+        let ch = ((size_px / 28).max(4) * 28).min(img.h) as i32;
+        let rx = (px - mon.l).clamp(0, img.w as i32 - 1);
+        let ry = (py - mon.t).clamp(0, img.h as i32 - 1);
+        let l = (rx - cw / 2).clamp(0, (img.w as i32 - cw).max(0));
+        let t = (ry - ch / 2).clamp(0, (img.h as i32 - ch).max(0));
+        let mut out = Image::new(cw as u32, ch as u32);
+        let src_stride = (img.w as usize) * 4;
+        let dst_stride = (cw as usize) * 4;
+        for row in 0..ch as usize {
+            let sy = (t as usize) + row;
+            let s0 = sy * src_stride + (l as usize) * 4;
+            let d0 = row * dst_stride;
+            out.px[d0..d0 + dst_stride].copy_from_slice(&img.px[s0..s0 + dst_stride]);
+        }
+        for p in out.px.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+        let jpeg = self.encoder.encode_jpeg(&out, 84)?;
+        let screen_crop = Rect::new(mon.l + l, mon.t + t, mon.l + l + cw, mon.t + t + ch);
+        Ok((jpeg, screen_crop))
+    }
+
     /// OpenDive settle wait: after actions mutate the screen, wait briefly for a visual change
     /// and then one quiet poll so animations settle without wasted fixed sleeps.
-    pub fn wait_until_settled(&mut self, max_wait: Duration) {
+    /// Returns `true` if the screen visually changed.
+    pub fn wait_until_settled(&mut self, max_wait: Duration) -> bool {
         let start = Instant::now();
         let mut saw_change = false;
         let mut quiet_polls = 0u8;
@@ -775,14 +814,15 @@ impl ScreenStream {
                     if saw_change {
                         quiet_polls += 1;
                         if quiet_polls >= 2 {
-                            return;
+                            return true;
                         }
                     }
                 }
-                Err(_) => return,
+                Err(_) => return saw_change,
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        saw_change
     }
 }
 

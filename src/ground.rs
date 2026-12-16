@@ -623,6 +623,92 @@ pub fn wait_for_text(
     }
 }
 
+/// Magnetic UIA Snap (~2 ms):
+/// Given a model's predicted screen point `(px, py)` and optional imperative `action_hint`,
+/// checks `ElementFromPoint` first; if an interactive UIA control sits right under `(px, py)`
+/// (or a keyword-matching UIA control sits within 48 px), snaps to its exact pixel center!
+#[allow(non_upper_case_globals)]
+pub fn magnetic_snap(
+    px: i32,
+    py: i32,
+    action_hint: &str,
+    monitor: Rect,
+    extra_private: &[String],
+) -> Option<(i32, i32, String)> {
+    unsafe {
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return None;
+        };
+        if let Ok(u3) = uia.cast::<IUIAutomation3>() {
+            let _ = u3.SetAutoSetFocus(false);
+        }
+        if let Ok(el) = uia.ElementFromPoint(POINT { x: px, y: py })
+            && !el.CurrentIsPassword().unwrap_or(BOOL(0)).as_bool()
+            && let Ok(ctype) = el.CurrentControlType()
+        {
+            let interactive = matches!(
+                ctype,
+                UIA_ButtonControlTypeId
+                    | UIA_EditControlTypeId
+                    | UIA_HyperlinkControlTypeId
+                    | UIA_MenuItemControlTypeId
+                    | UIA_TabItemControlTypeId
+                    | UIA_CheckBoxControlTypeId
+                    | UIA_RadioButtonControlTypeId
+                    | UIA_ComboBoxControlTypeId
+                    | UIA_ListItemControlTypeId
+            );
+            if interactive
+                && let Ok(rc) = el.CurrentBoundingRectangle()
+            {
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if w > 4 && h > 4 && w <= 480 && h <= 160 {
+                    let cx = (rc.left + rc.right) / 2;
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                    return Some((cx, cy, name.trim().to_string()));
+                }
+            }
+        }
+    }
+
+    // Secondary snap: if the model's `Action:` names a specific control, check foreground UIA
+    // elements within 56 px for a crisp keyword match.
+    let hint_lower = action_hint.to_ascii_lowercase();
+    let tokens: Vec<&str> = hint_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| {
+            t.len() >= 3
+                && !matches!(
+                    *t,
+                    "click" | "the" | "button" | "icon" | "left" | "right" | "double" | "open" | "select" | "press"
+                )
+        })
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let w = resolve_window("foreground", extra_private)?;
+    if is_qt_class(&w.class) {
+        return None;
+    }
+    let elems = read_uia_elements(w.h(), monitor, 120);
+    elems
+        .into_iter()
+        .filter(|e| {
+            let dx = (e.px - px).abs();
+            let dy = (e.py - py).abs();
+            dx <= 56 && dy <= 56
+        })
+        .find(|e| {
+            let nl = e.name.to_ascii_lowercase();
+            tokens.iter().any(|t| nl.contains(t))
+        })
+        .map(|e| (e.px, e.py, e.name))
+}
+
 /// Compact one-block summary of active window + top UI elements for hybrid grounding prompts.
 pub fn compact_grounding_summary(monitor: Rect, extra_private: &[String]) -> String {
     let v = read_screen_ui(None, monitor, 30, extra_private);

@@ -2,11 +2,14 @@
 
 pub mod actions;
 pub mod capture;
+pub mod composer;
 pub mod config;
 pub mod engine;
 pub mod gate;
 pub mod ground;
+pub mod local_server;
 pub mod overlay;
+pub mod playbook;
 pub mod privacy;
 pub mod providers;
 pub mod reflex;

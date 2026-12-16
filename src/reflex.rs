@@ -10,12 +10,23 @@ pub struct ReflexPlan {
     pub actions: Vec<Action>,
 }
 
+/// Resolve friendly app names ("Settings", "VS Code", "Chrome") to exact Windows launch targets.
+pub fn resolve_app_alias(raw: &str) -> String {
+    if let Some((_, target)) = known_app_target(raw) {
+        return target.to_string();
+    }
+    raw.to_string()
+}
+
 fn known_app_target(name: &str) -> Option<(&'static str, &'static str)> {
     match name.trim().to_ascii_lowercase().as_str() {
         "notepad" => Some(("Notepad", "notepad.exe")),
         "calculator" | "calc" => Some(("Calculator", "calc.exe")),
         "settings" | "windows settings" => Some(("Settings", "ms-settings:")),
         "explorer" | "file explorer" | "files" => Some(("File Explorer", "explorer.exe")),
+        "downloads" | "downloads folder" => Some(("Downloads", "shell:Downloads")),
+        "desktop" | "desktop folder" => Some(("Desktop", "shell:Desktop")),
+        "documents" | "documents folder" => Some(("Documents", "shell:Personal")),
         "terminal" | "windows terminal" | "wt" => Some(("Terminal", "wt.exe")),
         "powershell" => Some(("PowerShell", "powershell.exe")),
         "cmd" | "command prompt" => Some(("Command Prompt", "cmd.exe")),
@@ -99,7 +110,14 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "select all" => Some(("Selected all", "ctrl+a")),
         "save" | "save file" => Some(("Saved", "ctrl+s")),
         "find" | "open find" => Some(("Opened find", "ctrl+f")),
+        "zoom in" => Some(("Zoomed in", "ctrl+plus")),
+        "zoom out" => Some(("Zoomed out", "ctrl+minus")),
+        "reset zoom" => Some(("Reset zoom", "ctrl+0")),
+        "next tab" => Some(("Next tab", "ctrl+tab")),
+        "previous tab" | "prev tab" => Some(("Previous tab", "ctrl+shift+tab")),
         "switch window" | "alt tab" | "next window" => Some(("Switched window", "alt+tab")),
+        "snap left" | "window left" => Some(("Snapped left", "win+left")),
+        "snap right" | "window right" => Some(("Snapped right", "win+right")),
         "minimize" | "minimize window" => Some(("Minimized window", "win+down")),
         "maximize" | "maximize window" => Some(("Maximized window", "win+up")),
         "show desktop" => Some(("Toggled desktop", "win+d")),

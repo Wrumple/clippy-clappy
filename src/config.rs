@@ -94,6 +94,16 @@ pub struct RunConfig {
     pub hybrid_grounding: bool,
     /// Try 0-ms local reflexes (open app, go to site, scroll, hotkeys) before calling any model.
     pub use_reflexes: bool,
+    /// Magnetically snap predicted clicks to exact Windows UIA button/control centers (~2 ms).
+    pub magnetic_snap: bool,
+    /// Run 2x native-res Zoom-In Crop refinement on dense non-UIA click targets (pushes 4B into 80%+).
+    pub zoom_refine: bool,
+    /// Automatically start local Vulkan `llama-server` when installed and no server is running.
+    pub auto_server: bool,
+    /// Register Ctrl+Alt+Space global floating command bar in interactive sessions.
+    pub use_composer: bool,
+    /// Save & reuse local non-private playbooks under `%LOCALAPPDATA%\ClippyClappy\playbooks.json`.
+    pub use_playbooks: bool,
     /// Extra process names to mask black as private.
     pub extra_private: Vec<String>,
     /// Maximum turns per task in fast-loop mode.
@@ -112,12 +122,17 @@ impl Default for RunConfig {
             local_only: false,
             speed: Speed::Fastest,
             monitor_index: 0,
-            max_edge: 1024,
-            jpeg_quality: 72,
+            max_edge: 1008,
+            jpeg_quality: 76,
             use_overlay: true,
             dry_run: false,
             hybrid_grounding: true,
             use_reflexes: true,
+            magnetic_snap: true,
+            zoom_refine: true,
+            auto_server: true,
+            use_composer: true,
+            use_playbooks: true,
             extra_private: Vec::new(),
             max_steps: 24,
             once: false,

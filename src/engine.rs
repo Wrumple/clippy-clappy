@@ -1,21 +1,26 @@
-//! Fast hybrid desktop-control engine (inspired by Skydive & OpenDive):
+//! Ultimate hybrid desktop-control engine (GUI-Owl-1.5 + OpenDive + Skydive):
 //! - 0-ms local reflexes before any model call (open apps, URLs, search, scroll, shortcuts)
-//! - Persistent WGC capture (~17 ms on 2880x1800) + cached WIC JPEG encoding + privacy masking
-//! - Parallel UIA/OCR grounding + 4 Hz foreground activity log attached to every turn
-//! - Direct UIA InvokePattern + `wait_for` + screen-change settle wait
-//! - Keep-Alive PQ-TLS / loopback SSE streaming across any local or cloud vision model.
+//! - Managed local Vulkan `llama-server` auto-start (zero flashing windows) + KV prefix warmup
+//! - Persistent WGC capture (~17 ms on 2880x1800, 28-px ViT patch aligned) + privacy blackout
+//! - Magnetic UIA Snap (~2 ms) + 2x Native-Res Zoom-In Crop Refinement (<3 ms crop + 1-shot refine)
+//! - Direct UIA InvokePattern + `wait_for` + screen-change settle detection + stuck-loop self-recovery.
 
 use crate::actions::{self, ActionHooks};
-use crate::capture::{FramePoll, ScreenStream, monitors};
-use crate::config::{RunConfig, Speed};
+use crate::capture::{FramePoll, Rect, ScreenStream, monitors};
+use crate::composer::FloatingComposer;
+use crate::config::{BackendKind, RunConfig, Speed};
 use crate::ground;
+use crate::local_server::{self, DEFAULT_LOCAL_PORT, ManagedLlamaServer};
 use crate::overlay::{ClappyOverlay, OverlayHandle, StatusMode, verify_live_window};
-use crate::providers::{self, ToolResultMsg, TurnFrame, VisionModelSession};
+use crate::playbook;
+use crate::providers::{self, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession};
 use crate::reflex;
 use crate::takeover::{TakeoverEvent, TakeoverHandle, TakeoverWatch};
-use crate::tools::execute_tool;
+use crate::tools::{ToolCall, execute_tool};
 use crate::watcher::ActivityWatcher;
+use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 struct ReflexHooks {
@@ -32,10 +37,83 @@ impl ActionHooks for ReflexHooks {
     }
 }
 
-/// Main entrypoint: executes 0-ms local reflexes immediately (even without a running model in `--once`),
-/// otherwise resolves the best local or cloud backend and starts the fast Keep-Alive SSE turn loop.
+/// Resolve backend; if local server isn't running yet and `auto_server` is enabled with installed
+/// Vulkan `llama-server` + GGUF model, launch it cleanly in the background (`CREATE_NO_WINDOW`).
+fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Option<ManagedLlamaServer>), String> {
+    if let Ok(resolved) = providers::resolve_backend(cfg) {
+        // If Auto resolved to a cloud key while local installed assets exist AND local_only/auto wants local:
+        if cfg.backend == BackendKind::Auto
+            && !resolved.is_local
+            && cfg.auto_server
+            && let Some(assets) = local_server::find_installed_assets()
+        {
+            return boot_managed_server(assets, cfg.model.as_deref());
+        }
+        return Ok((resolved, None));
+    }
+
+    if cfg.auto_server
+        && matches!(cfg.backend, BackendKind::Auto | BackendKind::Local)
+        && cfg.endpoint.is_none()
+        && let Some(assets) = local_server::find_installed_assets()
+    {
+        return boot_managed_server(assets, cfg.model.as_deref());
+    }
+
+    providers::resolve_backend(cfg).map(|r| (r, None))
+}
+
+fn boot_managed_server(
+    assets: local_server::LocalModelAssets,
+    override_model: Option<&str>,
+) -> Result<(ResolvedBackend, Option<ManagedLlamaServer>), String> {
+    let t0 = Instant::now();
+    eprintln!(
+        "[server] starting local Vulkan llama-server ({}) on 127.0.0.1:{DEFAULT_LOCAL_PORT}...",
+        assets.model_name
+    );
+    let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, 8192)?;
+    let model = override_model
+        .map(str::to_string)
+        .unwrap_or_else(|| srv.model_name.clone());
+    eprintln!(
+        "[server] ready in {} ms (Vulkan GPU offload, Flash Attention ON)",
+        t0.elapsed().as_millis()
+    );
+    let resolved = ResolvedBackend {
+        kind: BackendKind::Local,
+        label: format!("llama.cpp ({model})"),
+        endpoint: srv.endpoint.clone(),
+        model,
+        api_key: None,
+        is_local: true,
+    };
+    Ok((resolved, Some(srv)))
+}
+
+/// Start a persistent local Vulkan `llama-server` daemon (`--server-start`).
+pub fn start_local_server_detached() -> Result<(), String> {
+    if local_server::health_ok(DEFAULT_LOCAL_PORT) {
+        println!("Local llama-server is already running on http://127.0.0.1:{DEFAULT_LOCAL_PORT}");
+        return Ok(());
+    }
+    let assets = local_server::find_installed_assets()
+        .ok_or("no local llama-server.exe + GGUF model found under %LOCALAPPDATA%\\ClippyClappy")?;
+    let t0 = Instant::now();
+    let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, 8192)?;
+    println!(
+        "Started local Vulkan llama-server ({}) on http://127.0.0.1:{} in {} ms",
+        srv.model_name,
+        srv.port,
+        t0.elapsed().as_millis()
+    );
+    srv.detach();
+    Ok(())
+}
+
+/// Main entrypoint: runs 0-ms reflexes immediately, otherwise boots/connects the local Vulkan or
+/// cloud vision model and runs the hybrid Magnetic-Snap + Zoom-Refine control loop.
 pub fn run(cfg: RunConfig) -> Result<(), String> {
-    // Fast path: if `--once` prompt hits a local reflex, run it immediately with zero model/network startup!
     if cfg.once
         && cfg.use_reflexes
         && let Some(prompt) = &cfg.initial_prompt
@@ -49,8 +127,9 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
             .ok_or("no monitors found")?;
         let takeover = TakeoverWatch::start()?;
         let tk = takeover.handle();
-        let ov = OverlayHandle::disabled();
-        let mut hooks = ReflexHooks { overlay: ov };
+        let mut hooks = ReflexHooks {
+            overlay: OverlayHandle::disabled(),
+        };
         let t0 = Instant::now();
         let out = actions::run_batch(
             &plan.actions,
@@ -64,15 +143,11 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         if let Some(err) = out.stopped {
             return Err(err);
         }
-        println!(
-            "[reflex {}ms] {}",
-            t0.elapsed().as_millis(),
-            plan.summary
-        );
+        println!("[reflex {}ms] {}", t0.elapsed().as_millis(), plan.summary);
         return Ok(());
     }
 
-    let resolved = providers::resolve_backend(&cfg)?;
+    let (resolved, _managed_srv) = resolve_or_boot_backend(&cfg)?;
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
         cfg.max_edge,
@@ -106,20 +181,56 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
     });
 
     let mut session = providers::open_http_session(&resolved, cfg.local_only)?;
+    session.warmup_cache();
     eprintln!(
-        "[ready] {} · {}x{} @ {}% DPI · WGC={} · grounding={} · reflexes={} · local_only={}",
+        "[ready] {} · {}x{} @ {}% DPI · WGC={} · snap={} · zoom={} · reflexes={} · local_only={}",
         session.label(),
         monitor.rect.w(),
         monitor.rect.h(),
         monitor.scale,
         stream.using_wgc(),
-        cfg.hybrid_grounding,
+        cfg.magnetic_snap,
+        cfg.zoom_refine,
         cfg.use_reflexes,
         cfg.local_only
     );
 
+    let (steer_tx, steer_rx) = mpsc::channel::<String>();
+    let _composer = if !cfg.once && cfg.use_composer {
+        Some(FloatingComposer::start(
+            monitor.rect,
+            monitor.scale,
+            steer_tx.clone(),
+        ))
+    } else {
+        None
+    };
+    if !cfg.once {
+        let tx_stdin = steer_tx;
+        std::thread::Builder::new()
+            .name("clappy-stdin".into())
+            .spawn(move || {
+                let stdin = io::stdin();
+                for line in stdin.lock().lines().map_while(Result::ok) {
+                    if tx_stdin.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+    }
+
     if let Some(prompt) = &cfg.initial_prompt {
-        execute_task(&cfg, &mut *session, &mut stream, &watcher, &tk, &ov, prompt)?;
+        execute_task(
+            &cfg,
+            &mut *session,
+            &mut stream,
+            &watcher,
+            &tk,
+            &ov,
+            prompt,
+            Some(&steer_rx),
+        )?;
         if cfg.once {
             return Ok(());
         }
@@ -129,7 +240,6 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         return Err("--once requires an initial prompt".into());
     }
 
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
     loop {
         if tk.is_killed() {
@@ -137,12 +247,10 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         }
         print!("clippy-clappy> ");
         let _ = stdout.flush();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => return Err(format!("stdin: {e}")),
-        }
+        let line = match steer_rx.recv() {
+            Ok(l) => l,
+            Err(_) => break,
+        };
         let cmd = line.trim();
         if cmd.is_empty() {
             continue;
@@ -162,7 +270,16 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         if tk.is_paused() {
             tk.resume();
         }
-        if let Err(e) = execute_task(&cfg, &mut *session, &mut stream, &watcher, &tk, &ov, cmd) {
+        if let Err(e) = execute_task(
+            &cfg,
+            &mut *session,
+            &mut stream,
+            &watcher,
+            &tk,
+            &ov,
+            cmd,
+            Some(&steer_rx),
+        ) {
             eprintln!("[error] {e}");
             ov.set_status(StatusMode::Listening, session.label());
         }
@@ -184,11 +301,10 @@ fn capture_turn_frame(
     watcher: &ActivityWatcher,
     hybrid_grounding: bool,
     extra_private: &[String],
-) -> Result<(TurnFrame, u128, u128), String> {
+) -> Result<(TurnFrame, u128, u128, usize), String> {
     let monitor_rect = stream.monitor().rect;
     let extra = extra_private.to_vec();
 
-    // Run UIA/OCR grounding concurrently with WGC+JPEG capture so grounding adds near-zero latency.
     let ground_handle = if hybrid_grounding {
         Some(std::thread::spawn(move || {
             let tg = Instant::now();
@@ -205,6 +321,7 @@ fn capture_turn_frame(
         FramePoll::Unchanged => return Err("failed to grab screen frame".into()),
     };
     let cap_ms = tc.elapsed().as_millis();
+    let masked = frame.private_masked;
 
     let (grounding_text, ground_ms) = match ground_handle {
         Some(h) => match h.join() {
@@ -224,7 +341,81 @@ fn capture_turn_frame(
         },
         cap_ms,
         ground_ms,
+        masked,
     ))
+}
+
+/// Upgrade any predicted coordinate click in `tc` using:
+/// 1) Magnetic UIA Snap (~2 ms) onto exact interactive Windows control centers;
+/// 2) 2x Native-Res Zoom-In Crop refinement when clicking dense non-UIA targets (icons/canvas/SVG).
+fn refine_tool_call_precision(
+    cfg: &RunConfig,
+    session: &dyn VisionModelSession,
+    stream: &ScreenStream,
+    tc: &ToolCall,
+    monitor: Rect,
+) -> ToolCall {
+    if tc.name != "run_actions" {
+        return tc.clone();
+    }
+    let Some(arr) = tc.args["actions"].as_array() else {
+        return tc.clone();
+    };
+    let mut new_acts = Vec::with_capacity(arr.len());
+    for item in arr {
+        let mut a = item.clone();
+        let kind = a["kind"].as_str().unwrap_or("");
+        let is_click = matches!(kind, "click" | "double_click" | "right_click");
+        let norm = a["normalized"].as_bool().unwrap_or(true);
+        if is_click
+            && let (Some(x), Some(y)) = (a["x"].as_i64(), a["y"].as_i64())
+        {
+            let hint = a["hint"].as_str().unwrap_or("").to_string();
+            let (px, py) = actions::resolve_point(x as i32, y as i32, norm, monitor);
+
+            // 1. Magnetic UIA Snap (~2 ms)
+            let mut snapped = false;
+            if cfg.magnetic_snap
+                && let Some((sx, sy, label)) =
+                    ground::magnetic_snap(px, py, &hint, monitor, &cfg.extra_private)
+            {
+                let dist = ((sx - px).abs() + (sy - py).abs()) as usize;
+                if dist <= 64 {
+                    a["x"] = json!(sx);
+                    a["y"] = json!(sy);
+                    a["normalized"] = json!(false);
+                    snapped = true;
+                    eprintln!(
+                        "[snap] ({px},{py}) -> ({sx},{sy}) {:?}",
+                        if label.is_empty() { "uia-control" } else { &label }
+                    );
+                }
+            }
+
+            // 2. Coarse-to-fine 2x Zoom-In Crop Refinement on non-UIA targets (canvas / icon / SVG)
+            if !snapped
+                && cfg.zoom_refine
+                && !hint.is_empty()
+                && let Ok((crop_jpeg, crop_rect)) = stream.crop_around(px, py, 560)
+                && let Some((cx_norm, cy_norm, ref_ms)) = session.refine_click_crop(&crop_jpeg, &hint)
+            {
+                let (rx, ry) = actions::resolve_point(cx_norm, cy_norm, true, crop_rect);
+                eprintln!(
+                    "[zoom-refine {ref_ms}ms] ({px},{py}) -> ({rx},{ry}) in {}x{} native crop",
+                    crop_rect.w(),
+                    crop_rect.h()
+                );
+                a["x"] = json!(rx);
+                a["y"] = json!(ry);
+                a["normalized"] = json!(false);
+            }
+        }
+        new_acts.push(a);
+    }
+
+    let mut out = tc.clone();
+    out.args["actions"] = Value::Array(new_acts);
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,10 +427,10 @@ fn execute_task(
     tk: &TakeoverHandle,
     ov: &OverlayHandle,
     prompt: &str,
+    steer_rx: Option<&mpsc::Receiver<String>>,
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
 
-    // 1. Try 0-ms local reflex first (OpenDive fast path).
     if cfg.use_reflexes
         && let Some(plan) = reflex::try_match(prompt)
     {
@@ -262,20 +453,45 @@ fn execute_task(
             return Err(err);
         }
         ov.set_caption(&plan.summary);
-        println!(
-            "[reflex {}ms] {}",
-            t0.elapsed().as_millis(),
-            plan.summary
-        );
+        println!("[reflex {}ms] {}", t0.elapsed().as_millis(), plan.summary);
         return Ok(());
     }
 
-    // 2. Multi-step hybrid vision loop.
     let mut pending_user: Option<&str> = Some(prompt);
     let mut pending_results: Vec<ToolResultMsg> = Vec::new();
     let mut need_frame = true;
+    let mut last_action_sig = String::new();
+    let mut repeat_count = 0u8;
+    let mut recorded_steps: Vec<String> = Vec::new();
+    let mut saw_private_screen = false;
+
+    if cfg.use_playbooks
+        && let Some(hint) = playbook::find_hint(prompt)
+    {
+        eprintln!("[playbook] matched local memory");
+        session.push_feedback(&hint);
+    }
 
     for step_idx in 1..=cfg.max_steps {
+        // Non-blocking mid-task user steering (OpenDive pattern): type anytime while running!
+        if let Some(rx) = steer_rx {
+            while let Ok(steer) = rx.try_recv() {
+                let s = steer.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("stop") || s.eq_ignore_ascii_case("cancel") {
+                    ov.set_status(StatusMode::Listening, session.label());
+                    return Err("stopped by user".into());
+                }
+                if s.eq_ignore_ascii_case("quit") || s.eq_ignore_ascii_case("exit") {
+                    tk.kill("user quit");
+                    return Err("stopped by user".into());
+                }
+                eprintln!("[steer] applying live note: {s}");
+                session.push_feedback(&format!("Live user steering instruction: {s}"));
+            }
+        }
         if tk.is_killed() {
             return Err("stopped by user (double-Esc)".into());
         }
@@ -288,8 +504,11 @@ fn execute_task(
 
         ov.set_status(StatusMode::Acting, format!("Step {step_idx}"));
         let (frame_opt, cap_ms, ground_ms) = if need_frame {
-            let (f, c, g) =
+            let (f, c, g, masked_n) =
                 capture_turn_frame(stream, watcher, cfg.hybrid_grounding, &cfg.extra_private)?;
+            if masked_n > 0 {
+                saw_private_screen = true;
+            }
             (Some(f), c, g)
         } else {
             (None, 0, 0)
@@ -303,7 +522,14 @@ fn execute_task(
             streamed_any = true;
             cap_buf.push_str(chunk);
             if cap_buf.len() >= 12 {
-                let tail: String = cap_buf.chars().rev().take(68).collect::<String>().chars().rev().collect();
+                let tail: String = cap_buf
+                    .chars()
+                    .rev()
+                    .take(68)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
                 ov.set_caption(tail.replace('\n', " "));
             }
         };
@@ -332,10 +558,17 @@ fn execute_task(
 
         let mut mutated = false;
         let mut finished = false;
+        let mut sig_this_step = String::new();
+
         for tc in &turn.tool_calls {
+            let refined = refine_tool_call_precision(cfg, &*session, stream, tc, monitor_rect);
+            sig_this_step.push_str(&refined.name);
+            sig_this_step.push(':');
+            sig_this_step.push_str(&refined.args.to_string());
+
             let out = execute_tool(
-                &tc.name,
-                &tc.args,
+                &refined.name,
+                &refined.args,
                 monitor_rect,
                 cfg.speed,
                 tk,
@@ -353,8 +586,8 @@ fn execute_task(
                 }
             }
             pending_results.push(ToolResultMsg {
-                id: tc.id.clone(),
-                name: tc.name.clone(),
+                id: refined.id.clone(),
+                name: refined.name.clone(),
                 output: out.result,
             });
             if tk.is_killed() || tk.is_paused() {
@@ -362,14 +595,35 @@ fn execute_task(
             }
         }
 
+        if let Some(hint_line) = turn.text.lines().next() {
+            let clean = hint_line.trim().trim_start_matches("Action:").trim();
+            if !clean.is_empty() && recorded_steps.len() < 12 {
+                recorded_steps.push(clean.chars().take(72).collect());
+            }
+        }
+
         if finished {
+            if cfg.use_playbooks && !cfg.dry_run && !saw_private_screen && !recorded_steps.is_empty() {
+                playbook::record_success(prompt, &recorded_steps);
+            }
             ov.set_status(StatusMode::Listening, session.label());
             return Ok(());
         }
 
+        if sig_this_step == last_action_sig && !sig_this_step.is_empty() {
+            repeat_count += 1;
+        } else {
+            last_action_sig = sig_this_step;
+            repeat_count = 0;
+        }
+
         if mutated {
-            // Smart OpenDive settle wait: returns early once screen repaints & stabilizes.
-            stream.wait_until_settled(max_settle(cfg.speed));
+            let saw_change = stream.wait_until_settled(max_settle(cfg.speed));
+            if !saw_change || repeat_count >= 1 {
+                session.push_feedback(
+                    "Your last action caused no visible screen change or repeated an earlier step. Pick a different element, try double-clicking, or use a keyboard shortcut.",
+                );
+            }
             need_frame = true;
         } else {
             need_frame = false;
@@ -380,7 +634,7 @@ fn execute_task(
     Err(format!("reached max steps ({})", cfg.max_steps))
 }
 
-/// System diagnostics: monitors, DPI, local inference servers, cloud keys, and resolved backend.
+/// System diagnostics: monitors, DPI, installed Vulkan llama-server + local models, live servers, API keys.
 pub fn run_doctor(cfg: &RunConfig) -> Result<(), String> {
     println!("Clippy Clappy v{} — Doctor", env!("CARGO_PKG_VERSION"));
     let mons = monitors();
@@ -398,18 +652,29 @@ pub fn run_doctor(cfg: &RunConfig) -> Result<(), String> {
         );
     }
 
+    match local_server::find_installed_assets() {
+        Some(a) => println!(
+            "Installed local engine: {} · model={} · mmproj={}",
+            a.server_exe.display(),
+            a.model_name,
+            a.mmproj_gguf
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("none")
+        ),
+        None => println!("Installed local engine: none found under %LOCALAPPDATA%\\ClippyClappy"),
+    }
+
     let locals = providers::discover_local_servers();
     if locals.is_empty() {
-        println!("Local model servers: none detected on 127.0.0.1 (checked Ollama :11434, llama.cpp :8080/:8081, LM Studio :1234, vLLM :8000)");
+        println!("Running local servers: none on 127.0.0.1 (auto-starts llama-server if installed)");
     } else {
-        println!("Local model servers ({}):", locals.len());
+        println!("Running local servers ({}):", locals.len());
         for s in &locals {
             println!(
                 "  {} at {} ({} models, preferred={:?})",
-                s.kind,
-                s.endpoint,
-                s.models.len(),
-                s.preferred_model
+                s.kind, s.endpoint, s.models.len(), s.preferred_model
             );
         }
     }
@@ -425,10 +690,10 @@ pub fn run_doctor(cfg: &RunConfig) -> Result<(), String> {
 
     match providers::resolve_backend(cfg) {
         Ok(r) => println!(
-            "Resolved backend: {} -> {} (local={})",
+            "Active backend: {} -> {} (local={})",
             r.label, r.endpoint, r.is_local
         ),
-        Err(e) => println!("Resolved backend: unavailable ({e})"),
+        Err(e) => println!("Active backend: {e}"),
     }
     Ok(())
 }
@@ -461,6 +726,13 @@ pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
     let idle = matches!(stream.next_frame(false)?, FramePoll::Unchanged);
     let idle_ms = t2.elapsed().as_millis();
 
+    let tc = Instant::now();
+    let crop_kb = stream
+        .crop_around(mon.rect.w() / 2, mon.rect.h() / 2, 560)
+        .map(|(b, _)| b.len() / 1024)
+        .unwrap_or(0);
+    let crop_ms = tc.elapsed().as_millis();
+
     let tg = Instant::now();
     let ui = ground::read_screen_ui(None, mon.rect, 30, &cfg.extra_private);
     let ground_ms = tg.elapsed().as_millis();
@@ -470,7 +742,7 @@ pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
     let ov_info = verify_live_window(mon.rect, mon.scale);
 
     println!(
-        "Capture: WGC={} · cold={}ms · warm={}ms ({}x{}, {} KB, masked={}) · idle_skip={} ({}ms)",
+        "Capture: WGC={} · cold={}ms · warm={}ms ({}x{}, {} KB, masked={}) · idle_skip={} ({}ms) · 560px_crop={}ms ({} KB)",
         stream.using_wgc(),
         cold_ms,
         warm_ms,
@@ -479,14 +751,19 @@ pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
         f2.jpeg.len() / 1024,
         f2.private_masked,
         idle,
-        idle_ms
+        idle_ms,
+        crop_ms,
+        crop_kb
     );
     println!("Grounding: {ui_src} ({ui_count} elements) in {ground_ms}ms");
     println!("Overlay: {ov_info}");
 
-    match providers::resolve_backend(cfg) {
-        Ok(resolved) => {
+    match resolve_or_boot_backend(cfg) {
+        Ok((resolved, _srv)) => {
             let mut sess = providers::open_http_session(&resolved, cfg.local_only)?;
+            let tw = Instant::now();
+            sess.warmup_cache();
+            let warm_cache_ms = tw.elapsed().as_millis();
             let tf = TurnFrame {
                 jpeg: f1.jpeg,
                 width: f1.width,
@@ -496,15 +773,17 @@ pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
             };
             let mut sink = |_s: &str| {};
             let turn = sess.step(
-                Some("In 5 words or fewer, name the main app visible on screen. Do not call any tools."),
+                Some("Inspect the screen and click the Start button or taskbar, or terminate if blocked."),
                 Some(&tf),
                 &[],
                 &mut sink,
             )?;
             println!(
-                "Model: {} · turn={}ms · reply={:?}",
+                "Model: {} · warmup={}ms · turn={}ms · tools={} · reply={:?}",
                 resolved.label,
+                warm_cache_ms,
                 turn.latency_ms,
+                turn.tool_calls.len(),
                 turn.text.trim()
             );
         }
@@ -515,7 +794,7 @@ pub fn run_smoke_test(cfg: &RunConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Pure local capture + downscale + privacy + JPEG encode + grounding micro-benchmark (no network).
+/// Pure local capture + downscale + privacy + JPEG encode + 560px crop + grounding micro-benchmark.
 pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
@@ -529,10 +808,12 @@ pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
     let runs = 10u32;
     let mut times = Vec::with_capacity(runs as usize);
     let mut last_kb = 0usize;
+    let mut dims = (0u32, 0u32);
     for _ in 0..runs {
         let t = Instant::now();
         if let FramePoll::Frame(f) = stream.next_frame(true)? {
             last_kb = f.jpeg.len() / 1024;
+            dims = (f.width, f.height);
         }
         times.push(t.elapsed().as_micros() as f64 / 1000.0);
     }
@@ -540,6 +821,13 @@ pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
     let median = times[times.len() / 2];
     let min = times[0];
     let max = times[times.len() - 1];
+
+    let tc = Instant::now();
+    let crop_kb = stream
+        .crop_around(mon.rect.w() / 2, mon.rect.h() / 2, 560)
+        .map(|(b, _)| b.len() / 1024)
+        .unwrap_or(0);
+    let crop_us = tc.elapsed().as_micros();
 
     let ti = Instant::now();
     let idle_skipped = matches!(stream.next_frame(false)?, FramePoll::Unchanged);
@@ -550,16 +838,18 @@ pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
     let ground_ms = tg.elapsed().as_millis();
 
     println!(
-        "Benchmark ({}x{} @ {}% DPI -> max_edge={}, q={}):",
+        "Benchmark ({}x{} @ {}% DPI -> {}x{}, q={}):",
         mon.rect.w(),
         mon.rect.h(),
         mon.scale,
-        cfg.max_edge,
+        dims.0,
+        dims.1,
         cfg.jpeg_quality
     );
     println!(
         "  WGC+Privacy+Downscale+JPEG (n={runs}): min={min:.1}ms · median={median:.1}ms · max={max:.1}ms · {last_kb} KB"
     );
+    println!("  Native 560x560 zoom crop: {crop_us} us ({crop_kb} KB)");
     println!("  Idle unchanged poll: {idle_us} us (skipped={idle_skipped})");
     println!("  UIA/OCR grounding summary: {ground_ms} ms");
     Ok(())
