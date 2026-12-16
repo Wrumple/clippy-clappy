@@ -217,13 +217,15 @@ fn uia_type_label(ctype: UIA_CONTROLTYPE_ID) -> &'static str {
     }
 }
 
-/// Fast batched UI Automation read of interactive controls in `hwnd` using `FindAllBuildCache`
-/// (single cross-process COM IPC instead of ~2,000 per-property RPCs; ~15-25 ms; never reads
-/// password fields; auto-set-focus disabled).
+/// Fast bounded breadth-first UI Automation read of interactive controls in `hwnd`:
+/// visits top-level toolbars, tabs, menus, and buttons FIRST with a hard 45 ms budget so giant
+/// browser DOMs never stall UIA reads (~15-45 ms vs 900 ms for unbounded `FindAll`).
+/// Never reads password fields; auto-set-focus disabled.
 #[allow(non_upper_case_globals)]
 pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiElement> {
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(String, i32, i32)> = std::collections::HashSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(45);
     unsafe {
         let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
         else {
@@ -235,79 +237,84 @@ pub fn read_uia_elements(hwnd: HWND, monitor: Rect, max_n: usize) -> Vec<UiEleme
         let Ok(root) = uia.ElementFromHandle(hwnd) else {
             return out;
         };
-        let Ok(cond) = uia.CreateTrueCondition() else {
+        let Ok(walker) = uia.ControlViewWalker() else {
             return out;
         };
-        let Ok(cache) = uia.CreateCacheRequest() else {
-            return out;
-        };
-        let _ = cache.AddProperty(UIA_IsPasswordPropertyId);
-        let _ = cache.AddProperty(UIA_IsOffscreenPropertyId);
-        let _ = cache.AddProperty(UIA_ControlTypePropertyId);
-        let _ = cache.AddProperty(UIA_NamePropertyId);
-        let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
+        let mut queue: std::collections::VecDeque<(IUIAutomationElement, u8)> =
+            std::collections::VecDeque::new();
+        queue.push_back((root, 0));
+        let mut visited = 0usize;
 
-        let Ok(arr) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache) else {
-            return out;
-        };
-        let len = arr.Length().unwrap_or(0).min(450);
-        for i in 0..len {
-            if out.len() >= max_n {
+        while let Some((node, depth)) = queue.pop_front() {
+            if out.len() >= max_n || visited >= 220 || std::time::Instant::now() >= deadline {
                 break;
             }
-            let Ok(el) = arr.GetElement(i) else { continue };
-            if el.CachedIsPassword().map_or(true, |b| b.as_bool()) {
-                continue;
+            visited += 1;
+
+            if depth > 0 {
+                if node.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
+                    continue;
+                }
+                if !node.CurrentIsOffscreen().unwrap_or(BOOL(0)).as_bool()
+                    && let Ok(ctype) = node.CurrentControlType()
+                {
+                    let interesting = matches!(
+                        ctype,
+                        UIA_ButtonControlTypeId
+                            | UIA_EditControlTypeId
+                            | UIA_HyperlinkControlTypeId
+                            | UIA_MenuItemControlTypeId
+                            | UIA_TabItemControlTypeId
+                            | UIA_CheckBoxControlTypeId
+                            | UIA_RadioButtonControlTypeId
+                            | UIA_ComboBoxControlTypeId
+                            | UIA_ListItemControlTypeId
+                    );
+                    if interesting {
+                        let name = node.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty()
+                            && trimmed.len() <= 80
+                            && let Ok(rc) = node.CurrentBoundingRectangle()
+                            && rc.right > rc.left
+                            && rc.bottom > rc.top
+                        {
+                            let cx = (rc.left + rc.right) / 2;
+                            let cy = (rc.top + rc.bottom) / 2;
+                            if monitor.contains(cx, cy)
+                                && seen.insert((trimmed.to_ascii_lowercase(), cx / 24, cy / 24))
+                            {
+                                let (nx, ny) = norm_xy(cx, cy, monitor);
+                                out.push(UiElement {
+                                    name: trimmed.to_string(),
+                                    kind: uia_type_label(ctype).to_string(),
+                                    nx,
+                                    ny,
+                                    px: cx,
+                                    py: cy,
+                                });
+                            }
+                        }
+                    }
+                }
             }
-            if el.CachedIsOffscreen().unwrap_or(BOOL(0)).as_bool() {
-                continue;
+
+            if depth < 7
+                && let Ok(mut child) = walker.GetFirstChildElement(&node)
+            {
+                let mut sibs = 0usize;
+                loop {
+                    queue.push_back((child.clone(), depth + 1));
+                    sibs += 1;
+                    if sibs >= 36 || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    let Ok(next) = walker.GetNextSiblingElement(&child) else {
+                        break;
+                    };
+                    child = next;
+                }
             }
-            let Ok(ctype) = el.CachedControlType() else {
-                continue;
-            };
-            let interesting = matches!(
-                ctype,
-                UIA_ButtonControlTypeId
-                    | UIA_EditControlTypeId
-                    | UIA_HyperlinkControlTypeId
-                    | UIA_MenuItemControlTypeId
-                    | UIA_TabItemControlTypeId
-                    | UIA_CheckBoxControlTypeId
-                    | UIA_RadioButtonControlTypeId
-                    | UIA_ComboBoxControlTypeId
-                    | UIA_ListItemControlTypeId
-            );
-            if !interesting {
-                continue;
-            }
-            let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
-            let trimmed = name.trim();
-            if trimmed.is_empty() || trimmed.len() > 80 {
-                continue;
-            }
-            let Ok(rc) = el.CachedBoundingRectangle() else {
-                continue;
-            };
-            if rc.right <= rc.left || rc.bottom <= rc.top {
-                continue;
-            }
-            let cx = (rc.left + rc.right) / 2;
-            let cy = (rc.top + rc.bottom) / 2;
-            if !monitor.contains(cx, cy) {
-                continue;
-            }
-            let (nx, ny) = norm_xy(cx, cy, monitor);
-            if !seen.insert((trimmed.to_ascii_lowercase(), nx / 12, ny / 12)) {
-                continue;
-            }
-            out.push(UiElement {
-                name: trimmed.to_string(),
-                kind: uia_type_label(ctype).to_string(),
-                nx,
-                ny,
-                px: cx,
-                py: cy,
-            });
         }
     }
     out

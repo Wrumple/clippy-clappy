@@ -455,7 +455,8 @@ impl GuiOwlSession {
         }
     }
 
-    /// Single-pass text-only UIA element router (~250-350 ms on Radeon 880M, zero vision tokens).
+    /// Single-pass text-only UIA element router (~250-400 ms on Radeon 880M, zero vision tokens).
+    /// Expects a pre-filtered top-K (<= 8) candidate slice so prompt eval stays tiny (~40-70 tokens).
     pub fn pick_uia_fast(
         &self,
         prompt: &str,
@@ -465,10 +466,12 @@ impl GuiOwlSession {
         if elements.is_empty() {
             return None;
         }
-        let max_n = elements.len().min(28);
-        let mut user = format!("Task: {prompt}\nWindow: {win_title}");
+        let max_n = elements.len().min(8);
+        let short_win: String = win_title.chars().take(36).collect();
+        let mut user = format!("Task: {prompt}\nWin: {short_win}");
         for (idx, el) in elements.iter().take(max_n).enumerate() {
-            user.push_str(&format!("\n{}: {} [{}]", idx + 1, el.name, el.kind));
+            let short_name: String = el.name.chars().take(36).collect();
+            user.push_str(&format!("\n{}: {} [{}]", idx + 1, short_name, el.kind));
         }
         let body = json!({
             "model": self.resolved.model,

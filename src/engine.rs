@@ -538,100 +538,149 @@ fn execute_task(
         }
     }
 
-    // 1d. Tier-1 `localdive` Single-Pass Text-Only UIA Router (~260 ms, ZERO vision tokens!):
-    // For single-step desktop/browser tasks where the foreground app exposes named UIA controls.
+    // 1d. Tier-1 Instant Rust UIA Scorer (~25 ms) + Compact Top-6 `localdive` Router (~280 ms):
+    // Only invokes the model when pre-scoring finds relevant candidates (0 ms overhead on visual/spatial tasks!).
     let lower_p = active_prompt.to_ascii_lowercase();
-    let is_single_step_uia_candidate = !did_prelaunch
-        && cfg.hybrid_grounding
-        && !lower_p.contains(" and ")
-        && !lower_p.contains(" then ")
-        && !lower_p.contains("annotate")
-        && !lower_p.contains("highlight")
-        && !lower_p.contains("draw")
-        && !lower_p.contains("circle")
-        && !lower_p.contains("drag");
-    if is_single_step_uia_candidate
+    let is_visual_or_multistep = did_prelaunch
+        || !cfg.hybrid_grounding
+        || lower_p.contains(" and ")
+        || lower_p.contains(" then ")
+        || [
+            "annotate", "highlight", "draw", "circle", "drag", "top ", "bottom ", "left ",
+            "right ", "corner", "middle", "center", "red ", "blue ", "green ", "yellow ", "icon",
+            "first ", "second ", "third ", "video", "image", "picture",
+        ]
+        .iter()
+        .any(|w| lower_p.contains(w));
+    if !is_visual_or_multistep
         && let Some(fg) = ground::resolve_window("foreground", &cfg.extra_private)
     {
         let tu = Instant::now();
         let elems = ground::read_uia_elements(fg.h(), monitor_rect, 28);
         let uia_ms = tu.elapsed().as_millis();
-        if elems.len() >= 2
-            && let Some((pick, pick_ms)) = session.pick_uia_action(&active_prompt, &fg.title, &elems)
+        let scored = rank_uia_candidates(&active_prompt, &elems);
+
+        // Tier-1a: Unambiguous direct lexical UIA match -> ~25 ms, ZERO LLM tokens!
+        let wants_type = lower_p.contains("search ") || lower_p.contains("type ") || lower_p.contains("enter ");
+        if !wants_type
+            && let Some(&(best_idx, best_score)) = scored.first()
+            && best_score >= 80
+            && scored.get(1).is_none_or(|&(_, s2)| best_score >= s2 + 25)
         {
-            match pick {
-                UiaPick::Click(idx) => {
-                    let el = &elems[idx];
-                    let act = vec![actions::Action::Click {
-                        x: el.px,
-                        y: el.py,
-                        button: "left".into(),
-                        count: 1,
-                        normalized: false,
-                    }];
-                    let mut hooks = ReflexHooks {
-                        overlay: ov.clone(),
-                    };
-                    let out = actions::run_batch(
-                        &act,
-                        monitor_rect,
-                        cfg.speed,
-                        tk,
-                        &cfg.extra_private,
-                        cfg.dry_run,
-                        &mut hooks,
-                    );
-                    ov.set_status(StatusMode::Listening, session.label());
-                    if let Some(why) = out.stopped {
-                        eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] blocked: {why}");
-                        ov.set_caption(&why);
-                        return Err(why);
-                    }
-                    let summary = format!("Clicked {:?} ({})", el.name, el.kind);
-                    ov.set_caption(&summary);
-                    println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
-                    return Ok(());
-                }
-                UiaPick::ClickAndType(idx, text) => {
-                    let el = &elems[idx];
-                    let act = vec![
-                        actions::Action::Click {
+            let el = &elems[best_idx];
+            let act = vec![actions::Action::Click {
+                x: el.px,
+                y: el.py,
+                button: "left".into(),
+                count: 1,
+                normalized: false,
+            }];
+            let mut hooks = ReflexHooks {
+                overlay: ov.clone(),
+            };
+            let out = actions::run_batch(
+                &act,
+                monitor_rect,
+                cfg.speed,
+                tk,
+                &cfg.extra_private,
+                cfg.dry_run,
+                &mut hooks,
+            );
+            ov.set_status(StatusMode::Listening, session.label());
+            if let Some(why) = out.stopped {
+                eprintln!("[uia-instant {uia_ms}ms] blocked: {why}");
+                ov.set_caption(&why);
+                return Err(why);
+            }
+            let summary = format!("Clicked {:?} ({})", el.name, el.kind);
+            ov.set_caption(&summary);
+            println!("[uia-instant {uia_ms}ms] {summary}");
+            return Ok(());
+        }
+
+        // Tier-1b: Compact Top-6 `localdive` single-pass router (~250-400 ms, ~50 tokens!).
+        if !scored.is_empty() {
+            let top: Vec<ground::UiElement> = scored
+                .iter()
+                .take(6)
+                .map(|&(idx, _)| elems[idx].clone())
+                .collect();
+            if let Some((pick, pick_ms)) = session.pick_uia_action(&active_prompt, &fg.title, &top) {
+                match pick {
+                    UiaPick::Click(idx) => {
+                        let el = &top[idx];
+                        let act = vec![actions::Action::Click {
                             x: el.px,
                             y: el.py,
                             button: "left".into(),
                             count: 1,
                             normalized: false,
-                        },
-                        actions::Action::Type { text: text.clone() },
-                        actions::Action::Keys {
-                            combo: "enter".into(),
-                        },
-                    ];
-                    let mut hooks = ReflexHooks {
-                        overlay: ov.clone(),
-                    };
-                    let out = actions::run_batch(
-                        &act,
-                        monitor_rect,
-                        cfg.speed,
-                        tk,
-                        &cfg.extra_private,
-                        cfg.dry_run,
-                        &mut hooks,
-                    );
-                    ov.set_status(StatusMode::Listening, session.label());
-                    if let Some(why) = out.stopped {
-                        eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] blocked: {why}");
-                        ov.set_caption(&why);
-                        return Err(why);
+                        }];
+                        let mut hooks = ReflexHooks {
+                            overlay: ov.clone(),
+                        };
+                        let out = actions::run_batch(
+                            &act,
+                            monitor_rect,
+                            cfg.speed,
+                            tk,
+                            &cfg.extra_private,
+                            cfg.dry_run,
+                            &mut hooks,
+                        );
+                        ov.set_status(StatusMode::Listening, session.label());
+                        if let Some(why) = out.stopped {
+                            eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] blocked: {why}");
+                            ov.set_caption(&why);
+                            return Err(why);
+                        }
+                        let summary = format!("Clicked {:?} ({})", el.name, el.kind);
+                        ov.set_caption(&summary);
+                        println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        return Ok(());
                     }
-                    let summary = format!("Typed {text:?} into {:?}", el.name);
-                    ov.set_caption(&summary);
-                    println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
-                    return Ok(());
-                }
-                UiaPick::NeedVision => {
-                    eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] -> escalating to vision");
+                    UiaPick::ClickAndType(idx, text) => {
+                        let el = &top[idx];
+                        let act = vec![
+                            actions::Action::Click {
+                                x: el.px,
+                                y: el.py,
+                                button: "left".into(),
+                                count: 1,
+                                normalized: false,
+                            },
+                            actions::Action::Type { text: text.clone() },
+                            actions::Action::Keys {
+                                combo: "enter".into(),
+                            },
+                        ];
+                        let mut hooks = ReflexHooks {
+                            overlay: ov.clone(),
+                        };
+                        let out = actions::run_batch(
+                            &act,
+                            monitor_rect,
+                            cfg.speed,
+                            tk,
+                            &cfg.extra_private,
+                            cfg.dry_run,
+                            &mut hooks,
+                        );
+                        ov.set_status(StatusMode::Listening, session.label());
+                        if let Some(why) = out.stopped {
+                            eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] blocked: {why}");
+                            ov.set_caption(&why);
+                            return Err(why);
+                        }
+                        let summary = format!("Typed {text:?} into {:?}", el.name);
+                        ov.set_caption(&summary);
+                        println!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] {summary}");
+                        return Ok(());
+                    }
+                    UiaPick::NeedVision => {
+                        eprintln!("[uia-fast uia={uia_ms}ms model={pick_ms}ms] -> escalating to vision");
+                    }
                 }
             }
         }
@@ -1115,6 +1164,52 @@ pub fn run_benchmark(cfg: &RunConfig) -> Result<(), String> {
     println!("  Idle unchanged poll: {idle_us} us (skipped={idle_skipped})");
     println!("  UIA/OCR grounding summary: {ground_ms} ms");
     Ok(())
+}
+
+fn rank_uia_candidates(prompt: &str, elements: &[ground::UiElement]) -> Vec<(usize, u32)> {
+    const STOP: &[&str] = &[
+        "click", "tap", "press", "select", "open", "hit", "the", "a", "an", "on", "to", "in",
+        "at", "of", "for", "button", "tab", "link", "please", "me", "my", "this", "that",
+    ];
+    let tokens: Vec<String> = prompt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2 && !STOP.contains(t))
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let joined = tokens.join(" ");
+    let mut scored: Vec<(usize, u32)> = Vec::new();
+    for (idx, el) in elements.iter().enumerate() {
+        let name = el.name.to_ascii_lowercase();
+        let mut score = 0u32;
+        if name == joined {
+            score = 120;
+        } else if name.contains(&joined) {
+            score = 95;
+        } else {
+            let mut hits = 0u32;
+            for t in &tokens {
+                if name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == t) {
+                    hits += 1;
+                    score += 45;
+                } else if t.len() >= 4 && name.contains(t.as_str()) {
+                    hits += 1;
+                    score += 25;
+                }
+            }
+            if hits == tokens.len() as u32 && hits > 0 {
+                score += 25;
+            }
+        }
+        if score >= 25 {
+            scored.push((idx, score));
+        }
+    }
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
+    scored
 }
 
 fn format_tool_outcome_lines(result: &Value, dry_run: bool) -> Vec<String> {
