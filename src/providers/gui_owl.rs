@@ -39,8 +39,9 @@ Reply ONLY:\n\
 
 /// Fast text-only system prompt for summarizing what a coding agent or terminal is doing right now.
 const TLDR_SYSTEM_PROMPT: &str = "\
-Give a crisp 1-sentence TLDR (max 24 words) of what this coding agent or terminal is doing right now.\n\
-Start with Working:, Waiting for you:, Error:, or Done:. State the concrete task and active step or blocker. No paths or markdown.";
+Give a dense, zero-fluff 2-3 sentence TLDR (about 45-65 words) of what this coding agent or terminal is doing right now.\n\
+Start with Working:, Waiting for you:, Error:, or Done:.\n\
+State concrete facts only: the goal, the exact step or change happening now, and any test result, next step, or blocker. No filler, hedging, intros, raw file paths, or markdown.";
 
 pub fn parse_uia_pick(raw: &str, len: usize) -> UiaPick {
     let first = raw.trim().lines().next().unwrap_or("").trim();
@@ -884,7 +885,7 @@ impl VisionModelSession for GuiOwlSession {
             "model": self.resolved.model,
             "messages": messages,
             "temperature": 0.35,
-            "max_tokens": 120,
+            "max_tokens": 180,
             "stream": true,
             "cache_prompt": true,
         });
@@ -958,7 +959,7 @@ impl VisionModelSession for GuiOwlSession {
                 {"role": "user", "content": snapshot_prompt}
             ],
             "temperature": 0.1,
-            "max_tokens": 52,
+            "max_tokens": 180,
             "stream": true,
             "cache_prompt": true,
         });
