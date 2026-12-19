@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.12.0
+
+The camera view: Clippy can see you, draw on what it sees, and play.
+
+- **Camera view.** "show me the camera", "can you see me", "camera on" open a window with the
+  webcam, mirrored like a mirror; "close the camera" releases it. The screen stays on while
+  it is open. "open camera" is still the Windows Camera app.
+- **A name over your head.** "place my name over my head" floats your name above your head
+  and it follows you (Windows' own face detection, about ten times a second). "put the name
+  Zeke over my head", "label me as Captain", "call me Zeke" (remembered), "draw a box around
+  my face", "remove the label".
+- **Rock paper scissors.** "play rock paper scissors" (or "best of 3", "again") counts Rock,
+  Paper, Scissors, Shoot on screen and aloud. Clippy picks its throw before it looks, shows
+  it at Shoot, then reads your hand and keeps score. A tie is played again.
+- **Reads hands at real angles.** On 96 hard test frames (124 different rendered hands per
+  sign, five sizes, tilts to upside down, a dim room, blur, in front of the body) one look at
+  the whole picture got 64% right: a small fist read as "paper". The model now says where
+  the hand is and reads a close-up of that spot: 85% right, small hands from about 40% to
+  about 80%. A read takes about 3 s on this PC.
+- **Questions about the camera.** "what am I holding?", "how many fingers am I holding up",
+  "what do you see on camera" are answered from one camera frame.
+- Frames stay on the PC: they go only to the model you already run, and only for a round or
+  a question. Nothing is saved.
+
+Known limits: the hand reading is tested on pictures, not yet on a person at this webcam. In
+a dark room the webcam itself drops to about 9 frames a second (30 in the stand-in test).
+
+Tests: `python tests/e2e/e2e_camera.py` (stand-in pictures), `--hands 96` (the hard frames),
+`--real` (6 s of the real webcam, numbers only).
+
 ## 0.11.0
 
 - **Find a file by what is in it.** "find the doc that has invoice in it", "which file

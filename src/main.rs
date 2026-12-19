@@ -57,6 +57,7 @@ DIAGNOSTICS:
   --doctor             Check monitors, local model servers, and API keys
   --smoke-test         Verify live WGC capture, overlay OS window, grounding, and model reply
   --benchmark          Measure local WGC + privacy + downscale + JPEG + grounding latency
+  --read-hands <dir>   Read the rock/paper/scissors hand in every picture of a folder
   --render-overlay <p> Render a static preview PNG of the overlay pill and annotations
   -h, --help           Show this help
 ",
@@ -75,6 +76,7 @@ fn main() -> ExitCode {
     let mut server_start = false;
     let mut rpc_mode = false;
     let mut render_overlay: Option<PathBuf> = None;
+    let mut read_hands: Option<PathBuf> = None;
     let mut prompt_parts: Vec<String> = Vec::new();
 
     let mut i = 0usize;
@@ -242,6 +244,7 @@ fn main() -> ExitCode {
                 benchmark = true;
                 Ok(())
             }
+            "--read-hands" => next(&mut i, a).map(|v| read_hands = Some(PathBuf::from(v))),
             "--render-overlay" => next(&mut i, a).map(|v| render_overlay = Some(PathBuf::from(v))),
             other if other.starts_with('-') => Err(format!("unknown flag {other:?} (try --help)")),
             word => {
@@ -266,6 +269,8 @@ fn main() -> ExitCode {
         rpc::run(cfg)
     } else if server_start {
         engine::start_local_server_detached()
+    } else if let Some(dir) = read_hands {
+        engine::run_read_hands(&cfg, &dir)
     } else if doctor {
         engine::run_doctor(&cfg)
     } else if benchmark {

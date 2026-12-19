@@ -105,6 +105,16 @@ pub trait VisionModelSession {
         None
     }
 
+    /// One short answer about one picture (a camera frame): no tools, nothing remembered.
+    fn read_image(
+        &mut self,
+        frame: &TurnFrame,
+        question: &str,
+        _max_tokens: u32,
+    ) -> Result<(String, u128), String> {
+        self.chat_reply(question, Some(frame), &mut |_| {})
+    }
+
     /// Conversational voice/text reply (text-only ~300 ms when `frame` is None; visual Q&A when Some).
     fn chat_reply(
         &mut self,

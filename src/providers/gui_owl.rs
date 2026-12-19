@@ -947,6 +947,58 @@ impl VisionModelSession for GuiOwlSession {
         Ok((if clean.is_empty() { text } else { clean }, latency_ms))
     }
 
+    fn read_image(
+        &mut self,
+        frame: &TurnFrame,
+        question: &str,
+        max_tokens: u32,
+    ) -> Result<(String, u128), String> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+        let body = json!({
+            "model": self.resolved.model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}},
+                    {"type": "text", "text": question}
+                ]
+            }],
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "stream": true,
+        });
+        let headers = self.auth_headers();
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let t0 = Instant::now();
+        let mut text = String::new();
+        let res = {
+            let mut on_data = |payload: &str| {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let Some(s) = v["choices"][0]["delta"]["content"].as_str()
+                {
+                    text.push_str(s);
+                }
+            };
+            self.client.post_json_sse(
+                &self.resolved.endpoint,
+                &hdr_refs,
+                &body.to_string(),
+                Duration::from_secs(45),
+                &mut on_data,
+            )?
+        };
+        if !(200..300).contains(&res.0) {
+            return Err(format!("HTTP {} from {}", res.0, self.resolved.label));
+        }
+        if let Some(raw) = res.1
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            && let Some(s) = parsed["choices"][0]["message"]["content"].as_str()
+        {
+            text = s.to_string();
+        }
+        Ok((text.trim().to_string(), t0.elapsed().as_millis()))
+    }
+
     fn tldr_reply(
         &mut self,
         snapshot_prompt: &str,

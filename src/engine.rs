@@ -157,6 +157,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     if cfg.once
         && cfg.use_reflexes
         && let Some(prompt) = cfg.initial_prompt.clone()
+        && crate::camera::parse(&prompt).is_none()
         && wincmd::plausible(&prompt)
     {
         let mons = monitors();
@@ -207,6 +208,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         && cfg.use_reflexes
         && let Some(prompt) = &cfg.initial_prompt
         && !wincmd::names_a_field(prompt)
+        && crate::camera::parse(prompt).is_none()
         && let Some(plan) = reflex::plan(prompt)?
     {
         let mons = monitors();
@@ -464,6 +466,8 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(40));
                 }
             }
+            // A camera view this command opened stays up until its window is closed.
+            crate::camera::wait_closed();
             return Ok(());
         }
     }
@@ -707,6 +711,39 @@ pub fn execute_task_events(
                     text: shown,
                     ms,
                     tier: "files",
+                });
+                Ok(())
+            }
+            Err(why) => {
+                ov.set_caption(&why);
+                on_event(TaskEvent::Blocked(why.clone()));
+                Err(why)
+            }
+        };
+    }
+
+    // The camera view: show it, draw on it, play a round, answer what it shows.
+    if cfg.use_reflexes
+        && let Some(cmd) = crate::camera::parse(prompt)
+    {
+        ov.set_status(StatusMode::Acting, "Camera");
+        let t0 = Instant::now();
+        let res = run_camera(cmd, session, speaker, tk);
+        ov.set_status(StatusMode::Listening, session.label());
+        return match res {
+            Ok(text) => {
+                let ms = t0.elapsed().as_millis();
+                ov.set_caption(&text);
+                if echo_stdout {
+                    println!("[camera {ms}ms] {text}");
+                }
+                if let Some(sp) = speaker {
+                    sp.speak(&text);
+                }
+                on_event(TaskEvent::Reply {
+                    text,
+                    ms,
+                    tier: "camera",
                 });
                 Ok(())
             }
@@ -1726,6 +1763,80 @@ fn answer_file_search(prompt: &str, dry_run: bool) -> Option<Result<(String, Str
     Some(Ok((shown, said, t0.elapsed().as_millis())))
 }
 
+/// Carry out a camera command and return the line to tell the user.
+fn run_camera(
+    cmd: crate::camera::Cmd,
+    session: &mut dyn VisionModelSession,
+    speaker: Option<&SpeakerHandle>,
+    tk: &TakeoverHandle,
+) -> Result<String, String> {
+    use crate::camera::{self, Cmd};
+    match cmd {
+        Cmd::Hide => {
+            camera::close();
+            Ok("Camera off".into())
+        }
+        Cmd::Show => {
+            camera::open()?;
+            Ok("Camera on".into())
+        }
+        Cmd::SetName(name) => {
+            camera::save_name(&name)?;
+            if camera::label().is_some() {
+                camera::set_label(Some(name.clone()));
+            }
+            Ok(format!("Name saved: {name}"))
+        }
+        Cmd::Label(text) => {
+            camera::open()?;
+            let text = text.unwrap_or_else(camera::user_name);
+            camera::set_label(Some(text.clone()));
+            Ok(if camera::sees_face(Duration::from_millis(1_500)) {
+                format!("{text} is over your head")
+            } else {
+                format!("{text} is set. No face in view yet")
+            })
+        }
+        Cmd::Unlabel => {
+            camera::set_label(None);
+            Ok("Label removed".into())
+        }
+        Cmd::FaceBox(on) => {
+            if on {
+                camera::open()?;
+            }
+            camera::set_face_box(on);
+            Ok(if on { "Box is on your face".into() } else { "Box removed".into() })
+        }
+        Cmd::Ask(question) => {
+            camera::open()?;
+            // A camera that has just started needs a few frames to set its exposure.
+            let end = Instant::now() + Duration::from_millis(1_200);
+            while camera::frames_seen() < 12 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let frame = camera::frame_for_model(448)?;
+            let ask = format!("This is a live photo from the user's webcam. {question}? Answer in one short sentence.");
+            session.read_image(&frame, &ask, 60).map(|(text, _)| crate::voice::clean_for_speech(&text))
+        }
+        Cmd::Play { wins } => {
+            camera::open()?;
+            let mut read = |frame: &crate::providers::TurnFrame, question: &str, max_tokens: u32| {
+                session.read_image(frame, question, max_tokens).map(|(text, ms)| {
+                    eprintln!("[camera] look took {ms} ms: {text:?}");
+                    text
+                })
+            };
+            let mut say = |word: &str| {
+                if let Some(sp) = speaker {
+                    sp.speak(word);
+                }
+            };
+            camera::play(wins, &mut read, &mut say, &|| tk.is_killed())
+        }
+    }
+}
+
 /// A model turn made of nothing but single left clicks.
 fn clicks_only(calls: &[crate::tools::ToolCall]) -> bool {
     let mut any = false;
@@ -1846,6 +1957,38 @@ fn typing_steps(calls: &[crate::tools::ToolCall], place: &mut Place) -> Vec<(Pla
         }
     }
     typed
+}
+
+/// Read the rock paper scissors hand in every picture of a folder, the way a round does, and
+/// print `file<TAB>sign<TAB>ms` for each. Lets the reading be scored on known pictures.
+pub fn run_read_hands(cfg: &RunConfig, dir: &std::path::Path) -> Result<(), String> {
+    crate::capture::process_setup();
+    let (resolved, _managed) = resolve_or_boot_backend(cfg)?;
+    let mut session = providers::open_http_session(&resolved, cfg.local_only)?;
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let img = crate::camera::load_picture(&path.to_string_lossy())?;
+        let t0 = Instant::now();
+        let mut look = |frame: &providers::TurnFrame, question: &str, max_tokens: u32| {
+            session.read_image(frame, question, max_tokens).map(|(text, _)| text)
+        };
+        let sign = crate::camera::read_hand(&img, &mut look)?.map_or("none", |h| h.word());
+        println!(
+            "{}\t{sign}\t{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            t0.elapsed().as_millis()
+        );
+    }
+    Ok(())
 }
 
 /// System diagnostics: monitors, DPI, installed Vulkan llama-server + local models, live servers, API keys.
