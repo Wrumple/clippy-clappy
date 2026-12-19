@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.13.0
+
+Any camera game, not only the one that was coded.
+
+- **Clippy plans the game itself.** "let's play odds and evens", "let's play simon says",
+  "play thumbs up or thumbs down with me", "let's play guess what I'm holding" go to the
+  model once, which writes a plan out of what Clippy can do with a camera: count down,
+  secretly pick one of its own options, look once and answer a question, say who won. The
+  plan is then run step by step, so a new game needs no new code. Clippy's pick is still made
+  before it looks. "again" plays the last one once more.
+- **Watching for something.** "tell me when I smile", "say cheese when I wave", "count my
+  jumping jacks" keep looking and speak when it happens. Ends on the first time (or after 90 s
+  when counting), on double Esc, or when the camera view is closed.
+- **Who wins** is ruled by the model from the game's own rules; plain rock paper scissors
+  keeps its fixed table.
+- Tested on stand-in pictures: odds and evens, simon says, a watch that fires and one that
+  does not (`tests/e2e/e2e_camera.py`, 13 checks).
+
+Known limits: the plan is only as good as the local 4B model. It took 3-7 s to plan each of
+12 different requests and all 12 were usable, but a game it does not know well gets thin
+rules (rock paper scissors lizard spock came back with 5 of its 10 rules), and one it cannot
+see (cards) ends with "nothing was seen". Not yet tried on a person at this webcam.
+
 ## 0.12.0
 
 The camera view: Clippy can see you, draw on what it sees, and play.

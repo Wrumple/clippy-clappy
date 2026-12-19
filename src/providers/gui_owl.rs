@@ -947,6 +947,21 @@ impl VisionModelSession for GuiOwlSession {
         Ok((if clean.is_empty() { text } else { clean }, latency_ms))
     }
 
+    fn think(&mut self, system: &str, user: &str, max_tokens: u32) -> Result<(String, u128), String> {
+        let body = json!({
+            "model": self.resolved.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ],
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "stream": true,
+            "cache_prompt": true,
+        });
+        self.short_answer(&body)
+    }
+
     fn read_image(
         &mut self,
         frame: &TurnFrame,
@@ -967,6 +982,21 @@ impl VisionModelSession for GuiOwlSession {
             "max_tokens": max_tokens,
             "stream": true,
         });
+        self.short_answer(&body)
+    }
+
+    fn tldr_reply(
+        &mut self,
+        snapshot_prompt: &str,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<(String, u128), String> {
+        self.tldr_reply_inner(snapshot_prompt, on_token)
+    }
+}
+
+impl GuiOwlSession {
+    /// Send one request and return the whole answer.
+    fn short_answer(&self, body: &Value) -> Result<(String, u128), String> {
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let t0 = Instant::now();
@@ -999,7 +1029,7 @@ impl VisionModelSession for GuiOwlSession {
         Ok((text.trim().to_string(), t0.elapsed().as_millis()))
     }
 
-    fn tldr_reply(
+    fn tldr_reply_inner(
         &mut self,
         snapshot_prompt: &str,
         on_token: &mut dyn FnMut(&str),

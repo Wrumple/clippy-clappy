@@ -105,6 +105,11 @@ pub trait VisionModelSession {
         None
     }
 
+    /// Text in, text out, under the given instructions: no tools, nothing remembered.
+    fn think(&mut self, system: &str, user: &str, _max_tokens: u32) -> Result<(String, u128), String> {
+        self.chat_reply(&format!("{system}\n\n{user}"), None, &mut |_| {})
+    }
+
     /// One short answer about one picture (a camera frame): no tools, nothing remembered.
     fn read_image(
         &mut self,

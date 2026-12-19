@@ -1819,6 +1819,37 @@ fn run_camera(
             let ask = format!("This is a live photo from the user's webcam. {question}? Answer in one short sentence.");
             session.read_image(&frame, &ask, 60).map(|(text, _)| crate::voice::clean_for_speech(&text))
         }
+        Cmd::Activity(request) => {
+            camera::open()?;
+            camera::set_banner(&["One moment"]);
+            // The session is lent to the plan, then to each look and each ruling, in turn.
+            let session = std::cell::RefCell::new(session);
+            let mut think = |system: &str, user: &str, max_tokens: u32| {
+                session.borrow_mut().think(system, user, max_tokens).map(|(text, ms)| {
+                    eprintln!("[camera] thought for {ms} ms");
+                    text
+                })
+            };
+            let plan = match camera::plan_for(&request, &mut think) {
+                Ok(plan) => plan,
+                Err(why) => {
+                    camera::set_banner(&[]);
+                    return Err(why);
+                }
+            };
+            let mut look = |frame: &crate::providers::TurnFrame, question: &str, max_tokens: u32| {
+                session.borrow_mut().read_image(frame, question, max_tokens).map(|(text, ms)| {
+                    eprintln!("[camera] look took {ms} ms: {text:?}");
+                    text
+                })
+            };
+            let mut say = |word: &str| {
+                if let Some(sp) = speaker {
+                    sp.speak(word);
+                }
+            };
+            camera::run_plan(&plan, &mut look, &mut think, &mut say, &|| tk.is_killed())
+        }
         Cmd::Play { wins } => {
             camera::open()?;
             let mut read = |frame: &crate::providers::TurnFrame, question: &str, max_tokens: u32| {

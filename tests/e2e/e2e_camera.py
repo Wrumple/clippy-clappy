@@ -312,6 +312,20 @@ def main():
     (prompt, tier, said, err, s), = with_picture(exe, pics["nohand"], ["play rock paper scissors"])
     check("rock paper scissors: no hand", "no hand was seen" in err, f"{s:.1f}s {said or err}")
 
+    # --- games nobody wrote code for: the model plans them from the sentence
+    os.environ["CLIPPY_WATCH_SECS"] = "8"
+    (prompt, tier, said, err, s), = with_picture(exe, pics["scissors"], ["let's play odds and evens"])
+    check("a new game: odds and evens", tier == "camera" and bool(
+        re.match(r"You: even\. Clippy: (odd|even)\. (You win|Clippy wins|Tie)\.", said)), f"{s:.1f}s {said or err}")
+    (prompt, tier, said, err, s), = with_picture(exe, pics["scissors"], ["tell me when I hold up two fingers"])
+    nothing = lambda text: "not seen" in text or text.endswith(": 0")
+    check("watch: it happens", tier == "camera" and bool(said) and not nothing(said), f"{s:.1f}s {said or err}")
+    (prompt, tier, said, err, s), = with_picture(exe, pics["nohand"], ["tell me when I hold up two fingers"])
+    check("watch: it does not happen", tier == "camera" and nothing(said), f"{s:.1f}s {said or err}")
+    (prompt, tier, said, err, s), = with_picture(exe, pics["paper"], ["let's play simon says"])
+    check("a new game: simon says", tier == "camera" and "Clippy wins" in said, f"{s:.1f}s {said or err}")
+    os.environ.pop("CLIPPY_WATCH_SECS", None)
+
     print(f"\n{sum(results)}/{len(results)} passed")
     return 0 if all(results) else 1
 

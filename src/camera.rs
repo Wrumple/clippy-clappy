@@ -57,6 +57,8 @@ struct Shared {
 static VIEW: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 /// A rock paper scissors round was played in this run ("again" then means another one).
 static PLAYED: AtomicBool = AtomicBool::new(false);
+/// The last planned activity and the words that asked for it.
+static LAST_PLAN: Mutex<Option<(String, Plan)>> = Mutex::new(None);
 
 fn view() -> Option<Arc<Shared>> {
     VIEW.lock().unwrap_or_else(|p| p.into_inner()).clone().filter(|v| !v.stop.load(Ordering::Acquire))
@@ -77,6 +79,8 @@ pub enum Cmd {
     FaceBox(bool),
     /// Rock paper scissors, played until one side has this many wins.
     Play { wins: u32 },
+    /// Any other game or thing to watch for, in the user's words.
+    Activity(String),
     /// Remember what to call the user.
     SetName(String),
     /// A question about what the camera shows.
@@ -104,7 +108,11 @@ pub fn parse(prompt: &str) -> Option<Cmd> {
     }
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
 
-    if has(&["rock paper scissors", "rock, paper, scissors", "rock-paper-scissors", "roshambo"]) || low == "rps" {
+    // Plain rock paper scissors has its own tested table; a variant ("... lizard spock") is
+    // planned like any other game.
+    if (has(&["rock paper scissors", "rock, paper, scissors", "rock-paper-scissors", "roshambo"]) || low == "rps")
+        && !has(&["lizard", "spock", "well", "fire", "water", "dynamite"])
+    {
         let wins = if has(&["best of 5", "best of five", "first to 3", "first to three"]) {
             3
         } else if has(&["best of 3", "best of three", "first to 2", "first to two"]) {
@@ -114,15 +122,45 @@ pub fn parse(prompt: &str) -> Option<Cmd> {
         };
         return Some(Cmd::Play { wins });
     }
-    if PLAYED.load(Ordering::Acquire)
-        && is_open()
+    if is_open()
         && matches!(
             low.as_str(),
             "again" | "play again" | "one more" | "one more time" | "rematch" | "another round"
                 | "go again" | "another one" | "lets go again" | "let's go again"
         )
     {
-        return Some(Cmd::Play { wins: 1 });
+        // Whatever was played last, once more.
+        if let Some((request, _)) = LAST_PLAN.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Some(Cmd::Activity(request));
+        }
+        if PLAYED.load(Ordering::Acquire) {
+            return Some(Cmd::Play { wins: 1 });
+        }
+    }
+
+    // Any other game or thing to watch for: the model plans it (see `Plan`).
+    let media = has(&[
+        "music", "song", "video", "spotify", "youtube", "playlist", "album", "movie", "netflix",
+        "radio", "podcast", "track", "episode", "stream",
+    ]);
+    let game_intro = [
+        "let's play ", "lets play ", "let us play ", "wanna play ", "want to play ", "i want to play ",
+        "can we play ", "how about a game of ", "a game of ", "let's do ", "lets do ",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p));
+    let play_with_me = low.starts_with("play ")
+        && (has(&[" with me", " on camera", " over camera", " over the camera", " on the camera", " against me"]) || is_open());
+    let watch_intro = [
+        "tell me when i ", "tell me when i'm ", "let me know when i ", "tell me every time i ",
+        "count how many times i ", "count my ", "count every time i ", "watch me and ",
+        "keep telling me ", "every time i ", "tell me if i ",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p))
+        || (low.starts_with("say ") && has(&[" when i ", " every time i ", " whenever i "]));
+    if !media && (game_intro || play_with_me || watch_intro) {
+        return Some(Cmd::Activity(text.to_string()));
     }
 
     const SHOW: &[&str] = &[
@@ -1049,12 +1087,415 @@ pub fn play(
     Ok(if wins > 1 { format!("{last} Final: you {you}, Clippy {me}.") } else { last })
 }
 
+// ---------------------------------------------------------------------------------------
+// Any game: the model plans it once, the steps below run it
+
+/// How to host one camera activity. Written by the model from the user's sentence, so a new
+/// game needs no new code: it is put together from what Clippy can do with a camera (count
+/// down, secretly pick one of its options, look once and answer a question, say who won).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub title: String,
+    /// Keep watching and speak when something happens, instead of playing rounds.
+    pub watch: bool,
+    pub countdown: Vec<String>,
+    /// What Clippy picks from, unseen, each round (empty: it picks nothing).
+    pub options: Vec<String>,
+    /// The question answered from the picture; `{clippy}` stands for Clippy's pick.
+    pub look: String,
+    pub answers: Vec<String>,
+    pub rules: String,
+    pub rounds: u32,
+    /// Watching: said each time the answer turns to yes; `{count}` is how often so far.
+    pub say: String,
+}
+
+pub const PLAN_SYSTEM: &str = r#"You turn a request for a camera game or activity into a JSON plan for Clippy, a game host with a webcam pointed at the player.
+Each round Clippy can: say countdown words, secretly pick one of its own options at random, look at the player once and answer one short question about the picture, then say who won.
+Reply with only a JSON object with these keys:
+"title": short name of the activity
+"kind": "rounds" for a game or anything done a set number of times, "watch" to keep watching and speak each time something happens
+"countdown": words Clippy says before the player acts, [] if none
+"clippy_options": what Clippy secretly picks from each round, [] if Clippy picks nothing
+"look": one question Clippy answers from a single picture, answerable in one or two words; it may contain {clippy} for Clippy's pick. For "watch" it must be a yes or no question about what the picture shows right now
+"answers": the allowed answers to "look", [] if any short answer is fine
+"rules": one or two sentences: who wins a round, or what Clippy tells the player
+"rounds": number of rounds, 1 if not said
+"say": for "watch" only: what Clippy says each time the answer to "look" turns to yes; {count} is how many times so far
+
+Request: play rock paper scissors
+{"title":"Rock paper scissors","kind":"rounds","countdown":["Rock","Paper","Scissors","Shoot"],"clippy_options":["rock","paper","scissors"],"look":"Which hand sign is the player making: rock (fist), paper (flat hand) or scissors (two fingers)?","answers":["rock","paper","scissors"],"rules":"Rock beats scissors, scissors beats paper, paper beats rock. The same sign is a tie.","rounds":1,"say":""}
+
+Request: tell me when I stand up
+{"title":"Stand up watch","kind":"watch","countdown":[],"clippy_options":[],"look":"Is the person standing up? yes or no","answers":["yes","no"],"rules":"","rounds":1,"say":"You stood up"}
+
+Request: count my jumping jacks
+{"title":"Jumping jacks","kind":"watch","countdown":[],"clippy_options":[],"look":"Are the person's hands above their head? yes or no","answers":["yes","no"],"rules":"","rounds":1,"say":"{count}"}
+
+Request: tell me how many fingers I hold up, three times
+{"title":"Finger count","kind":"rounds","countdown":["Ready","Show"],"clippy_options":[],"look":"How many fingers is the person holding up?","answers":["0","1","2","3","4","5"],"rules":"Clippy says the number it sees.","rounds":3,"say":""}
+
+Request: guess what I'm holding
+{"title":"What is it","kind":"rounds","countdown":[],"clippy_options":[],"look":"What object is the person holding up?","answers":[],"rules":"Clippy names what it sees.","rounds":1,"say":""}
+
+Request: let's play copy me, three rounds
+{"title":"Copy me","kind":"rounds","countdown":["Ready","Go"],"clippy_options":["touch your nose","raise both hands","cover your eyes","wave"],"look":"Is the person doing this: {clippy}? yes or no","answers":["yes","no"],"rules":"Clippy says its pick out loud first. The player wins the round if the answer is yes.","rounds":3,"say":""}"#;
+
+/// Read the model's plan. `None` when it is not a usable one.
+pub fn plan_from(text: &str) -> Option<Plan> {
+    let (a, b) = (text.find('{')?, text.rfind('}')?);
+    let v: serde_json::Value = serde_json::from_str(text.get(a..=b)?).ok()?;
+    let line = |key: &str, max: usize| -> String {
+        v[key].as_str().unwrap_or("").trim().chars().take(max).collect()
+    };
+    let list = |key: &str, most: usize| -> Vec<String> {
+        v[key]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i.as_str().map(str::to_string).or_else(|| i.as_i64().map(|n| n.to_string())))
+                    .map(|s| s.trim().chars().take(40).collect::<String>())
+                    .filter(|s| !s.is_empty())
+                    .take(most)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let plan = Plan {
+        title: line("title", 40),
+        watch: v["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("watch")),
+        countdown: list("countdown", 6),
+        options: list("clippy_options", 12),
+        look: line("look", 240),
+        answers: list("answers", 12),
+        rules: line("rules", 300),
+        rounds: v["rounds"].as_u64().unwrap_or(1).clamp(1, 10) as u32,
+        say: line("say", 80),
+    };
+    (!plan.title.is_empty() && plan.look.len() >= 8).then_some(plan)
+}
+
+/// Text in, text out: (instructions, request, most tokens in the answer).
+pub type Think<'a> = dyn FnMut(&str, &str, u32) -> Result<String, String> + 'a;
+
+/// The plan for a request: the one made last time for the same words, or a new one.
+pub fn plan_for(request: &str, think: &mut Think) -> Result<Plan, String> {
+    if let Some((asked, plan)) = LAST_PLAN.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        && asked.eq_ignore_ascii_case(request)
+    {
+        return Ok(plan);
+    }
+    let answer = think(PLAN_SYSTEM, &format!("Request: {request}"), 320)?;
+    let plan = plan_from(&answer).ok_or("I could not work out how to play that")?;
+    eprintln!("[camera] plan: {plan:?}");
+    *LAST_PLAN.lock().unwrap_or_else(|p| p.into_inner()) = Some((request.to_string(), plan.clone()));
+    Ok(plan)
+}
+
+/// Which of `answers` the model's words mean (longest first, so "thumbs down" is not "thumbs").
+fn pick_answer(said: &str, answers: &[String]) -> Option<String> {
+    let low = said.to_ascii_lowercase();
+    let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+    let mut sorted: Vec<&String> = answers.iter().collect();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for a in sorted {
+        let al = a.to_ascii_lowercase();
+        let as_word = al.parse::<usize>().ok().and_then(|n| words.get(n).copied());
+        let whole = |needle: &str| {
+            low.match_indices(needle).any(|(i, _)| {
+                let before = low[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+                let after = low[i + needle.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+                before && after
+            })
+        };
+        if whole(&al) || as_word.is_some_and(whole) {
+            return Some(a.clone());
+        }
+    }
+    None
+}
+
+/// Answer `question` from the picture. A question about a hand is answered from a close-up
+/// of the hand (see `read_hand`). `None` = nothing to answer it from.
+fn see(img: &Image, question: &str, answers: &[String], look: &mut Look) -> Result<Option<String>, String> {
+    let ask = if answers.is_empty() {
+        format!("{question} Answer in at most four words, or none if it cannot be seen.")
+    } else {
+        format!("{question} Answer with only one of: {}; or none if it cannot be seen.", answers.join(", "))
+    };
+    let tokens = if answers.is_empty() { 14 } else { 6 };
+    let read = |said: String| -> Option<String> {
+        let said = said.trim().trim_end_matches('.').to_string();
+        if said.is_empty() || said.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if answers.is_empty() { Some(said) } else { pick_answer(&said, answers) }
+    };
+    let whole = encode(img, 448)?;
+    let low = question.to_ascii_lowercase();
+    let about_hand = ["hand", "finger", "thumb", "fist", "sign", "gesture"].iter().any(|w| low.contains(w));
+    if about_hand && let Some((x, y)) = point_in(&look(&whole, POINT_QUESTION, 12)?) {
+        let close = crop_square(img, x * img.w as i32 / 1000, y * img.h as i32 / 1000, img.h as i32 * 30 / 100);
+        if let Some(answer) = read(look(&encode(&close, 448)?, &ask, tokens)?) {
+            return Ok(Some(answer));
+        }
+    }
+    Ok(read(look(&whole, &ask, tokens)?))
+}
+
+fn is_rps(plan: &Plan) -> bool {
+    let mut o: Vec<String> = plan.options.iter().map(|s| s.to_ascii_lowercase()).collect();
+    o.sort();
+    o == ["paper", "rock", "scissors"]
+}
+
+/// Who takes the round: `Some(true)` the player, `Some(false)` Clippy, `None` a tie.
+fn judge(plan: &Plan, player: &str, clippy: &str, announced: bool, think: &mut Think) -> Result<Option<bool>, String> {
+    if announced {
+        // "Is the person doing this: ...?": doing it wins.
+        return Ok(Some(player.eq_ignore_ascii_case("yes")));
+    }
+    if is_rps(plan) {
+        let hand = |s: &str| hand_in(s);
+        return Ok(match (hand(player), hand(clippy)) {
+            (Some(p), Some(c)) if p == c => None,
+            (Some(p), Some(c)) => Some(p.beats(c)),
+            _ => None,
+        });
+    }
+    let ask = format!(
+        "Game: {}. Rules: {}\nThis round the player showed: {player}. Clippy picked: {clippy}.\nWho wins this round? Answer with one word: player, clippy or tie.",
+        plan.title, plan.rules
+    );
+    let said = think("You are the referee of a simple game. Apply the rules exactly.", &ask, 4)?.to_ascii_lowercase();
+    Ok(if said.contains("tie") || said.contains("draw") {
+        None
+    } else if said.contains("player") {
+        Some(true)
+    } else if said.contains("clippy") {
+        Some(false)
+    } else {
+        None
+    })
+}
+
+/// Host the activity in `plan` on the camera view. Returns the line to tell the user.
+pub fn run_plan(
+    plan: &Plan,
+    look: &mut Look,
+    think: &mut Think,
+    say: &mut dyn FnMut(&str),
+    stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let pause = |ms: u64| -> bool {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            if stop() || !is_open() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    let stopped = || {
+        set_banner(&[]);
+        Err::<String, String>(format!("{} stopped", plan.title))
+    };
+
+    if plan.watch {
+        // Look again and again; speak when the answer turns to yes (or, for other answers,
+        // when it changes). Ends on the first yes unless it is counting, after 90 s, on
+        // double Esc, or when the camera view is closed.
+        let yes_no = plan.answers.iter().any(|a| a.eq_ignore_ascii_case("yes"));
+        let counting = plan.say.contains("{count}");
+        let limit = std::env::var("CLIPPY_WATCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(90u64);
+        let end = Instant::now() + Duration::from_secs(limit);
+        let (mut count, mut last) = (0u32, String::new());
+        set_banner(&[&plan.title]);
+        while Instant::now() < end {
+            if stop() || !is_open() {
+                break;
+            }
+            let answer = see(&picture_now()?, &plan.look, &plan.answers, look)?.unwrap_or_default().to_ascii_lowercase();
+            if yes_no {
+                if answer == "yes" && last != "yes" {
+                    count += 1;
+                    let line = if plan.say.is_empty() { plan.title.clone() } else { plan.say.replace("{count}", &count.to_string()) };
+                    set_banner(&[&line]);
+                    say(&line);
+                    if !counting && count >= plan.rounds {
+                        pause(2_000);
+                        break;
+                    }
+                }
+            } else if !answer.is_empty() && answer != last {
+                set_banner(&[&answer]);
+                say(&answer);
+            }
+            if !answer.is_empty() {
+                last = answer;
+            }
+            if !pause(250) {
+                break;
+            }
+        }
+        set_banner(&[]);
+        return Ok(if !yes_no {
+            format!("{} ended", plan.title)
+        } else if counting {
+            format!("{}: {count}", plan.title)
+        } else if count > 0 {
+            if plan.say.is_empty() { plan.title.clone() } else { plan.say.clone() }
+        } else {
+            format!("{}: not seen", plan.title)
+        });
+    }
+
+    let announced = plan.look.contains("{clippy}");
+    let competitive = !plan.options.is_empty();
+    let (mut you, mut clippy_wins, mut misses, mut played, mut extra) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut last = String::new();
+    while played < plan.rounds + extra {
+        let pick = if competitive {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+            Some(plan.options[(h.finish() % plan.options.len() as u64) as usize].clone())
+        } else {
+            None
+        };
+        if announced && let Some(p) = &pick {
+            set_banner(&[p]);
+            say(p);
+            if !pause(1_400) {
+                return stopped();
+            }
+        }
+        for word in &plan.countdown {
+            match (&pick, announced) {
+                (Some(p), true) => set_banner(&[word, p]),
+                _ => set_banner(&[word]),
+            }
+            say(word);
+            if !pause(650) {
+                return stopped();
+            }
+        }
+        // The move lands a beat after the last word.
+        if !pause(450) {
+            return stopped();
+        }
+        let picture = picture_now()?;
+        let pick_line = pick.as_ref().map(|p| format!("Clippy  {p}"));
+        if !announced && let Some(line) = &pick_line {
+            set_banner(&[plan.countdown.last().map_or(plan.title.as_str(), String::as_str), line]);
+        }
+        let question = plan.look.replace("{clippy}", pick.as_deref().unwrap_or(""));
+        let Some(answer) = see(&picture, &question, &plan.answers, look)? else {
+            misses += 1;
+            set_banner(&["Not seen", "Show it to the camera"]);
+            say("I could not see it");
+            if misses >= 3 {
+                pause(2_500);
+                set_banner(&[]);
+                return Err("nothing was seen in three tries".into());
+            }
+            if !pause(2_000) {
+                return stopped();
+            }
+            continue;
+        };
+        played += 1;
+        if !competitive {
+            // Nothing to win: Clippy says what it saw.
+            set_banner(&[&answer]);
+            say(&answer);
+            last = answer;
+        } else {
+            let pick = pick.unwrap_or_default();
+            let outcome = match judge(plan, &answer, &pick, announced, think)? {
+                Some(true) => {
+                    you += 1;
+                    "You win"
+                }
+                Some(false) => {
+                    clippy_wins += 1;
+                    "Clippy wins"
+                }
+                None => {
+                    // A single round that ends level is played once more.
+                    if plan.rounds == 1 && extra < 2 {
+                        extra += 1;
+                    }
+                    "Tie"
+                }
+            };
+            let score = format!("You {you}  Clippy {clippy_wins}");
+            if announced {
+                set_banner(&[outcome, &pick, &score]);
+                last = format!("{pick}: {outcome}.");
+            } else {
+                let your_line = format!("You  {answer}");
+                set_banner(&[outcome, &your_line, pick_line.as_deref().unwrap_or(""), &score]);
+                last = format!("You: {answer}. Clippy: {pick}. {outcome}.");
+            }
+            say(&format!("{pick}. {outcome}"));
+        }
+        if played < plan.rounds + extra && !pause(2_600) {
+            return stopped();
+        }
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(6));
+        set_banner(&[]);
+    });
+    Ok(if competitive && plan.rounds > 1 {
+        format!("{last} Final: you {you}, Clippy {clippy_wins}.")
+    } else {
+        last
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn a_plan_is_read_from_what_the_model_wrote() {
+        let plan = plan_from(
+            r#"Here you go: {"title":"Thumbs","kind":"rounds","countdown":["Ready","Go"],"clippy_options":["thumbs up","thumbs down"],
+            "look":"Is the thumb up or down?","answers":["thumbs up","thumbs down"],"rules":"Match wins.","rounds":3,"say":""}"#,
+        )
+        .unwrap();
+        assert_eq!((plan.title.as_str(), plan.watch, plan.rounds), ("Thumbs", false, 3));
+        assert_eq!(plan.options, ["thumbs up", "thumbs down"]);
+        let watch = plan_from(r#"{"title":"Smile","kind":"watch","look":"Is the person smiling? yes or no","answers":["yes","no"],"rounds":99,"say":"You smiled"}"#).unwrap();
+        assert!(watch.watch && watch.rounds == 10 && watch.options.is_empty());
+        assert_eq!(plan_from("I cannot do that"), None);
+        assert_eq!(plan_from(r#"{"title":"","look":"x"}"#), None);
+
+        let answers: Vec<String> = ["thumbs up", "thumbs down", "2", "5"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(pick_answer("Thumbs down.", &answers).as_deref(), Some("thumbs down"));
+        assert_eq!(pick_answer("two fingers", &answers).as_deref(), Some("2"));
+        assert_eq!(pick_answer("25", &answers), None);
+        assert_eq!(pick_answer("a cat", &answers), None);
+    }
+
+    #[test]
     fn camera_sentences() {
+        assert_eq!(parse("let's play simon says"), Some(Cmd::Activity("let's play simon says".into())));
+        assert_eq!(parse("play odds and evens with me"), Some(Cmd::Activity("play odds and evens with me".into())));
+        assert_eq!(parse("tell me when I smile"), Some(Cmd::Activity("tell me when I smile".into())));
+        assert_eq!(parse("count how many times I raise my hand"), Some(Cmd::Activity("count how many times I raise my hand".into())));
+        assert_eq!(parse("say cheese when I wave at you"), Some(Cmd::Activity("say cheese when I wave at you".into())));
+        assert_eq!(
+            parse("let's play rock paper scissors lizard spock"),
+            Some(Cmd::Activity("let's play rock paper scissors lizard spock".into()))
+        );
+        for media in ["let's play some music", "play despacito", "play the next video", "play lofi on youtube with me"] {
+            assert_eq!(parse(media), None, "{media}");
+        }
         assert_eq!(parse("play rock paper scissors"), Some(Cmd::Play { wins: 1 }));
         assert_eq!(parse("Let's play rock, paper, scissors!"), Some(Cmd::Play { wins: 1 }));
         assert_eq!(parse("rock paper scissors best of 3"), Some(Cmd::Play { wins: 2 }));
