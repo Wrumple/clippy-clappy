@@ -6,6 +6,7 @@ Insanely fast, model-agnostic, local-first desktop copilot written in pure Rust 
 
 - **0-ms local reflexes:** handles single-step commands (open apps/folders, URLs, web search, scroll, window snap, zoom, shortcuts, focus) in **15-31 ms** with zero model call.
 - **Opens anything installed:** "open kicad", "open up the calculator", "open my downloads folder", "open bluetooth settings" resolve against the Start menu's own app list, come to the front, and report "not installed" instead of pretending. "open notepad and type hello" and "open youtube and search for lofi" run without the model.
+- **Works the window's own controls by name:** "type alice in the name field", "check remember me", "set color to green", "open the file menu and click print", "fill in name with Bob and city with Oslo" are settled against the controls Windows lists for the window in front (fields, check boxes, lists, drop-downs, menus, buttons) in 0.1-0.8 s, step by step, with no model. Anything that names no control falls through to the tiers below.
 - **Native MRPO GUI-Owl-1.5 harness:** automatically speaks `GUI-Owl-1.5`'s compact RL-trained `<tools>computer_use</tools>` grammar with append-only KV-cache prefix reuse (`cache_prompt: true`), `temperature: 0.0`, `stop: ["</tool_call>"]`, 28-px Qwen3-VL ViT patch alignment (`784x476`), and a 2-frame sliding visual window.
 - **Managed Vulkan `llama-server` auto-start:** detects `%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe` + local GGUF + `mmproj` and launches silently (`CREATE_NO_WINDOW`) with full Vulkan GPU offload (`-ngl 99 -fa on -ub 512 -ctk f16 -ctv f16 -cram 2048 --mmproj-offload --image-max-tokens 768 --no-ui`).
 - **Pre-launch app/URL prefix:** multi-step prompts like `"Open Settings and check Windows Update"` launch the app and run `wait_for` in ~150 ms before Turn 1, skipping 2-3 model round trips.
@@ -58,7 +59,13 @@ cargo test                          # unit tests
 python tests\e2e\e2e_open.py        # 51 real "open ..." commands: the window must appear, in front
 python tests\e2e\e2e_tasks.py       # typing, hotkeys, search, chat, screen question, multi-step
 python tests\e2e\e2e_tasks.py --only type --repeat 10   # hunt a flaky scenario
+python tests\e2e\e2e_gym.py         # 45 form tasks: fields, check boxes, lists, drop-downs, menus
+python tests\e2e\e2e_gym.py --no-reflex   # the same tasks with the vision model alone
 ```
+
+`e2e_gym.py` opens its own full-screen practice form (`tests/e2e/gym.ps1`) that reports what
+was typed, ticked, chosen and clicked, so a wrong click is counted and lands on nothing of
+yours. Ctrl+Shift+Q closes the form.
 
 The e2e scripts drive the real binary over `--rpc` on the real desktop (windows open and close
 while they run) and need the local model server for the chat and vision scenarios.

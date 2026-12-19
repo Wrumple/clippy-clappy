@@ -1188,6 +1188,26 @@ pub fn run_batch(
                              Press escape or click the text field first"
                         ));
                     }
+                    if let Some((kind, name)) = crate::controls::focused()
+                        && kind.eats_typing()
+                    {
+                        // Space and Enter typed onto a button press it. The window's one
+                        // editor is where the text was meant to go; with several, ask.
+                        let editor = crate::controls::snapshot(extra_private)
+                            .and_then(|s| s.main_editor().map(|c| c.center()));
+                        let Some((ex, ey)) = editor else {
+                            return Err(format!(
+                                "not typed: the keyboard is on the {} {name:?}, not in a text \
+                                 field. Click the text field first",
+                                kind.label()
+                            ));
+                        };
+                        priv_guard.check_point(ex, ey)?;
+                        hooks.before_point(ex, ey, "Click");
+                        do_click(ex, ey, "left", 1, speed, takeover)?;
+                        std::thread::sleep(Duration::from_millis(80));
+                        priv_guard.check_foreground()?;
+                    }
                     do_type(text, takeover, &mut priv_guard)?;
                     Ok(format!("typed {} chars", text.chars().count()))
                 }

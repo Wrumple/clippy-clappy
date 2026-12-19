@@ -22,6 +22,7 @@ use crate::takeover::{TakeoverEvent, TakeoverHandle, TakeoverWatch};
 use crate::tools::{ToolCall, execute_tool};
 use crate::voice::{Speaker, SpeakerHandle, VoiceEvent, VoiceListener};
 use crate::watcher::ActivityWatcher;
+use crate::wincmd;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
@@ -136,10 +137,61 @@ pub fn start_local_server_detached() -> Result<(), String> {
 
 /// Main entrypoint: runs 0-ms reflexes immediately, otherwise boots/connects the local Vulkan or
 /// cloud vision model and runs the hybrid Magnetic-Snap + Zoom-Refine control loop.
-pub fn run(cfg: RunConfig) -> Result<(), String> {
+pub fn run(mut cfg: RunConfig) -> Result<(), String> {
+    // `--once` commands about the window's own controls finish here, before any model boots.
+    if cfg.once
+        && cfg.use_reflexes
+        && let Some(prompt) = cfg.initial_prompt.clone()
+        && wincmd::plausible(&prompt)
+    {
+        let mons = monitors();
+        let monitor = mons
+            .get(cfg.monitor_index)
+            .or_else(|| mons.first())
+            .cloned()
+            .ok_or("no monitors found")?;
+        let takeover = TakeoverWatch::start()?;
+        let mut hooks = ReflexHooks {
+            overlay: OverlayHandle::disabled(),
+        };
+        let t0 = Instant::now();
+        let out = wincmd::run(
+            &prompt,
+            &mut wincmd::Exec {
+                monitor: monitor.rect,
+                scale: monitor.scale,
+                speed: cfg.speed,
+                takeover: &takeover.handle(),
+                extra_private: &cfg.extra_private,
+                dry_run: cfg.dry_run,
+                hooks: &mut hooks,
+            },
+        );
+        if !out.done.is_empty() {
+            println!("[window {}ms] {}", t0.elapsed().as_millis(), out.summary());
+        }
+        match out.failed {
+            Some(wincmd::Fail::Missing(_)) if out.done.is_empty() => {}
+            Some(fail) => return Err(fail.text().to_string()),
+            None if out.done.is_empty() => {}
+            None => match out.rest {
+                Some(rest) => cfg.initial_prompt = Some(rest),
+                None => {
+                    if cfg.speak_replies {
+                        let sp = Speaker::start();
+                        sp.handle().speak(&out.summary());
+                        std::thread::sleep(Duration::from_millis(900));
+                    }
+                    return Ok(());
+                }
+            },
+        }
+    }
+
     if cfg.once
         && cfg.use_reflexes
         && let Some(prompt) = &cfg.initial_prompt
+        && !wincmd::names_a_field(prompt)
         && let Some(plan) = reflex::plan(prompt)?
     {
         let mons = monitors();
@@ -785,8 +837,69 @@ pub fn execute_task_events(
         on_event(TaskEvent::Blocked(why.clone()));
         why
     };
+    // 1a. Commands that name controls of the window in front ("type alice in the name field",
+    // "check remember me", "open the file menu and click print"): settled against the real
+    // controls, no model. What they leave over carries on below as the task.
+    let mut rest_of_task: Option<String> = None;
+    if cfg.use_reflexes {
+        let t0 = Instant::now();
+        let mut hooks = ReflexHooks {
+            overlay: ov.clone(),
+        };
+        let out = wincmd::run(
+            prompt,
+            &mut wincmd::Exec {
+                monitor: monitor_rect,
+                scale: stream.monitor().scale,
+                speed: cfg.speed,
+                takeover: tk,
+                extra_private: &cfg.extra_private,
+                dry_run: cfg.dry_run,
+                hooks: &mut hooks,
+            },
+        );
+        if !out.done.is_empty() {
+            let ms = t0.elapsed().as_millis();
+            let summary = out.summary();
+            ov.set_status(StatusMode::Listening, session.label());
+            ov.set_caption(&summary);
+            if echo_stdout {
+                println!("[window {ms}ms] {summary}");
+            }
+            if let Some(sp) = speaker {
+                sp.speak(&summary);
+            }
+            on_event(TaskEvent::Action {
+                text: summary.clone(),
+                ms,
+                tier: "window",
+            });
+            if cfg.record_rl && !cfg.dry_run {
+                rl::record_step(prompt, 1, "window", &json!(summary), true, true, ms, None, false);
+            }
+        }
+        match out.failed {
+            // A missing control on the first step: the older tiers may still find a way.
+            Some(wincmd::Fail::Missing(_)) if out.done.is_empty() => {}
+            Some(fail) => return Err(say(fail.text().to_string(), on_event)),
+            None if out.done.is_empty() => {}
+            None => match out.rest {
+                Some(rest) => rest_of_task = Some(rest),
+                None => return Ok(()),
+            },
+        }
+    }
+    let prompt: &str = rest_of_task.as_deref().unwrap_or(prompt);
+
     let reflex_plan = if cfg.use_reflexes {
         match reflex::plan(prompt) {
+            // "type alice in the phone field" with no such field: not letters to type out.
+            Ok(Some(p))
+                if wincmd::names_a_field(prompt)
+                    && p.actions.iter().any(|a| matches!(a, actions::Action::Type { .. })) =>
+            {
+                None
+            }
             Ok(p) => p,
             Err(why) => return Err(say(why, on_event)),
         }
@@ -1047,7 +1160,7 @@ pub fn execute_task_events(
                     }
                     UiaPick::ClickAndType(idx, text) => {
                         let el = &top[idx];
-                        let act = vec![
+                        let mut act = vec![
                             actions::Action::Click {
                                 x: el.px,
                                 y: el.py,
@@ -1056,10 +1169,16 @@ pub fn execute_task_events(
                                 normalized: false,
                             },
                             actions::Action::Type { text: text.clone() },
-                            actions::Action::Keys {
-                                combo: "enter".into(),
-                            },
                         ];
+                        // Enter submits a form: only when the words ask for a search or a send.
+                        if ["search", "look up", "find ", "go to", "submit", "send", "press enter", "hit enter"]
+                            .iter()
+                            .any(|w| lower_p.contains(w))
+                        {
+                            act.push(actions::Action::Keys {
+                                combo: "enter".into(),
+                            });
+                        }
                         let mut hooks = ReflexHooks {
                             overlay: ov.clone(),
                         };
@@ -1108,6 +1227,9 @@ pub fn execute_task_events(
     let mut last_action_sig = String::new();
     let mut last_raw_sig = String::new();
     let mut last_step_ok = false;
+    let mut last_step_changed = false;
+    let mut raw_repeats = 0u8;
+    let is_multi_step = [" then ", " and ", ", "].iter().any(|w| lower_p.contains(w));
     let mut typed_place = Place::default();
     let mut typed_log: Vec<(Place, String)> = Vec::new();
     let mut repeat_count = 0u8;
@@ -1261,6 +1383,40 @@ pub fn execute_task_events(
             }
             if let Some(sp) = speaker {
                 sp.speak(&summary);
+            }
+            on_event(TaskEvent::Reply {
+                text: summary,
+                ms: turn.latency_ms,
+                tier: "done",
+            });
+            ov.set_status(StatusMode::Listening, session.label());
+            return Ok(());
+        }
+        // The same goes for a click that worked: asked for again at the same spot, with nothing
+        // in the task about doing it more than once, it would press Save eight times over.
+        raw_repeats = if raw_sig == last_raw_sig { raw_repeats + 1 } else { 0 };
+        if last_step_ok
+            && raw_repeats >= 1
+            && clicks_only(&turn.tool_calls)
+            && !wants_repeats(&active_prompt)
+            && let label = clicked_label(&turn.tool_calls, monitor_rect)
+            // Proof the first click was the one meant: the screen answered it, or it sits on
+            // a control the task names. Without proof, or in a task with more steps to come,
+            // one retry and then stop.
+            && (raw_repeats >= 2
+                || (!is_multi_step
+                    && (last_step_changed
+                        || label
+                            .as_deref()
+                            .is_some_and(|l| crate::controls::name_score(l, &active_prompt) >= 70))))
+        {
+            let summary = match label {
+                Some(l) if !l.is_empty() && l.len() <= 60 => format!("Clicked {l}"),
+                _ => "Clicked".to_string(),
+            };
+            eprintln!("[step {step_idx}] same click asked again -> done");
+            if echo_stdout {
+                println!("[done] {summary}");
             }
             on_event(TaskEvent::Reply {
                 text: summary,
@@ -1441,8 +1597,10 @@ pub fn execute_task_events(
             repeat_count = 0;
         }
 
+        last_step_changed = false;
         if mutated {
             let saw_change = stream.wait_until_settled(max_settle(cfg.speed));
+            last_step_changed = saw_change;
             if repeat_count >= 1 {
                 use_som_this_turn = true;
                 session.push_feedback(
@@ -1488,6 +1646,60 @@ fn once_only_summary(calls: &[crate::tools::ToolCall]) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// A model turn made of nothing but single left clicks.
+fn clicks_only(calls: &[crate::tools::ToolCall]) -> bool {
+    let mut any = false;
+    for tc in calls {
+        if tc.name != "run_actions" {
+            return false;
+        }
+        let Some(actions) = tc.args["actions"].as_array() else {
+            return false;
+        };
+        for act in actions {
+            let kind = act["kind"]
+                .as_str()
+                .or_else(|| act["action"].as_str())
+                .or_else(|| act["type"].as_str())
+                .unwrap_or("");
+            let single = act["count"].as_u64().unwrap_or(1) <= 1;
+            let left = act["button"].as_str().is_none_or(|b| b == "left");
+            if !matches!(kind, "click" | "left_click" | "click_text") || !single || !left {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+/// Name of the control under the first click of a model turn.
+fn clicked_label(calls: &[crate::tools::ToolCall], monitor: crate::capture::Rect) -> Option<String> {
+    let act = calls.first()?.args["actions"].as_array()?.first()?;
+    let (x, y) = (act["x"].as_f64()? as i32, act["y"].as_f64()? as i32);
+    let (px, py) = actions::resolve_point(x, y, act["normalized"].as_bool().unwrap_or(false), monitor);
+    ground::label_at_point(px, py).map(|l| l.trim().to_string())
+}
+
+/// The task itself asks for something to be done more than once.
+fn wants_repeats(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    low.chars().any(|c| c.is_ascii_digit())
+        || low
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| {
+                matches!(
+                    w,
+                    "twice" | "thrice" | "times" | "again" | "until" | "till" | "every" | "each"
+                        | "all" | "keep" | "repeat" | "repeatedly" | "more" | "several" | "few"
+                        | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine"
+                        | "ten" | "next" | "previous" | "back" | "forward" | "up" | "down"
+                        | "increase" | "decrease" | "raise" | "lower" | "louder" | "quieter"
+                        | "through" | "double"
+                )
+            })
 }
 
 /// Where the keyboard focus was put by the model's last click or key press, as far as its own
@@ -1862,6 +2074,36 @@ fn format_tool_outcome_lines(result: &Value, dry_run: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_click_ends_the_task_unless_the_task_asks_for_repeats() {
+        let call = |actions: Value| ToolCall {
+            id: "1".into(),
+            name: "run_actions".into(),
+            args: json!({ "actions": actions }),
+        };
+        let click = json!({"kind": "click", "x": 500, "y": 500, "button": "left", "count": 1});
+        assert!(clicks_only(&[call(json!([click]))]));
+        assert!(!clicks_only(&[call(json!([{"kind": "click", "x": 1, "y": 1, "count": 2}]))]));
+        assert!(!clicks_only(&[call(json!([{"kind": "click", "x": 1, "y": 1, "button": "right"}]))]));
+        assert!(!clicks_only(&[call(json!([click, {"kind": "type", "text": "a"}]))]));
+        assert!(!clicks_only(&[call(json!([{"kind": "scroll", "dy": -3}]))]));
+        assert!(!clicks_only(&[]));
+
+        for task in ["press the save button", "click the blue icon", "open the settings page"] {
+            assert!(!wants_repeats(task), "{task}");
+        }
+        for task in [
+            "click next 3 times",
+            "click the plus button twice",
+            "keep clicking next until the end",
+            "turn the volume up",
+            "go to the next page",
+            "close all tabs",
+        ] {
+            assert!(wants_repeats(task), "{task}");
+        }
+    }
 
     #[test]
     fn same_text_at_the_same_place_is_a_repeat_but_a_second_field_is_not() {

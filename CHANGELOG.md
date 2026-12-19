@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.10.0
+
+Commands about the window in front use its real controls instead of a guess from a picture.
+
+- **Controls by name.** "type alice in the name field", "put 42 in the amount field",
+  "clear the notes box", "check remember me", "turn dark mode off", "set the size to large",
+  "choose blue in the color dropdown", "pick banana from the fruit list", "click cancel" are
+  matched against the fields, check boxes, lists, drop-downs, menus and buttons Windows lists
+  for the window. A command counts only when the control it names exists; everything else
+  goes on to the older reflexes and the model as before.
+- **Several steps in one sentence.** "fill in name with Bob and city with Oslo", "open the
+  file menu and click print", "click zoom out in the view menu", "type alice in the name
+  field, then check remember me and click save" run one step at a time, each against the
+  window as it is then (a menu's items once it is open).
+- **Knows the state.** "check remember me" on a ticked box answers "Remember me is already
+  on" and leaves it alone. An option inside a closed drop-down is found by opening it.
+- **No typing onto a button.** "type alice in the name field" used to type the whole sentence
+  wherever the keyboard was; on a button the spaces pressed it four times. Text now goes to
+  the named field, and with the keyboard on a button, check box, link or tab it goes to the
+  window's one text box or is refused with the reason.
+- **Model: a click is not repeated.** The vision model asked for the same click until the
+  step limit ("press the save button" pressed Save 8 times, 14 s, then an error). The repeat
+  now ends the task: one click, 3.4 s. Tasks that ask for repeats ("click next 3 times") keep
+  them.
+- **Model: Enter only when asked.** The fast text router pressed Enter after every typed
+  value; now only for a search, a send, or when the words say so.
+- **Test gym.** `tests/e2e/e2e_gym.py` drives 45 tasks on a practice form that reports what
+  really changed. v0.9.0 passed 7 of its first 25 (typical task 6.4 s); this version passes
+  45 of 45 (typical 0.3 s, slowest 0.8 s).
+
+Known limit: with this layer off (`--no-reflex`) the vision model alone passes 15 of the 45,
+so a command that names no control ("click the red icon"), or a window that lists none (a web
+page, a game), is as unreliable as before.
+
+Watch: reading a window's controls adds 60-100 ms to commands that start like one of these
+and turn out not to be.
+
 ## 0.9.0
 
 "Open ..." works for everything on the PC, and says so only when it did.
