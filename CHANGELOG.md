@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.0
+
+- **Find a file by what is in it.** "find the doc that has invoice in it", "which file
+  mentions telnyx", "search my files for robot laser", "find the pdf that mentions warranty",
+  "find my budget spreadsheet" are answered from Windows Search (file contents and names) in
+  0.1-0.3 s. The best match is shown selected in its folder; the reply lists up to five.
+  "open the doc that has ..." opens it (documents and pictures only, never a program).
+  Nothing is uploaded.
+- **Works through the screen saver.** A command that arrives while a screen saver runs used
+  to be refused; the saver is now closed and the command carried out ("open calculator":
+  1.1 s). A locked PC is still refused, and a spend confirmation still needs you at the
+  screen. `--no-wake` brings the old refusal back.
+- **Less waiting.** Window commands go on the moment the control has caught up instead of
+  after a fixed pause: the 45 practice-form tasks went from a typical 323 ms to 240 ms
+  (slowest 1100 ms to 670 ms). Working out what a sentence means takes 0.0002-0.011 ms; the
+  rest is Windows (reading a window's controls takes about 115 ms, a click 20 ms).
+
 ## 0.10.0
 
 Commands about the window in front use its real controls instead of a guess from a picture.

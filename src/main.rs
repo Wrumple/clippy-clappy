@@ -29,6 +29,7 @@ SPEED & VISION OPTIONS:
   --no-ground          Disable automatic UIA/OCR clickable map alongside frames
   --no-reflex          Disable 0-ms local reflexes (send every command to the model)
   --no-snap            Disable Magnetic UIA Snap (~2 ms exact control centering)
+  --no-wake            Refuse tasks while a screen saver runs (default: close it and carry on)
   --zoom-refine        Always run 2x native-res Zoom-In Crop on non-UIA clicks (auto on retries)
   --no-zoom-refine     Disable 2x native-res Zoom-In Crop refinement
   --no-auto-server     Do not auto-launch local Vulkan llama-server
@@ -160,6 +161,11 @@ fn main() -> ExitCode {
             }
             "--no-snap" => {
                 cfg.magnetic_snap = false;
+                Ok(())
+            }
+            "--no-wake" => {
+                clippy_clappy::capture::WAKE_SCREEN_SAVER
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             "--zoom-refine" => {

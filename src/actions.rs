@@ -1,7 +1,7 @@
 //! Ultra-fast batched micro-action executor with per-step Raw Input takeover checks, privacy
 //! firewall, spend/destructive confirmation gate, and pixel-exact `click_text`.
 
-use crate::capture::{Rect, is_fullscreen_game, is_session_locked};
+use crate::capture::{Rect, ensure_desktop_ready, is_fullscreen_game};
 use crate::config::Speed;
 use crate::gate;
 use crate::ground;
@@ -990,11 +990,11 @@ pub fn run_batch(
                 log,
             };
         }
-        if is_session_locked() {
+        if let Err(why) = ensure_desktop_ready() {
             return BatchOutcome {
                 completed,
                 total: actions.len(),
-                stopped: Some("refused: session is locked or screen saver is active".into()),
+                stopped: Some(format!("refused: {why}")),
                 log,
             };
         }

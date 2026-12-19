@@ -7,6 +7,7 @@ Insanely fast, model-agnostic, local-first desktop copilot written in pure Rust 
 - **0-ms local reflexes:** handles single-step commands (open apps/folders, URLs, web search, scroll, window snap, zoom, shortcuts, focus) in **15-31 ms** with zero model call.
 - **Opens anything installed:** "open kicad", "open up the calculator", "open my downloads folder", "open bluetooth settings" resolve against the Start menu's own app list, come to the front, and report "not installed" instead of pretending. "open notepad and type hello" and "open youtube and search for lofi" run without the model.
 - **Works the window's own controls by name:** "type alice in the name field", "check remember me", "set color to green", "open the file menu and click print", "fill in name with Bob and city with Oslo" are settled against the controls Windows lists for the window in front (fields, check boxes, lists, drop-downs, menus, buttons) in 0.1-0.8 s, step by step, with no model. Anything that names no control falls through to the tiers below.
+- **Finds files by what is in them:** "find the doc that has invoice in it", "which file mentions telnyx", "find my budget spreadsheet" are answered from Windows Search in 0.1-0.3 s and shown in their folder; "open the doc that has ..." opens the best match.
 - **Native MRPO GUI-Owl-1.5 harness:** automatically speaks `GUI-Owl-1.5`'s compact RL-trained `<tools>computer_use</tools>` grammar with append-only KV-cache prefix reuse (`cache_prompt: true`), `temperature: 0.0`, `stop: ["</tool_call>"]`, 28-px Qwen3-VL ViT patch alignment (`784x476`), and a 2-frame sliding visual window.
 - **Managed Vulkan `llama-server` auto-start:** detects `%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe` + local GGUF + `mmproj` and launches silently (`CREATE_NO_WINDOW`) with full Vulkan GPU offload (`-ngl 99 -fa on -ub 512 -ctk f16 -ctv f16 -cram 2048 --mmproj-offload --image-max-tokens 768 --no-ui`).
 - **Pre-launch app/URL prefix:** multi-step prompts like `"Open Settings and check Windows Update"` launch the app and run `wait_for` in ~150 ms before Turn 1, skipping 2-3 model round trips.
@@ -28,7 +29,7 @@ Insanely fast, model-agnostic, local-first desktop copilot written in pure Rust 
 - **Local privacy blackout:** masks password managers, Windows Credential UI, vault apps, and `--private` processes to solid black before downscaling or encoding, refuses input into them, and never records private tasks to playbooks.
 - **Zero-hook Raw Input takeover:** physical mouse move (>14 px), click, or keypress pauses immediately without low-level hooks that lag games; double-Esc kills the session.
 - **High-stakes confirmation gate:** native Windows confirmation dialog before clicking payment, purchase, transfer, or destructive delete controls (with look-alike Cyrillic/Greek folding).
-- **Game-safe:** automatically stows the overlay and refuses input when a fullscreen game or locked screen is active.
+- **Game-safe:** automatically stows the overlay and refuses input when a fullscreen game or locked screen is active. A screen saver is closed and the task carried out (`--no-wake` refuses instead).
 
 ## Quick start
 
@@ -57,7 +58,7 @@ cargo build --release
 ```powershell
 cargo test                          # unit tests
 python tests\e2e\e2e_open.py        # 51 real "open ..." commands: the window must appear, in front
-python tests\e2e\e2e_tasks.py       # typing, hotkeys, search, chat, screen question, multi-step
+python tests\e2e\e2e_tasks.py       # typing, hotkeys, search, file search, screen saver, chat, multi-step
 python tests\e2e\e2e_tasks.py --only type --repeat 10   # hunt a flaky scenario
 python tests\e2e\e2e_gym.py         # 45 form tasks: fields, check boxes, lists, drop-downs, menus
 python tests\e2e\e2e_gym.py --no-reflex   # the same tasks with the vision model alone

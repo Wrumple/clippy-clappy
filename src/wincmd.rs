@@ -737,6 +737,21 @@ pub fn next_step(text: &str, prev: Option<Verb>, ui: &dyn Ui) -> Option<(Step, V
     fieldless(p, prev, ui)
 }
 
+/// Wait for `ready`, asking every `every_ms`, for at most `max_ms`: a step goes on the moment
+/// the window has caught up, instead of after a fixed pause sized for the slowest app.
+fn wait_until(max_ms: u64, every_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_millis(max_ms);
+    loop {
+        if ready() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(every_ms));
+    }
+}
+
 /// What a step needs to act on the desktop.
 pub struct Exec<'a> {
     pub monitor: Rect,
@@ -774,15 +789,11 @@ impl Exec<'_> {
             // Listed but not shown: a row scrolled out of its list, or an item of a menu
             // that is still opening.
             c.scroll_into_view();
-            let end = Instant::now() + Duration::from_millis(1_000);
-            loop {
-                std::thread::sleep(Duration::from_millis(100));
+            wait_until(1_000, 20, || {
                 c.refresh();
                 c.visible = c.visible || c.is_under_its_center();
-                if c.visible || Instant::now() >= end {
-                    break;
-                }
-            }
+                c.visible
+            });
         }
         if !c.visible {
             return Err(Fail::Missing(format!("{:?} is not on screen", c.name)));
@@ -801,10 +812,9 @@ impl Exec<'_> {
             return Ok(());
         }
         self.click(c)?;
-        std::thread::sleep(Duration::from_millis(80));
-        if !self.dry_run && !c.has_focus() {
+        if !self.dry_run && !wait_until(120, 5, || c.has_focus()) {
             c.focus();
-            std::thread::sleep(Duration::from_millis(60));
+            wait_until(80, 5, || c.has_focus());
         }
         Ok(())
     }
@@ -907,12 +917,14 @@ pub fn run_step(step: &Step, snap: &Snapshot, x: &mut Exec<'_>) -> Result<String
                 return Ok(format!("{} is already {state}", c.name));
             }
             x.click(c)?;
-            std::thread::sleep(Duration::from_millis(150));
+            if !x.dry_run && before.is_some() {
+                wait_until(200, 5, || c.checked() != before);
+            }
             let mut now = c.checked();
             if !x.dry_run && now.is_some() && now == before {
                 // The click missed the box (a wide row): flip it directly.
                 c.toggle();
-                std::thread::sleep(Duration::from_millis(100));
+                wait_until(150, 5, || c.checked() != before);
                 now = c.checked();
                 if now == before {
                     return Err(Fail::Missing(format!("{} did not change", c.name)));
@@ -970,6 +982,7 @@ pub fn run(text: &str, x: &mut Exec<'_>) -> Outcome {
     while let Some(text) = out.rest.clone() {
         // After a step the next control may still be on its way (a menu opening).
         let end = Instant::now() + Duration::from_millis(if prev.is_some() { 1_200 } else { 0 });
+        let t_read = Instant::now();
         let found = loop {
             let Some(snap) = controls::snapshot(x.extra_private) else { break None };
             if let Some(hit) = next_step(&text, prev, &snap) {
@@ -978,10 +991,18 @@ pub fn run(text: &str, x: &mut Exec<'_>) -> Outcome {
             if Instant::now() >= end {
                 break None;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(30));
         };
         let Some((snap, (step, verb, tail))) = found else { break };
-        match run_step(&step, &snap, x) {
+        let read_ms = t_read.elapsed().as_millis();
+        let t_step = Instant::now();
+        let ran = run_step(&step, &snap, x);
+        eprintln!(
+            "[window] {} controls read+matched in {read_ms} ms, step in {} ms",
+            snap.controls.len(),
+            t_step.elapsed().as_millis()
+        );
+        match ran {
             Ok(line) => {
                 out.done.push(line);
                 prev = Some(verb);
@@ -993,7 +1014,9 @@ pub fn run(text: &str, x: &mut Exec<'_>) -> Outcome {
             }
         }
         if out.rest.is_some() {
-            std::thread::sleep(Duration::from_millis(150));
+            // Long enough for the click to be taken; what the next step needs is waited for
+            // by name above.
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
     out
@@ -1054,10 +1077,11 @@ fn choose(item: &str, from: Option<&str>, snap: &Snapshot, x: &mut Exec<'_>) -> 
     let rows_before = rows(snap);
     for combo in combos {
         x.click(combo)?;
-        let end = Instant::now() + Duration::from_millis(1_200);
+        let opened = Instant::now();
+        let end = opened + Duration::from_millis(1_200);
         let mut tried_expand = false;
         loop {
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(30));
             if let Some(open) = controls::snapshot(x.extra_private) {
                 if let Some(picked) = pick_option(item, None, &open, x)? {
                     return Ok(said(&picked, Some(combo)));
@@ -1067,7 +1091,7 @@ fn choose(item: &str, from: Option<&str>, snap: &Snapshot, x: &mut Exec<'_>) -> 
                     break;
                 }
             }
-            if !tried_expand && !x.dry_run {
+            if !tried_expand && !x.dry_run && opened.elapsed() >= Duration::from_millis(250) {
                 tried_expand = true;
                 combo.expand();
             }
@@ -1163,6 +1187,43 @@ mod tests {
 
     fn enter() -> Step {
         Step::Batch { actions: vec![Action::Keys { combo: "enter".into() }], summary: "Pressed enter".into() }
+    }
+
+    /// `cargo test --release --lib decision_cost -- --ignored --nocapture`: how long it takes
+    /// to decide what a sentence means, without touching the desktop.
+    #[test]
+    #[ignore]
+    fn decision_cost() {
+        let ui = form();
+        let prompts = [
+            "type alice in the name field",
+            "check remember me",
+            "open the file menu and click print",
+            "scroll down",
+            "open notepad",
+            "find the doc that has invoice in it",
+        ];
+        for p in prompts {
+            let _ = (next_step(p, None, &ui), reflex::plan(p), crate::files::parse(p));
+        }
+        for p in prompts {
+            let n = 2_000u32;
+            let t = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(next_step(std::hint::black_box(p), None, &ui));
+            }
+            let window = t.elapsed() / n;
+            let t = Instant::now();
+            for _ in 0..n {
+                let _ = std::hint::black_box(reflex::plan(std::hint::black_box(p)));
+            }
+            let plan = t.elapsed() / n;
+            let t = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(crate::files::parse(std::hint::black_box(p)));
+            }
+            println!("{p:42} window {window:>9.1?}  reflex {plan:>9.1?}  files {:>9.1?}", t.elapsed() / n);
+        }
     }
 
     #[test]

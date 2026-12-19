@@ -219,7 +219,7 @@ def main():
             tiers = [e.get("tier", "") for e in evs if e.get("ev") in ("action", "reply")]
             wrong = check(state)
             ok = not wrong
-            results.append({"prompt": prompt, "ok": ok, "tier": tier, "s": round(took, 1),
+            results.append({"prompt": prompt, "ok": ok, "tier": tier, "s": round(took, 3),
                             "said": said, "err": err, "wrong": wrong})
             note = wrong or said or err
             print(f"{'PASS' if ok else 'FAIL'}  {prompt!r:50} {tier or '-':11} {took:5.1f}s  "
@@ -242,6 +242,10 @@ def main():
         t[1] += 1
     print(f"\n{passed}/{len(results)} passed   " +
           "  ".join(f"{k}: {v[0]}/{v[1]}" for k, v in sorted(by_tier.items())))
+    if results:
+        times = sorted(r["s"] for r in results)
+        print(f"time per task: median {times[len(times) // 2] * 1000:.0f} ms, "
+              f"fastest {times[0] * 1000:.0f} ms, slowest {times[-1] * 1000:.0f} ms")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(results, f, indent=1)

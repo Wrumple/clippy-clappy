@@ -8,6 +8,7 @@ pub mod composer;
 pub mod config;
 pub mod controls;
 pub mod engine;
+pub mod files;
 pub mod gate;
 pub mod ground;
 pub mod local_server;

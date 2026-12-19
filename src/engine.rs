@@ -138,6 +138,21 @@ pub fn start_local_server_detached() -> Result<(), String> {
 /// Main entrypoint: runs 0-ms reflexes immediately, otherwise boots/connects the local Vulkan or
 /// cloud vision model and runs the hybrid Magnetic-Snap + Zoom-Refine control loop.
 pub fn run(mut cfg: RunConfig) -> Result<(), String> {
+    if cfg.once
+        && cfg.use_reflexes
+        && let Some(prompt) = &cfg.initial_prompt
+        && let Some(res) = answer_file_search(prompt, cfg.dry_run)
+    {
+        let (shown, said, ms) = res?;
+        println!("[files {ms}ms] {shown}");
+        if cfg.speak_replies {
+            let sp = Speaker::start();
+            sp.handle().speak(&said);
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        return Ok(());
+    }
+
     // `--once` commands about the window's own controls finish here, before any model boots.
     if cfg.once
         && cfg.use_reflexes
@@ -673,6 +688,35 @@ pub fn execute_task_events(
     on_event: &mut dyn FnMut(TaskEvent),
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
+
+    // "find the doc that has X in it": answered from Windows Search, no model, no screen.
+    if cfg.use_reflexes
+        && let Some(res) = answer_file_search(prompt, cfg.dry_run)
+    {
+        ov.set_status(StatusMode::Listening, session.label());
+        return match res {
+            Ok((shown, said, ms)) => {
+                ov.set_caption(&said);
+                if echo_stdout {
+                    println!("[files {ms}ms] {shown}");
+                }
+                if let Some(sp) = speaker {
+                    sp.speak(&said);
+                }
+                on_event(TaskEvent::Reply {
+                    text: shown,
+                    ms,
+                    tier: "files",
+                });
+                Ok(())
+            }
+            Err(why) => {
+                ov.set_caption(&why);
+                on_event(TaskEvent::Blocked(why.clone()));
+                Err(why)
+            }
+        };
+    }
 
     // 0. Conversational & Active-Agent Inspection Fast-Paths
     match reflex::classify_intent(prompt) {
@@ -1646,6 +1690,40 @@ fn once_only_summary(calls: &[crate::tools::ToolCall]) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Answer a request for a file by its contents or name: (what to show, what to say, ms).
+/// `None` when the prompt is not such a request. The best match is shown selected in its
+/// folder, or opened when the request said "open" and it is a document.
+fn answer_file_search(prompt: &str, dry_run: bool) -> Option<Result<(String, String, u128), String>> {
+    let ask = crate::files::parse(prompt)?;
+    // An installed app of that name wins: "open sticky notes" is the app, not a note.
+    if ask.open && ask.name_only && matches!(reflex::plan(prompt), Ok(Some(_))) {
+        return None;
+    }
+    let t0 = Instant::now();
+    let found = match crate::files::search(&ask, 5) {
+        Ok(f) => f,
+        Err(why) => return Some(Err(why)),
+    };
+    let (mut shown, mut said) = crate::files::describe(&ask, &found);
+    if let Some(top) = found.first()
+        && !dry_run
+        && crate::capture::ensure_desktop_ready().is_ok()
+    {
+        if ask.open && crate::files::opens_safely(&top.path) {
+            match crate::apps::shell_open(&top.path) {
+                Ok(()) => {
+                    said = format!("Opened {}", top.name());
+                    shown = format!("Opened {}\n{shown}", top.name());
+                }
+                Err(why) => return Some(Err(why)),
+            }
+        } else if let Err(why) = crate::files::reveal(&top.path) {
+            return Some(Err(why));
+        }
+    }
+    Some(Ok((shown, said, t0.elapsed().as_millis())))
 }
 
 /// A model turn made of nothing but single left clicks.

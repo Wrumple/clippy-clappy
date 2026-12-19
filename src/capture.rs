@@ -203,20 +203,20 @@ pub fn is_fullscreen_game() -> bool {
     }
 }
 
-pub fn is_session_locked() -> bool {
-    let mut saver = BOOL(0);
+fn system_flag(what: windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_ACTION) -> bool {
+    let mut on = BOOL(0);
     unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETSCREENSAVERRUNNING,
-            0,
-            Some((&mut saver as *mut BOOL).cast()),
-            Default::default(),
-        );
+        let _ = SystemParametersInfoW(what, 0, Some((&mut on as *mut BOOL).cast()), Default::default());
     }
-    if saver.as_bool() {
-        return true;
-    }
-    // Check if the input desktop is switchable (false on Winlogon / lock screen).
+    on.as_bool()
+}
+
+fn screen_saver_running() -> bool {
+    system_flag(SPI_GETSCREENSAVERRUNNING)
+}
+
+/// False on the lock screen (Winlogon desktop): nothing typed or clicked arrives there.
+fn input_desktop_open() -> bool {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_ACCESS_FLAGS, OpenInputDesktop,
     };
@@ -224,11 +224,75 @@ pub fn is_session_locked() -> bool {
         match OpenInputDesktop(Default::default(), false, DESKTOP_ACCESS_FLAGS(0x0001)) {
             Ok(h) => {
                 let _ = CloseDesktop(h);
-                false
+                true
             }
-            Err(_) => true,
+            Err(_) => false,
         }
     }
+}
+
+pub fn is_session_locked() -> bool {
+    screen_saver_running() || !input_desktop_open()
+}
+
+/// `--no-wake` clears this: a running screen saver then refuses the task as it used to.
+pub static WAKE_SCREEN_SAVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Close a running screen saver the way Windows documents it: WM_CLOSE to its window, on its
+/// own desktop or (a saver without a password) in front on the normal one.
+fn close_screen_saver() {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, OpenDesktopW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, PostMessageW, WM_CLOSE,
+    };
+    unsafe extern "system" fn close(h: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        BOOL(1)
+    }
+    unsafe {
+        // DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
+        if let Ok(desk) = OpenDesktopW(windows::core::w!("Screen-saver"), DESKTOP_CONTROL_FLAGS(0), false, 0x0001 | 0x0080) {
+            let _ = EnumDesktopWindows(Some(desk), Some(close), LPARAM(0));
+            let _ = CloseDesktop(desk);
+        }
+        let fg = GetForegroundWindow();
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(fg, &mut class) as usize;
+        if String::from_utf16_lossy(&class[..n]) == "WindowsScreenSaverClass" {
+            let _ = PostMessageW(Some(fg), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Get the desktop ready for a task. A running screen saver is closed (it hides the screen
+/// and would swallow the first click); a locked PC is refused, since no input reaches it.
+pub fn ensure_desktop_ready() -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if screen_saver_running() {
+        if !WAKE_SCREEN_SAVER.load(Ordering::Relaxed) {
+            return Err("screen saver is active".into());
+        }
+        // A saver that asks for the password on resume only leads to the lock screen.
+        if system_flag(windows::Win32::UI::WindowsAndMessaging::SPI_GETSCREENSAVESECURE) {
+            return Err("the PC is locked".into());
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while screen_saver_running() {
+            close_screen_saver();
+            if std::time::Instant::now() >= end {
+                return Err("the screen saver did not close".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // The desktop repaints and the window that was in front takes the keyboard back.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if input_desktop_open() { Ok(()) } else { Err("the PC is locked".into()) }
 }
 
 pub fn fit(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
@@ -731,9 +795,7 @@ impl ScreenStream {
     }
 
     pub fn next_frame(&mut self, force: bool) -> Result<FramePoll, String> {
-        if is_session_locked() {
-            return Err("session is locked or screen saver is active".into());
-        }
+        ensure_desktop_ready()?;
         let mut img = if let Some(wgc) = self.wgc.as_mut() {
             let wait = if force && self.last_thumb.is_none() {
                 Duration::from_millis(80)

@@ -210,7 +210,69 @@ def s_not_installed_multistep(rpc):
     return "not installed" in err and took < 5, f"{took:.1f}s {err or said}"
 
 
+def saver_running():
+    import ctypes
+    on = ctypes.c_int(0)
+    user32.SystemParametersInfoW(0x0072, 0, ctypes.byref(on), 0)  # SPI_GETSCREENSAVERRUNNING
+    return bool(on.value)
+
+
+def s_screen_saver(rpc):
+    """A command sent while the screen saver runs closes the saver and is carried out."""
+    user32.PostMessageW(user32.GetDesktopWindow(), 0x0112, 0xF140, 0)  # WM_SYSCOMMAND, SC_SCREENSAVE
+    end = time.time() + 6
+    while time.time() < end and not saver_running():
+        time.sleep(0.1)
+    if not saver_running():
+        return True, "skipped: no screen saver started on this PC"
+    time.sleep(1.0)
+    before = h.window_snapshot()
+    t0 = time.time()
+    tier, said, err, _ = send(rpc, "open calculator")
+    hits, fresh = h.new_matching(before, r"calculator", 8)
+    took = time.time() - t0
+    still = saver_running()
+    for hw in hits:
+        if hw in fresh:
+            close(hw)
+    h.hold_desktop_awake()
+    ok = bool(hits) and not still
+    return ok, f"{took:.1f}s {said or err or 'no calculator window'}" + (" (saver still running)" if still else "")
+
+
+def s_find_file(rpc):
+    """'find the doc that has X in it' names the file and shows it in its folder."""
+    import os
+    docs = os.path.join(os.environ["USERPROFILE"], "Documents")
+    name = "clippy e2e search note.txt"
+    path = os.path.join(docs, name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("Clippy test note. The secret phrase is zebraquartz lighthouse seven.\n")
+    try:
+        said, took = "", 0.0
+        end = time.time() + 30  # Windows Search indexes a new file within a few seconds
+        while time.time() < end:
+            before = h.window_snapshot()
+            t0 = time.time()
+            tier, said, err, _ = send(rpc, "find the doc that has zebraquartz in it")
+            took = time.time() - t0
+            if name in (said or ""):
+                break
+            time.sleep(2)
+        hits, fresh = h.new_matching(before, r"Documents", 6)
+        for hw in hits:
+            if hw in fresh:
+                close(hw)
+        tier2, said2, err2, _ = send(rpc, "find the doc that has qqzzxxnothing in it")
+        ok = name in (said or "") and tier == "files" and bool(hits) and "No file" in (said2 or "")
+        return ok, f"{took:.2f}s tier={tier} folder shown={bool(hits)} said={(said or err)[:50]!r} / {(said2 or err2)[:30]!r}"
+    finally:
+        os.remove(path)
+
+
 SCENARIOS = [
+    ("works with the screen saver on", s_screen_saver),
+    ("find a file by what is in it", s_find_file),
     ("type into the opened window", s_type),
     ("window keys (maximize, close window)", s_window_keys),
     ("search youtube", s_search),
