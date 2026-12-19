@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod agent_inspect;
+pub mod apps;
 pub mod capture;
 pub mod composer;
 pub mod config;

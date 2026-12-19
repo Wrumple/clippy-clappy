@@ -11,12 +11,9 @@ use serde_json::Value;
 use std::time::Duration;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, IsIconic, SM_SWAPBUTTON, SW_RESTORE,
-    SW_SHOWNORMAL, SetCursorPos, SetForegroundWindow, ShowWindow,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, SM_SWAPBUTTON, SetCursorPos,
 };
-use windows::core::PCWSTR;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -70,6 +67,16 @@ pub enum Action {
     },
     OpenApp {
         target: String,
+    },
+    /// Start an installed app the user named themselves. Only the reflex planner builds this
+    /// (from the user's own words): a model cannot ask for it, its `open_app` stays gated.
+    LaunchApp {
+        name: String,
+        id: String,
+    },
+    /// Wait until the window of the launch just before this is in front and ready for keys.
+    WaitOpened {
+        timeout_ms: u64,
     },
 }
 
@@ -276,6 +283,10 @@ pub struct BatchOutcome {
     pub log: Vec<String>,
 }
 
+/// How long an injected key or mouse button stays down. Zero (press and release in the same
+/// `SendInput` batch) is ignored by many modern apps; 2 ms is already enough for them.
+const KEY_HOLD: Duration = Duration::from_millis(12);
+
 const EXTENDED: &[u16] = &[
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0x6F, 0x90,
 ];
@@ -440,7 +451,12 @@ fn do_click(x: i32, y: i32, button: &str, count: u32, speed: Speed, takeover: &T
         if takeover.is_killed() || takeover.is_paused() {
             return Err("paused by user takeover".into());
         }
-        send_inputs(&[mouse_in(down, 0), mouse_in(up, 0)])?;
+        send_inputs(&[mouse_in(down, 0)])?;
+        {
+            // Released on every path out of the hold, like a drag.
+            let _release = MouseUpGuard(up);
+            std::thread::sleep(KEY_HOLD);
+        }
         if i + 1 < n {
             std::thread::sleep(Duration::from_millis(35));
         }
@@ -448,9 +464,69 @@ fn do_click(x: i32, y: i32, button: &str, count: u32, speed: Speed, takeover: &T
     Ok(())
 }
 
-/// Type text cleanly in character-aligned chunks (never splitting a SHIFT+key sequence),
-/// checking takeover and foreground privacy before every chunk.
+/// Type text into whatever has the keyboard. Enter and Tab are real key presses; the text
+/// between them goes in whole where the focused control can take it (see [`type_run`]).
 fn do_type(
+    text: &str,
+    takeover: &TakeoverHandle,
+    priv_guard: &mut PrivacyGuard,
+) -> Result<(), String> {
+    let mut run = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\r' => {}
+            '\n' | '\t' => {
+                type_run(&run, takeover, priv_guard)?;
+                run.clear();
+                if takeover.is_killed() || takeover.is_paused() {
+                    return Err("paused by user takeover".into());
+                }
+                priv_guard.check_foreground()?;
+                // Enter and Tab act on the app (submit, next field): they need a real hold,
+                // an instant press is dropped by modern apps the same way Alt+F4 is.
+                let vk = if ch == '\n' { VK_RETURN } else { VK_TAB };
+                let pressed = send_inputs(&[key_in(vk, false)]);
+                std::thread::sleep(KEY_HOLD);
+                let released = send_inputs(&[key_in(vk, true)]);
+                pressed.and(released)?;
+            }
+            c => run.push(c),
+        }
+    }
+    type_run(&run, takeover, priv_guard)
+}
+
+/// One stretch of text without Enter or Tab.
+///
+/// Injected keystrokes are not safe in every app: Notepad spell-checks each finished word and
+/// throws away the keys that arrive meanwhile ("Hello from Clippy 123" came out as
+/// "Hello ippy 123" about one time in five, at any typing speed). A classic edit control
+/// takes the whole text in one message instead, which cannot lose a letter. Everything else
+/// (browsers, terminals, modern text boxes) still gets keystrokes.
+fn type_run(
+    text: &str,
+    takeover: &TakeoverHandle,
+    priv_guard: &mut PrivacyGuard,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if takeover.is_killed() || takeover.is_paused() {
+        return Err("paused by user takeover".into());
+    }
+    priv_guard.check_foreground()?;
+    if let Some(edit) = ground::focused_edit_control()
+        && ground::insert_text_in_edit(edit, text)
+    {
+        std::thread::sleep(Duration::from_millis(4));
+        return Ok(());
+    }
+    key_in_text(text, takeover, priv_guard)
+}
+
+/// Send text as keystrokes in character-aligned chunks (never splitting a SHIFT+key sequence),
+/// checking takeover and foreground privacy before every chunk.
+fn key_in_text(
     text: &str,
     takeover: &TakeoverHandle,
     priv_guard: &mut PrivacyGuard,
@@ -479,15 +555,6 @@ fn do_type(
     for ch in text.chars() {
         let mut evs: Vec<INPUT> = Vec::with_capacity(4);
         match ch {
-            '\n' => {
-                evs.push(key_in(VK_RETURN, false));
-                evs.push(key_in(VK_RETURN, true));
-            }
-            '\r' => continue,
-            '\t' => {
-                evs.push(key_in(VK_TAB, false));
-                evs.push(key_in(VK_TAB, true));
-            }
             c if c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E => {
                 let scanned = unsafe { VkKeyScanW(c as u16) };
                 let shift_state = (scanned >> 8) & 0xFF;
@@ -530,30 +597,322 @@ impl Drop for MouseUpGuard {
     }
 }
 
-fn shell_open_url_or_uri(target: &str) -> Result<(), String> {
-    if target.contains('\0') {
-        return Err("target contains NUL byte".into());
+/// What was on screen just before a launch, so the window it produces can be told apart.
+struct OpenWatch {
+    before: std::collections::HashMap<isize, String>,
+    /// Title / process text of the app, to find its window when it was already running.
+    hint: Option<String>,
+    web: bool,
+    extra_private: Vec<String>,
+}
+
+static PENDING_RAISES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Counts windows brought to the front after a launch (`Action::WaitOpened` waits on it).
+static RAISE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Launches of the last 3 s whose window has not shown yet.
+static OPENING_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// When a window was last brought to the front, in ms on [`clock_ms`] (0 = never).
+static LAST_RAISE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bumped each time text or keys are about to be sent (see [`settle_after_open`]).
+static INPUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Keys sent to a window that is still opening are lost (its first characters went missing
+/// when "type ..." came right after "open notepad"). Before typing or pressing keys: let a
+/// launch that is under way show its window, and give a just-shown window a moment to take
+/// the keyboard.
+fn settle_after_open(takeover: &TakeoverHandle) {
+    use std::sync::atomic::Ordering;
+    const FOCUS_SETTLE_MS: u64 = 400;
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while OPENING_NOW.load(Ordering::Acquire) > 0
+        && std::time::Instant::now() < end
+        && !takeover.is_killed()
+        && !takeover.is_paused()
+    {
+        std::thread::sleep(Duration::from_millis(30));
     }
-    // Dispatch ShellExecuteW off-thread so DDE / browser handoff never stalls <5 ms reflexes.
-    let owned = target.to_string();
-    std::thread::Builder::new()
-        .name("clappy-open".into())
-        .spawn(move || {
-            let op: Vec<u16> = "open\0".encode_utf16().collect();
-            let file: Vec<u16> = format!("{owned}\0").encode_utf16().collect();
-            unsafe {
-                let _ = ShellExecuteW(
-                    None,
-                    PCWSTR(op.as_ptr()),
-                    PCWSTR(file.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
+    let last = LAST_RAISE_MS.load(Ordering::Acquire);
+    if last != 0 {
+        let since = clock_ms().saturating_sub(last);
+        if since < FOCUS_SETTLE_MS {
+            std::thread::sleep(Duration::from_millis(FOCUS_SETTLE_MS - since));
+        }
+    }
+    // From here the keyboard belongs to the window in front: a raise watcher that has shown
+    // its window stops, so it cannot move the focus in the middle of the text.
+    INPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+const BROWSER_PROCESSES: &[&str] = &[
+    "msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe",
+    "zen.exe", "librewolf.exe",
+];
+
+impl OpenWatch {
+    fn start(hint: Option<String>, web: bool, extra_private: &[String]) -> Self {
+        let before = ground::list_all_windows(extra_private)
+            .into_iter()
+            .map(|w| (w.hwnd, w.title))
+            .collect();
+        Self {
+            before,
+            hint: hint.map(|h| h.to_ascii_lowercase()).filter(|h| h.len() >= 3),
+            web,
+            extra_private: extra_private.to_vec(),
+        }
+    }
+
+    /// Bring what the launch opens to the front, off-thread: the reply stays instant and a
+    /// slow cold start is still raised when its window finally shows.
+    ///
+    /// A launch asked for by voice, by Siege Vault or by the model comes from a process that
+    /// does not own the foreground, so Windows opens the new window *behind* the current one
+    /// and only flashes its taskbar button: to the user that reads as "it did not open".
+    fn raise_when_opened(self) {
+        use std::sync::atomic::Ordering;
+        PENDING_RAISES.fetch_add(1, Ordering::AcqRel);
+        OPENING_NOW.fetch_add(1, Ordering::AcqRel);
+        /// Keeps both counters right on every way out of the thread (or a failed spawn).
+        struct Done {
+            opening: bool,
+        }
+        impl Done {
+            fn shown(&mut self) {
+                if std::mem::take(&mut self.opening) {
+                    OPENING_NOW.fetch_sub(1, Ordering::AcqRel);
+                }
             }
-        })
-        .map_err(|e| format!("spawn open thread: {e}"))?;
+        }
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.shown();
+                PENDING_RAISES.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let done = Done { opening: true };
+        let spawned = std::thread::Builder::new().name("clappy-raise".into()).spawn(move || {
+            let mut done = done;
+            let own_pid = std::process::id();
+            let started = std::time::Instant::now();
+            let mut raised: Vec<isize> = Vec::new();
+            let mut raised_pid: Option<u32> = None;
+            let mut first_raise: Option<std::time::Instant> = None;
+            let mut tried_existing = false;
+            let epoch = INPUT_EPOCH.load(Ordering::Acquire);
+            loop {
+                let age = started.elapsed();
+                // Typing has started in the window this launch showed: raising a late popup
+                // or second window of the app now would swallow letters ("Hello ippy 123").
+                if first_raise.is_some() && INPUT_EPOCH.load(Ordering::Acquire) != epoch {
+                    break;
+                }
+                if age > Duration::from_secs(3) {
+                    // Slow starter: stop holding back the user's next keys for it.
+                    done.shown();
+                }
+                // A splash screen is followed by the real window: keep watching a little.
+                if age > Duration::from_secs(12)
+                    || first_raise.is_some_and(|t| t.elapsed() > Duration::from_millis(1_200))
+                {
+                    break;
+                }
+                let wins = ground::list_windows(&self.extra_private);
+                let hinted = |w: &ground::WinInfo| {
+                    self.hint.as_deref().is_some_and(|h| {
+                        w.title.to_ascii_lowercase().contains(h)
+                            || w.process.to_ascii_lowercase().contains(h)
+                    })
+                };
+                let is_browser = |w: &ground::WinInfo| {
+                    BROWSER_PROCESSES.contains(&w.process.to_ascii_lowercase().as_str())
+                };
+                let fresh: Vec<&ground::WinInfo> = wins
+                    .iter()
+                    .filter(|w| w.pid != own_pid && !raised.contains(&w.hwnd))
+                    .filter(|w| match self.before.get(&w.hwnd) {
+                        None => !self.web || is_browser(w),
+                        // A browser that was already open shows the page in a new tab: same
+                        // window, new title.
+                        Some(old) => self.web && is_browser(w) && *old != w.title,
+                    })
+                    .filter(|w| raised_pid.is_none_or(|p| p == w.pid))
+                    .collect();
+                let pick = fresh.iter().find(|w| hinted(w)).or(fresh.first()).copied();
+                if let Some(w) = pick {
+                    ground::bring_to_front(w.h());
+                    raised.push(w.hwnd);
+                    raised_pid = Some(w.pid);
+                    first_raise.get_or_insert_with(std::time::Instant::now);
+                    LAST_RAISE_MS.store(clock_ms(), Ordering::Release);
+                    RAISE_COUNT.fetch_add(1, Ordering::AcqRel);
+                    done.shown();
+                } else if !tried_existing
+                    && first_raise.is_none()
+                    && age > Duration::from_millis(1_200)
+                    && self.hint.is_some()
+                {
+                    // Nothing new: the app was already running (maybe minimized). Show it.
+                    tried_existing = true;
+                    if let Some(w) = ground::list_all_windows(&self.extra_private)
+                        .iter()
+                        .find(|w| w.pid != own_pid && hinted(w))
+                    {
+                        ground::bring_to_front(w.h());
+                        first_raise.get_or_insert_with(std::time::Instant::now);
+                        LAST_RAISE_MS.store(clock_ms(), Ordering::Release);
+                        RAISE_COUNT.fetch_add(1, Ordering::AcqRel);
+                        done.shown();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(90));
+            }
+        });
+        // `done` moved into the closure: a failed spawn drops it there, keeping the count right.
+        let _ = spawned;
+    }
+}
+
+/// Let launches that are still coming to the front finish (a `--once` run would otherwise
+/// exit first and leave the new window behind the others).
+pub fn finish_pending_raises(max: Duration) {
+    let end = std::time::Instant::now() + max;
+    while PENDING_RAISES.load(std::sync::atomic::Ordering::Acquire) > 0
+        && std::time::Instant::now() < end
+    {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// Window text to look for after opening one of the built-in targets.
+fn window_hint_for_target(target: &str) -> Option<String> {
+    let t = target.to_ascii_lowercase();
+    let hint = match t.as_str() {
+        "wt.exe" => "terminal",
+        "calc.exe" => "calculator",
+        "mspaint.exe" => "paint",
+        "taskmgr.exe" => "task manager",
+        "ms-clock:" => "clock",
+        "ms-photos:" => "photos",
+        "ms-windows-store:" => "store",
+        "explorer.exe" | "ms-screenclip:" => return None,
+        _ if t.starts_with("ms-settings:") => "settings",
+        _ if t.starts_with("shell:") => return None,
+        _ => return t.strip_suffix(".exe").map(str::to_string),
+    };
+    Some(hint.to_string())
+}
+
+/// Apps a model may start without a confirmation: (what it may call them, Start menu name).
+const TRUSTED_APP_NAMES: &[(&str, &str)] = &[
+    ("chrome", "Google Chrome"),
+    ("google chrome", "Google Chrome"),
+    ("msedge", "Microsoft Edge"),
+    ("edge", "Microsoft Edge"),
+    ("microsoft edge", "Microsoft Edge"),
+    ("firefox", "Firefox"),
+    ("brave", "Brave"),
+    ("code", "Visual Studio Code"),
+    ("vscode", "Visual Studio Code"),
+    ("vs code", "Visual Studio Code"),
+    ("visual studio code", "Visual Studio Code"),
+    ("spotify", "Spotify"),
+    ("spotify:", "Spotify"),
+    ("discord", "Discord"),
+    ("discord:", "Discord"),
+    ("steam", "Steam"),
+    ("steam:", "Steam"),
+    ("obsidian", "Obsidian"),
+    ("obsidian:", "Obsidian"),
+];
+
+fn refuse_if_private(app: &crate::apps::InstalledApp, extra_private: &[String]) -> Result<(), String> {
+    if crate::privacy::is_private_process_name(&app.id, extra_private)
+        || crate::privacy::is_private_process_name(&app.name, extra_private)
+    {
+        return Err(format!("refused: {} is a private app", app.name));
+    }
     Ok(())
+}
+
+fn launch_and_raise(app: &crate::apps::InstalledApp, extra_private: &[String]) -> Result<(), String> {
+    let watch = OpenWatch::start(Some(crate::apps::window_hint(&app.name)), false, extra_private);
+    crate::apps::launch(app)?;
+    watch.raise_when_opened();
+    Ok(())
+}
+
+/// Run a model's (or the planner's) `open_app` target and report what really happened.
+fn open_target(
+    target: &str,
+    extra_private: &[String],
+    dry_run: bool,
+    takeover: &TakeoverHandle,
+    hooks: &mut dyn ActionHooks,
+) -> Result<String, String> {
+    use crate::apps::{self, Lookup};
+    let t = crate::reflex::resolve_app_alias(target.trim());
+    if crate::privacy::is_private_process_name(&t, extra_private) {
+        return Err(format!("refused: {t} is a private app"));
+    }
+    if dry_run {
+        return Ok(format!("dry-run open {t}"));
+    }
+    if crate::reflex::is_safe_http_url(&t) {
+        hooks.status(&format!("Opening {t}"));
+        let watch = OpenWatch::start(None, true, extra_private);
+        apps::shell_open(&t).map_err(|e| format!("could not open {t}: {e}"))?;
+        watch.raise_when_opened();
+        return Ok(format!("opened {t}"));
+    }
+    let low = t.to_ascii_lowercase();
+    let trusted = TRUSTED_APP_NAMES.iter().find(|(said, _)| *said == low).map(|(_, name)| *name);
+    if trusted.is_none() && crate::reflex::is_allowlisted_app_target(&t) {
+        hooks.status(&format!("Opening {t}"));
+        let watch = OpenWatch::start(window_hint_for_target(&t), false, extra_private);
+        if !t.contains(':')
+            && let Ok(child) = std::process::Command::new(&t).spawn()
+        {
+            watch.raise_when_opened();
+            return Ok(format!("opened {t} (pid {})", child.id()));
+        }
+        apps::shell_open(&t).map_err(|e| format!("could not open {t}: {e}"))?;
+        watch.raise_when_opened();
+        return Ok(format!("opened {t}"));
+    }
+    // A name, not a path ("Spotify", "KiCad"): the Start menu knows how to start it.
+    let is_path = t.contains(['\\', '/'])
+        || (t.contains(':') && trusted.is_none())
+        || [".exe", ".bat", ".cmd", ".com", ".lnk", ".msc", ".ps1"].iter().any(|e| low.ends_with(e));
+    if !is_path {
+        return match apps::find(trusted.unwrap_or(&t), if trusted.is_some() { 76 } else { apps::WEAK_MATCH }) {
+            Lookup::Found(app) => {
+                refuse_if_private(&app, extra_private)?;
+                if trusted.is_none() {
+                    // Not on the allowlist: the owner decides, as for any other launch.
+                    gate::confirm_untrusted_launch(&app.name, takeover)?;
+                }
+                hooks.status(&format!("Opening {}", app.name));
+                launch_and_raise(&app, extra_private)?;
+                Ok(format!("opened {}", app.name))
+            }
+            Lookup::Ambiguous(names) => {
+                Err(format!("\"{t}\" matches several apps: {}", names.join(", ")))
+            }
+            Lookup::None => Err(format!("{} is not installed", trusted.unwrap_or(&t))),
+        };
+    }
+    // Never execute arbitrary commands/URLs via cmd.exe; require explicit user confirmation.
+    gate::confirm_untrusted_launch(&t, takeover)?;
+    hooks.status(&format!("Opening {t}"));
+    std::process::Command::new(&t)
+        .spawn()
+        .map(|c| format!("opened {t} (pid {})", c.id()))
+        .map_err(|e| format!("open {t}: {e}"))
 }
 
 /// Returns true if `combo` is a valid non-empty key combo (`enter`, `ctrl+l`, `alt+f4`, etc.).
@@ -584,9 +943,16 @@ fn do_keys(combo: &str) -> Result<(), String> {
         .map(|p| vk_of(p).ok_or_else(|| format!("unknown key {p:?}")))
         .collect();
     let vks = vks?;
-    let mut ins: Vec<INPUT> = vks.iter().map(|&v| key_in(VIRTUAL_KEY(v), false)).collect();
-    ins.extend(vks.iter().rev().map(|&v| key_in(VIRTUAL_KEY(v), true)));
-    send_inputs(&ins)
+    // Press, hold, release as separate injections. Sent as one instant batch the keys are
+    // down for zero time, and WinUI / XAML apps (Notepad, Settings, Terminal) then ignore
+    // system combos: "close window" (Alt+F4) reported success and closed nothing.
+    let downs: Vec<INPUT> = vks.iter().map(|&v| key_in(VIRTUAL_KEY(v), false)).collect();
+    let ups: Vec<INPUT> = vks.iter().rev().map(|&v| key_in(VIRTUAL_KEY(v), true)).collect();
+    let pressed = send_inputs(&downs);
+    std::thread::sleep(KEY_HOLD);
+    // Always release, even after a blocked press: a key left down types on its own.
+    let released = send_inputs(&ups);
+    pressed.and(released)
 }
 
 pub fn run_batch(
@@ -601,6 +967,7 @@ pub fn run_batch(
     let mut completed = 0usize;
     let mut log = Vec::with_capacity(actions.len());
     let mut priv_guard = PrivacyGuard::new(extra_private.to_vec());
+    let mut raise_mark = RAISE_COUNT.load(std::sync::atomic::Ordering::Acquire);
 
     takeover.set_armed(true);
     let _disarm = DisarmGuard(takeover.clone());
@@ -811,6 +1178,16 @@ pub fn run_batch(
                 if dry_run {
                     Ok(format!("dry-run type {} chars", text.chars().count()))
                 } else {
+                    settle_after_open(takeover);
+                    // The window that just came up may be a private one.
+                    priv_guard.check_foreground()?;
+                    if let Some(menu) = ground::menu_under_focus() {
+                        // Letters sent to an open menu are commands, not text.
+                        return Err(format!(
+                            "not typed: a {menu} is open and would take the letters as shortcuts. \
+                             Press escape or click the text field first"
+                        ));
+                    }
                     do_type(text, takeover, &mut priv_guard)?;
                     Ok(format!("typed {} chars", text.chars().count()))
                 }
@@ -830,6 +1207,8 @@ pub fn run_batch(
                 if dry_run {
                     Ok(format!("dry-run keys {combo}"))
                 } else {
+                    settle_after_open(takeover);
+                    priv_guard.check_foreground()?;
                     do_keys(combo)?;
                     Ok(format!("pressed {combo}"))
                 }
@@ -867,7 +1246,7 @@ pub fn run_batch(
                 }
             }
             Action::Focus { window } => {
-                let Some(w) = ground::resolve_window(window, extra_private) else {
+                let Some(w) = ground::find_window_to_focus(window, extra_private) else {
                     return BatchOutcome {
                         completed,
                         total: actions.len(),
@@ -879,50 +1258,52 @@ pub fn run_batch(
                 if dry_run {
                     Ok(format!("dry-run focus {}", w.title))
                 } else {
-                    unsafe {
-                        if IsIconic(w.h()).as_bool() {
-                            let _ = ShowWindow(w.h(), SW_RESTORE);
-                        }
-                        let _ = SetForegroundWindow(w.h());
+                    if ground::bring_to_front(w.h()) {
+                        Ok(format!("focused {}", w.title))
+                    } else {
+                        Err(format!("Windows kept {} in the background", w.title))
                     }
-                    Ok(format!("focused {}", w.title))
                 }
             }
-            Action::OpenApp { target } => (|| -> Result<String, String> {
-                let t = crate::reflex::resolve_app_alias(target.trim());
-                if crate::privacy::is_private_process_name(&t, extra_private) {
-                    return Err(format!("refused: {t} is a private app"));
-                }
+            Action::WaitOpened { timeout_ms } => {
+                use std::sync::atomic::Ordering;
                 if dry_run {
-                    return Ok(format!("dry-run open {t}"));
-                }
-                if crate::reflex::is_safe_http_url(&t) {
-                    hooks.status(&format!("Opening {t}"));
-                    shell_open_url_or_uri(&t)?;
-                    return Ok(format!("opened {t}"));
-                }
-                if crate::reflex::is_allowlisted_app_target(&t) {
-                    hooks.status(&format!("Opening {t}"));
-                    if t.contains(':') {
-                        shell_open_url_or_uri(&t)?;
-                        return Ok(format!("opened {t}"));
+                    Ok("dry-run wait for the window".to_string())
+                } else {
+                    let end = std::time::Instant::now() + Duration::from_millis(*timeout_ms);
+                    loop {
+                        if takeover.is_killed() || takeover.is_paused() {
+                            break Err("interrupted by user takeover".to_string());
+                        }
+                        if RAISE_COUNT.load(Ordering::Acquire) != raise_mark {
+                            break Ok("window in front".to_string());
+                        }
+                        if std::time::Instant::now() >= end {
+                            break Err("the window did not open in time".to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
                     }
-                    return std::process::Command::new(&t)
-                        .spawn()
-                        .map(|c| format!("opened {t} (pid {})", c.id()))
-                        .or_else(|_| {
-                            shell_open_url_or_uri(&t)?;
-                            Ok(format!("opened {t}"))
-                        });
                 }
-                // Never execute arbitrary commands/URLs via cmd.exe; require explicit user confirmation.
-                gate::confirm_untrusted_launch(&t, takeover)?;
-                hooks.status(&format!("Opening {t}"));
-                std::process::Command::new(&t)
-                    .spawn()
-                    .map(|c| format!("opened {t} (pid {})", c.id()))
-                    .map_err(|e| format!("open {t}: {e}"))
-            })(),
+            }
+            Action::OpenApp { target } => {
+                raise_mark = RAISE_COUNT.load(std::sync::atomic::Ordering::Acquire);
+                open_target(target, extra_private, dry_run, takeover, hooks)
+            }
+            Action::LaunchApp { name, id } => {
+                raise_mark = RAISE_COUNT.load(std::sync::atomic::Ordering::Acquire);
+                let app = crate::apps::InstalledApp {
+                    name: name.clone(),
+                    id: id.clone(),
+                };
+                refuse_if_private(&app, extra_private).and_then(|()| {
+                    if dry_run {
+                        return Ok(format!("dry-run open {name}"));
+                    }
+                    hooks.status(&format!("Opening {name}"));
+                    launch_and_raise(&app, extra_private)?;
+                    Ok(format!("opened {name}"))
+                })
+            }
         };
 
         match res {

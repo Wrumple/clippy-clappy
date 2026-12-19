@@ -102,8 +102,10 @@ pub fn strip_conversational_wrappers(raw: &str) -> String {
 /// Classify whether a spoken/typed message is pure conversational chat (~300 ms text-only),
 /// a visual question about the screen (1-shot frame answer, no clicking), or a desktop action.
 pub fn classify_intent(prompt: &str) -> Intent {
-    if try_match(prompt).is_some()
-        || extract_launch_prefix(prompt).is_some()
+    // An "open ..." that resolves (or has a definite answer such as "not installed") is an
+    // action however it is phrased: "can you pull up spotify?" is not small talk.
+    if !matches!(plan(prompt), Ok(None))
+        || !matches!(extract_launch_prefix(prompt), Ok(None))
         || try_direct_click_target(prompt).is_some()
     {
         return Intent::Action;
@@ -242,36 +244,135 @@ pub fn resolve_app_alias(raw: &str) -> String {
     raw.to_string()
 }
 
+/// Parts of Windows itself: always present, so they open without looking anything up.
+/// Everything else (Chrome, Spotify, KiCad...) is found in the Start menu by [`crate::apps`].
 fn known_app_target(name: &str) -> Option<(&'static str, &'static str)> {
     match name.trim().to_ascii_lowercase().as_str() {
         "notepad" => Some(("Notepad", "notepad.exe")),
         "calculator" | "calc" => Some(("Calculator", "calc.exe")),
         "settings" | "windows settings" => Some(("Settings", "ms-settings:")),
-        "explorer" | "file explorer" | "files" => Some(("File Explorer", "explorer.exe")),
-        "downloads" | "downloads folder" => Some(("Downloads", "shell:Downloads")),
-        "desktop" | "desktop folder" => Some(("Desktop", "shell:Desktop")),
-        "documents" | "documents folder" => Some(("Documents", "shell:Personal")),
+        "explorer" | "file explorer" | "files" | "windows explorer" | "file manager" => {
+            Some(("File Explorer", "explorer.exe"))
+        }
         "terminal" | "windows terminal" | "wt" => Some(("Terminal", "wt.exe")),
         "powershell" => Some(("PowerShell", "powershell.exe")),
         "cmd" | "command prompt" => Some(("Command Prompt", "cmd.exe")),
         "task manager" | "taskmgr" => Some(("Task Manager", "taskmgr.exe")),
         "paint" | "mspaint" => Some(("Paint", "mspaint.exe")),
-        "chrome" | "google chrome" => Some(("Chrome", "chrome")),
-        "edge" | "microsoft edge" => Some(("Edge", "msedge")),
-        "firefox" => Some(("Firefox", "firefox")),
-        "brave" => Some(("Brave", "brave")),
-        "code" | "vscode" | "vs code" | "visual studio code" => Some(("VS Code", "code")),
-        "spotify" => Some(("Spotify", "spotify:")),
-        "discord" => Some(("Discord", "discord:")),
         "snipping tool" | "screenshot" => Some(("Snipping Tool", "ms-screenclip:")),
-        "store" | "microsoft store" => Some(("Microsoft Store", "ms-windows-store:")),
-        "clock" | "timer" | "alarm" => Some(("Clock", "ms-clock:")),
+        "store" | "microsoft store" | "app store" => Some(("Microsoft Store", "ms-windows-store:")),
+        "clock" | "timer" | "alarm" | "alarms" => Some(("Clock", "ms-clock:")),
         "photos" => Some(("Photos", "ms-photos:")),
-        "steam" => Some(("Steam", "steam:")),
-        "obsidian" => Some(("Obsidian", "obsidian:")),
         _ => None,
     }
 }
+
+/// The user's own folders. `explicit` = they said "folder" or "my", which settles words that
+/// are also apps ("music").
+fn known_folder(name: &str, explicit: bool) -> Option<(&'static str, &'static str)> {
+    match name {
+        "downloads" | "download" => Some(("Downloads", "shell:Downloads")),
+        "desktop" => Some(("Desktop", "shell:Desktop")),
+        "documents" | "docs" if explicit || name == "documents" => {
+            Some(("Documents", "shell:Personal"))
+        }
+        "pictures" => Some(("Pictures", "shell:My Pictures")),
+        "videos" => Some(("Videos", "shell:My Video")),
+        "music" if explicit => Some(("Music", "shell:My Music")),
+        "home" | "user" | "profile" if explicit => Some(("Home", "shell:Profile")),
+        "recycle bin" | "trash" => Some(("Recycle Bin", "shell:RecycleBinFolder")),
+        "this pc" | "computer" => Some(("This PC", "shell:MyComputerFolder")),
+        _ => None,
+    }
+}
+
+/// Pages of the Settings app people ask for by name ("open bluetooth settings").
+fn settings_page(name: &str) -> Option<(&'static str, &'static str)> {
+    let key = name
+        .strip_suffix(" settings")
+        .or_else(|| name.strip_prefix("settings for "))?
+        .trim();
+    match key {
+        "bluetooth" | "bluetooth and devices" | "devices" => Some(("Bluetooth", "ms-settings:bluetooth")),
+        "display" | "screen" | "monitor" | "brightness" => Some(("Display", "ms-settings:display")),
+        "wifi" | "wi-fi" | "wireless" => Some(("Wi-Fi", "ms-settings:network-wifi")),
+        "network" | "internet" | "network and internet" => Some(("Network", "ms-settings:network")),
+        "vpn" => Some(("VPN", "ms-settings:network-vpn")),
+        "sound" | "audio" | "volume" => Some(("Sound", "ms-settings:sound")),
+        "notification" | "notifications" => Some(("Notifications", "ms-settings:notifications")),
+        "power" | "battery" | "power and battery" => Some(("Power", "ms-settings:powersleep")),
+        "storage" | "disk" => Some(("Storage", "ms-settings:storagesense")),
+        "apps" | "app" | "installed apps" => Some(("Installed apps", "ms-settings:appsfeatures")),
+        "default apps" => Some(("Default apps", "ms-settings:defaultapps")),
+        "startup" | "startup apps" => Some(("Startup apps", "ms-settings:startupapps")),
+        "update" | "updates" | "windows update" => Some(("Windows Update", "ms-settings:windowsupdate")),
+        "personalization" | "personalisation" | "theme" | "themes" => {
+            Some(("Personalization", "ms-settings:personalization"))
+        }
+        "background" | "wallpaper" => Some(("Background", "ms-settings:personalization-background")),
+        "color" | "colors" | "colour" | "dark mode" => Some(("Colors", "ms-settings:colors")),
+        "lock screen" => Some(("Lock screen", "ms-settings:lockscreen")),
+        "taskbar" => Some(("Taskbar", "ms-settings:taskbar")),
+        "date" | "time" | "date and time" | "clock" => Some(("Date & time", "ms-settings:dateandtime")),
+        "language" | "region" | "language and region" => Some(("Language", "ms-settings:regionlanguage")),
+        "mouse" => Some(("Mouse", "ms-settings:mousetouchpad")),
+        "touchpad" => Some(("Touchpad", "ms-settings:devices-touchpad")),
+        "keyboard" | "typing" => Some(("Typing", "ms-settings:typing")),
+        "printer" | "printers" => Some(("Printers", "ms-settings:printers")),
+        "account" | "accounts" => Some(("Accounts", "ms-settings:yourinfo")),
+        "sign-in" | "sign in" | "password" => Some(("Sign-in options", "ms-settings:signinoptions")),
+        "privacy" | "security" | "privacy and security" => Some(("Privacy", "ms-settings:privacy")),
+        "camera" => Some(("Camera privacy", "ms-settings:privacy-webcam")),
+        "microphone" | "mic" => Some(("Microphone privacy", "ms-settings:privacy-microphone")),
+        "night light" => Some(("Night light", "ms-settings:nightlight")),
+        "focus" | "do not disturb" => Some(("Focus", "ms-settings:quiethours")),
+        "accessibility" => Some(("Accessibility", "ms-settings:easeofaccess")),
+        "gaming" | "game mode" => Some(("Gaming", "ms-settings:gaming-gamemode")),
+        "about" | "system" | "pc" => Some(("About", "ms-settings:about")),
+        _ => None,
+    }
+}
+
+/// Names people use for apps that the Start menu lists under a longer one, and well-known
+/// apps worth a straight "not installed" instead of a slow hunt across the screen.
+/// Returns (Start menu name to look for, name to show).
+fn well_known_app(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "chrome" | "google chrome" => ("Google Chrome", "Chrome"),
+        "edge" | "microsoft edge" => ("Microsoft Edge", "Edge"),
+        "firefox" | "mozilla firefox" => ("Firefox", "Firefox"),
+        "brave" | "brave browser" => ("Brave", "Brave"),
+        "opera" => ("Opera", "Opera"),
+        "code" | "vscode" | "vs code" | "visual studio code" => ("Visual Studio Code", "VS Code"),
+        "visual studio" => ("Visual Studio", "Visual Studio"),
+        "cursor" => ("Cursor", "Cursor"),
+        "word" | "microsoft word" => ("Word", "Word"),
+        "excel" | "microsoft excel" => ("Excel", "Excel"),
+        "powerpoint" | "microsoft powerpoint" => ("PowerPoint", "PowerPoint"),
+        "onenote" | "one note" => ("OneNote", "OneNote"),
+        "teams" | "microsoft teams" => ("Microsoft Teams", "Teams"),
+        "wordpad" => ("WordPad", "WordPad"),
+        "steam" => ("Steam", "Steam"),
+        "obsidian" => ("Obsidian", "Obsidian"),
+        "vlc" | "vlc player" | "vlc media player" => ("VLC media player", "VLC"),
+        "obs" | "obs studio" => ("OBS Studio", "OBS"),
+        "photoshop" | "adobe photoshop" => ("Photoshop", "Photoshop"),
+        "blender" => ("Blender", "Blender"),
+        "gimp" => ("GIMP", "GIMP"),
+        "audacity" => ("Audacity", "Audacity"),
+        "itunes" => ("iTunes", "iTunes"),
+        "signal" => ("Signal", "Signal"),
+        "zoom" => ("Zoom", "Zoom"),
+        "minecraft" => ("Minecraft", "Minecraft"),
+        _ => return None,
+    })
+}
+
+/// Sites that are usually also a desktop app: the installed app wins over the web page.
+const APP_BEFORE_SITE: &[&str] = &[
+    "claude", "chatgpt", "slack", "notion", "figma", "linear", "whatsapp", "outlook", "discord",
+    "spotify", "telegram", "perplexity",
+];
 
 /// Popular websites matched without requiring `.com` (instant ~15 ms launch, zero LLM tokens).
 fn known_site_url(name: &str) -> Option<(&'static str, &'static str)> {
@@ -302,6 +403,9 @@ fn known_site_url(name: &str) -> Option<(&'static str, &'static str)> {
         "tiktok" => Some(("TikTok", "https://www.tiktok.com")),
         "facebook" | "fb" => Some(("Facebook", "https://www.facebook.com")),
         "whatsapp" => Some(("WhatsApp", "https://web.whatsapp.com")),
+        "discord" => Some(("Discord", "https://discord.com/app")),
+        "spotify" => Some(("Spotify", "https://open.spotify.com")),
+        "telegram" => Some(("Telegram", "https://web.telegram.org")),
         "slack" => Some(("Slack", "https://app.slack.com")),
         "notion" => Some(("Notion", "https://www.notion.so")),
         "figma" => Some(("Figma", "https://www.figma.com")),
@@ -318,6 +422,13 @@ fn known_site_url(name: &str) -> Option<(&'static str, &'static str)> {
 /// Returns true if `target` is in the built-in safe application / URI allowlist.
 pub fn is_allowlisted_app_target(target: &str) -> bool {
     let t = target.trim().to_ascii_lowercase();
+    // A page of the Settings app: "ms-settings:" plus a plain page name.
+    if let Some(page) = t.strip_prefix("ms-settings:")
+        && page.len() <= 48
+        && page.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
+        return true;
+    }
     matches!(
         t.as_str(),
         "notepad.exe"
@@ -327,6 +438,12 @@ pub fn is_allowlisted_app_target(target: &str) -> bool {
             | "shell:downloads"
             | "shell:desktop"
             | "shell:personal"
+            | "shell:my pictures"
+            | "shell:my video"
+            | "shell:my music"
+            | "shell:profile"
+            | "shell:recyclebinfolder"
+            | "shell:mycomputerfolder"
             | "wt.exe"
             | "taskmgr.exe"
             | "mspaint.exe"
@@ -443,6 +560,17 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "minimize" | "minimize window" => Some(("Minimized window", "win+down")),
         "maximize" | "maximize window" => Some(("Maximized window", "win+up")),
         "show desktop" => Some(("Toggled desktop", "win+d")),
+        "start menu" | "open start" | "open start menu" | "open the start menu" => {
+            Some(("Opened Start", "win"))
+        }
+        "open search" | "open windows search" => Some(("Opened search", "win+s")),
+        "task view" | "open task view" => Some(("Opened Task View", "win+tab")),
+        "open notifications" | "open notification center" | "open the notification center" => {
+            Some(("Opened notifications", "win+n"))
+        }
+        "open quick settings" | "quick settings" => Some(("Opened quick settings", "win+a")),
+        "open clipboard history" | "clipboard history" => Some(("Opened clipboard history", "win+v")),
+        "open file" | "open a file" => Some(("Opened file picker", "ctrl+o")),
         "close window" | "close app" => Some(("Closed window", "alt+f4")),
         "mute" | "unmute" | "toggle mute" => Some(("Toggled mute", "volumemute")),
         "volume up" | "louder" => Some(("Volume up", "volumeup")),
@@ -508,41 +636,15 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         _ => {}
     }
 
-    // 3. Open URL / known app / popular site (without needing `.com`!)
-    for prefix in ["open ", "launch ", "start ", "go to ", "visit "] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            let arg = rest.trim();
-            if let Some((label, target)) = known_app_target(arg) {
-                return Some(ReflexPlan {
-                    summary: format!("Opened {label}"),
-                    actions: vec![Action::OpenApp {
-                        target: target.into(),
-                    }],
-                });
-            }
-            if let Some((label, url)) = known_site_url(arg) {
-                return Some(ReflexPlan {
-                    summary: format!("Opened {label}"),
-                    actions: vec![Action::OpenApp {
-                        target: url.into(),
-                    }],
-                });
-            }
-            if looks_like_domain(arg) {
-                // Preserve original casing of URL path if user typed one.
-                let orig_arg = raw[prefix.len()..].trim().trim_end_matches(['.', '!', '?']);
-                let orig_lower = orig_arg.to_ascii_lowercase();
-                let url = if orig_lower.starts_with("http://") || orig_lower.starts_with("https://") {
-                    orig_arg.to_string()
-                } else {
-                    format!("https://{orig_arg}")
-                };
-                return Some(ReflexPlan {
-                    summary: format!("Opened {url}"),
-                    actions: vec![Action::OpenApp { target: url }],
-                });
-            }
-        }
+    // 3. Open a part of Windows, a folder, a Settings page, a popular site or a URL.
+    //    (Installed apps need the Start menu list: see `plan`.)
+    if let Some(req) = open_request(raw)
+        && let Some(t) = static_target(&req)
+    {
+        return Some(ReflexPlan {
+            summary: format!("Opened {}", t.label),
+            actions: vec![t.action],
+        });
     }
 
     // 4. Direct site search reflexes (`search youtube for ...`, `youtube ...`, `google ...`, etc.)
@@ -630,81 +732,421 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
     None
 }
 
+/// What the user asked to open, with the filler words taken off.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenRequest {
+    /// Lowercase name: "open up the Calculator app" -> "calculator".
+    pub name: String,
+    /// The words after the verb exactly as typed (a URL path keeps its case).
+    pub typed: String,
+    /// "open", "launch", "run"... name an app. "go to", "show me" usually name a place.
+    pub strong: bool,
+    /// The user said "folder" or "my".
+    pub folder_hint: bool,
+}
+
+/// One resolved thing to open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenTarget {
+    pub label: String,
+    pub action: Action,
+    pub web: bool,
+}
+
+const OPEN_VERBS: &[(&str, bool)] = &[
+    ("open up ", true),
+    ("open ", true),
+    ("launch ", true),
+    ("start up ", true),
+    ("start ", true),
+    ("run ", true),
+    ("pull up ", true),
+    ("bring up ", true),
+    ("fire up ", true),
+    ("boot up ", true),
+    ("load up ", true),
+    ("show me ", false),
+    ("take me to ", false),
+    ("navigate to ", false),
+    ("go to ", false),
+    ("visit ", false),
+];
+
+/// Parse a single-step "open X" in any of the ways people say it:
+/// "open up the calculator", "launch my downloads folder", "pull up a new notepad window".
+pub fn open_request(prompt: &str) -> Option<OpenRequest> {
+    let stripped = strip_conversational_wrappers(prompt);
+    let raw = stripped.trim().trim_end_matches(['.', '!', '?']).trim();
+    if raw.is_empty() || raw.len() > 120 {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for sep in [" and ", " then ", ", ", "; "] {
+        if lower.contains(sep) {
+            return None;
+        }
+    }
+    let (verb, strong) = OPEN_VERBS.iter().find(|(v, _)| lower.starts_with(v))?;
+    let typed = raw[verb.len()..].trim().to_string();
+    let mut name = lower[verb.len()..].trim();
+    let mut folder_hint = false;
+
+    loop {
+        let before = name;
+        for lead in ["the ", "my ", "a ", "an ", "new ", "another ", "me ", "up "] {
+            if let Some(rest) = name.strip_prefix(lead) {
+                folder_hint |= lead == "my ";
+                name = rest.trim_start();
+            }
+        }
+        for tail in [" app", " application", " program", " window", " again", " now"] {
+            if let Some(rest) = name.strip_suffix(tail) {
+                name = rest.trim_end();
+            }
+        }
+        for tail in [" folder", " directory"] {
+            if let Some(rest) = name.strip_suffix(tail) {
+                folder_hint = true;
+                name = rest.trim_end();
+            }
+        }
+        if name == before {
+            break;
+        }
+    }
+    let name = match name {
+        "browser" | "web browser" | "internet browser" | "default browser" | "internet" => "browser",
+        other => other.strip_suffix(" browser").map(str::trim_end).unwrap_or(other),
+    };
+    if name.is_empty() || name.split_whitespace().count() > 5 {
+        return None;
+    }
+    Some(OpenRequest {
+        name: name.to_string(),
+        typed,
+        strong: *strong,
+        folder_hint,
+    })
+}
+
+/// Targets that need no lookup: parts of Windows, folders, Settings pages, sites, URLs.
+fn static_target(req: &OpenRequest) -> Option<OpenTarget> {
+    let name = req.name.as_str();
+    if let Some((label, target)) = known_app_target(name) {
+        return Some(OpenTarget {
+            label: label.into(),
+            action: Action::OpenApp { target: target.into() },
+            web: false,
+        });
+    }
+    if let Some((label, target)) = known_folder(name, req.folder_hint) {
+        return Some(OpenTarget {
+            label: label.into(),
+            action: Action::OpenApp { target: target.into() },
+            web: false,
+        });
+    }
+    if let Some((label, target)) = settings_page(name) {
+        return Some(OpenTarget {
+            label: format!("{label} settings"),
+            action: Action::OpenApp { target: target.into() },
+            web: false,
+        });
+    }
+    if let Some((label, url)) = known_site_url(name) {
+        return Some(OpenTarget {
+            label: label.into(),
+            action: Action::OpenApp { target: url.into() },
+            web: true,
+        });
+    }
+    if looks_like_domain(name) {
+        // Keep the case the user typed (URL paths are case-sensitive).
+        let typed = if req.typed.to_ascii_lowercase() == name { req.typed.as_str() } else { name };
+        let low = typed.to_ascii_lowercase();
+        let url = if low.starts_with("http://") || low.starts_with("https://") {
+            typed.to_string()
+        } else {
+            format!("https://{typed}")
+        };
+        return Some(OpenTarget {
+            label: url.clone(),
+            action: Action::OpenApp { target: url },
+            web: true,
+        });
+    }
+    None
+}
+
+fn app_target(app: crate::apps::InstalledApp) -> OpenTarget {
+    OpenTarget {
+        label: app.name.clone(),
+        action: Action::LaunchApp { name: app.name, id: app.id },
+        web: false,
+    }
+}
+
+/// An installed desktop app that should win over the same-named web page ("open claude").
+fn app_before_site(req: &OpenRequest) -> Option<OpenTarget> {
+    use crate::apps::{Lookup, STRONG_MATCH, find};
+    if !req.strong || !APP_BEFORE_SITE.contains(&req.name.as_str()) {
+        return None;
+    }
+    match find(&req.name, STRONG_MATCH) {
+        Lookup::Found(app) => Some(app_target(app)),
+        _ => None,
+    }
+}
+
+/// Words that point at something on screen, not at an app: leave those to UIA and vision.
+const ON_SCREEN_WORDS: &[&str] = &[
+    "this", "that", "it", "these", "those", "here", "there", "link", "button", "menu", "tab",
+    "icon", "file", "page", "first", "second", "third", "last", "next", "previous", "selected",
+    "one", "top", "bottom", "result", "results", "item", "attachment", "image", "video",
+    // "start over", "run on", "open up": words of a sentence, not of an app name.
+    "over", "again", "now", "up", "down", "on", "off", "out", "back", "all", "everything",
+];
+
+/// Look the name up in this PC's Start menu. `Err` is a definite answer for the user
+/// ("Chrome is not installed"); `Ok(None)` means it is not an app request we can settle.
+fn installed_target(req: &OpenRequest) -> Result<Option<OpenTarget>, String> {
+    use crate::apps::{Lookup, STRONG_MATCH, WEAK_MATCH, default_browser_name, find};
+    let name = req.name.as_str();
+
+    if name == "browser" {
+        if let Some(browser) = default_browser_name()
+            && let Lookup::Found(app) = find(&browser, 76)
+        {
+            return Ok(Some(app_target(app)));
+        }
+        return Ok(Some(OpenTarget {
+            label: "browser".into(),
+            action: Action::OpenApp { target: "https://www.google.com".into() },
+            web: true,
+        }));
+    }
+
+    if let Some((start_name, label)) = well_known_app(name) {
+        if !req.strong {
+            return Ok(None);
+        }
+        return match find(start_name, 76) {
+            Lookup::Found(app) => Ok(Some(app_target(app))),
+            // Two editions of the app the user named (stable + beta): take the first.
+            Lookup::Ambiguous(names) => Ok(names
+                .first()
+                .and_then(|n| find(n, STRONG_MATCH).found())
+                .map(app_target)),
+            Lookup::None => Err(format!("{label} is not installed")),
+        };
+    }
+
+    // The exact name of an installed app always counts ("go to spotify", "open one note").
+    if let Lookup::Found(app) = find(name, STRONG_MATCH) {
+        return Ok(Some(app_target(app)));
+    }
+    if !req.strong || name.split_whitespace().any(|t| ON_SCREEN_WORDS.contains(&t)) {
+        return Ok(None);
+    }
+    match find(name, WEAK_MATCH) {
+        Lookup::Found(app) => Ok(Some(app_target(app))),
+        Lookup::Ambiguous(names) => Err(format!("\"{name}\" matches several apps: {}", names.join(", "))),
+        Lookup::None => Ok(None),
+    }
+}
+
+/// Everything a single-step prompt can be settled to without a model: hotkeys, scrolls,
+/// typing, searches and "open ..." of anything on this PC. `Err` is a definite answer to
+/// show the user instead of acting ("Chrome is not installed").
+pub fn plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
+    let req = open_request(prompt);
+    let opened = |t: OpenTarget| ReflexPlan {
+        summary: format!("Opened {}", t.label),
+        actions: vec![t.action],
+    };
+    if let Some(t) = req.as_ref().and_then(app_before_site) {
+        return Ok(Some(opened(t)));
+    }
+    if let Some(p) = try_match(prompt) {
+        return Ok(Some(p));
+    }
+    if let Some(req) = req {
+        return Ok(installed_target(&req)?.map(opened));
+    }
+    let stripped = strip_conversational_wrappers(prompt);
+    plan_chain(stripped.trim())
+}
+
+fn split_first_step(raw: &str) -> Option<(&str, &str)> {
+    let lower = raw.to_ascii_lowercase();
+    let (idx, len) = [", and then ", " and then ", ", then ", " then ", ", and ", " and "]
+        .iter()
+        .filter_map(|sep| lower.find(sep).map(|i| (i, sep.len())))
+        .min_by_key(|(i, _)| *i)?;
+    let first = raw[..idx].trim();
+    let rest = raw[idx + len..].trim();
+    (!first.is_empty() && !rest.is_empty()).then_some((first, rest))
+}
+
+/// Search-results URL prefix of a site, by the label `known_site_url` gives it.
+fn site_search_base(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "YouTube" => "https://www.youtube.com/results?search_query=",
+        "Google" => "https://www.google.com/search?q=",
+        "GitHub" => "https://github.com/search?q=",
+        "Reddit" => "https://www.reddit.com/search/?q=",
+        "Amazon" => "https://www.amazon.com/s?k=",
+        "Wikipedia" => "https://en.wikipedia.org/w/index.php?search=",
+        "Google Maps" => "https://www.google.com/maps/search/",
+        "X" => "https://x.com/search?q=",
+        "Hugging Face" => "https://huggingface.co/models?search=",
+        "Stack Overflow" => "https://stackoverflow.com/search?q=",
+        _ => return None,
+    })
+}
+
+/// "open X and <one simple thing>" settled without a model:
+/// "open notepad and type hello world", "open youtube and search for lofi",
+/// "open settings then maximize". A small local model takes 30 s and several tries for these
+/// (it typed "hello world" five times); the steps themselves are all reflexes.
+fn plan_chain(raw: &str) -> Result<Option<ReflexPlan>, String> {
+    let Some((first, rest)) = split_first_step(raw) else {
+        return Ok(None);
+    };
+    let Some(req) = open_request(first) else {
+        return Ok(None);
+    };
+    let rest_clean = rest.trim_end_matches(['.', '!', '?']).trim();
+    let rest_low = rest_clean.to_ascii_lowercase();
+
+    // "open youtube and search for cats" is one URL.
+    if let Some((label, _)) = known_site_url(&req.name)
+        && let Some(base) = site_search_base(label)
+    {
+        for verb in ["search for ", "search ", "look up ", "look for ", "find ", "play "] {
+            if let Some(q) = rest_low.strip_prefix(verb) {
+                let q = rest_clean[rest_clean.len() - q.len()..].trim();
+                if q.is_empty() || q.len() > 200 {
+                    return Ok(None);
+                }
+                return Ok(Some(ReflexPlan {
+                    summary: format!("Searched {label} for {q:?}"),
+                    actions: vec![Action::OpenApp {
+                        target: format!("{base}{}", encode_query(q)),
+                    }],
+                }));
+            }
+        }
+    }
+
+    // What follows the open: typed text (taken verbatim, it may contain "and"), or one hotkey.
+    // Only the explicit "type": "write a letter to my landlord" is a job for the model.
+    let (mut follow, said): (Vec<Action>, String) = if let Some(t) = rest_low.strip_prefix("type ") {
+        let mut text = &rest_clean[rest_clean.len() - t.len()..];
+        let mut enter = false;
+        for tail in [" and press enter", " then press enter", " and hit enter", " then hit enter"] {
+            if text.to_ascii_lowercase().ends_with(tail) {
+                text = &text[..text.len() - tail.len()];
+                enter = true;
+            }
+        }
+        let text = text.trim().trim_matches('"').to_string();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let said = format!("typed {text:?}");
+        let mut acts = vec![Action::Type { text }];
+        if enter {
+            acts.push(Action::Keys { combo: "enter".into() });
+        }
+        (acts, said)
+    } else {
+        match try_match(rest_clean) {
+            Some(p) if p.actions.iter().all(|a| matches!(a, Action::Keys { .. })) => {
+                let said = p.summary.to_lowercase();
+                (p.actions, said)
+            }
+            _ => return Ok(None),
+        }
+    };
+
+    let target = match app_before_site(&req).or_else(|| static_target(&req)) {
+        Some(t) => t,
+        None => match installed_target(&req)? {
+            Some(t) => t,
+            None => return Ok(None),
+        },
+    };
+    // Keys typed at a page that is still loading go nowhere useful: leave web pages to the model.
+    if target.web {
+        return Ok(None);
+    }
+    let mut actions = vec![target.action, Action::WaitOpened { timeout_ms: 10_000 }];
+    actions.append(&mut follow);
+    Ok(Some(ReflexPlan {
+        summary: format!("Opened {}, {said}", target.label),
+        actions,
+    }))
+}
+
 /// Smart Pre-Launch Prefix Extractor:
 /// For multi-step prompts like `"Open Settings and check Windows Update"` or
 /// `"Go to github.com and search for rust"`, extracts the instant local launch + `wait_for`
 /// step (~150 ms) and returns the remaining sub-task for the vision model, saving 2-3 VLM turns!
-pub fn extract_launch_prefix(prompt: &str) -> Option<(ReflexPlan, String)> {
+/// `Err` is a definite answer for the user ("Chrome is not installed").
+pub fn extract_launch_prefix(prompt: &str) -> Result<Option<(ReflexPlan, String)>, String> {
     let stripped = strip_conversational_wrappers(prompt);
     let raw = stripped.trim();
     let lower = raw.to_ascii_lowercase();
-    let (sep_idx, sep_len) = lower
+    let Some((sep_idx, sep_len)) = lower
         .find(" and then ")
         .map(|i| (i, 10))
         .or_else(|| lower.find(" then ").map(|i| (i, 6)))
-        .or_else(|| lower.find(" and ").map(|i| (i, 5)))?;
+        .or_else(|| lower.find(" and ").map(|i| (i, 5)))
+    else {
+        return Ok(None);
+    };
 
     let first = raw[..sep_idx].trim();
     let rest = raw[sep_idx + sep_len..].trim();
     if first.is_empty() || rest.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let first_lower = first.to_ascii_lowercase();
-    for prefix in ["open ", "launch ", "start ", "go to ", "visit "] {
-        if let Some(arg) = first_lower.strip_prefix(prefix) {
-            let arg = arg.trim();
-            if let Some((label, target)) = known_app_target(arg) {
-                let mut acts = vec![Action::OpenApp {
-                    target: target.into(),
-                }];
-                if !target.starts_with("shell:") && !target.starts_with("ms-screenclip:") {
-                    acts.push(Action::WaitFor {
-                        text: label.into(),
-                        timeout_ms: 3_500,
-                    });
-                }
-                return Some((
-                    ReflexPlan {
-                        summary: format!("Pre-launched {label}"),
-                        actions: acts,
-                    },
-                    format!("In {label} (now open): {rest}"),
-                ));
+    let Some(req) = open_request(first) else {
+        return Ok(None);
+    };
+    let target = match app_before_site(&req).or_else(|| static_target(&req)) {
+        Some(t) => t,
+        None => match installed_target(&req)? {
+            Some(t) => t,
+            None => return Ok(None),
+        },
+    };
+
+    let label = target.label.clone();
+    let mut actions = vec![target.action.clone()];
+    let handoff = if target.web {
+        // The page is in front (or 5 s passed) before the model looks at the screen.
+        actions.push(Action::WaitOpened { timeout_ms: 5_000 });
+        actions.push(Action::Wait { ms: 400 });
+        match &target.action {
+            Action::OpenApp { target: url } if *url != label => {
+                format!("On {label} ({url}, now opening in browser): {rest}")
             }
-            if let Some((label, url)) = known_site_url(arg) {
-                return Some((
-                    ReflexPlan {
-                        summary: format!("Pre-opened {label}"),
-                        actions: vec![
-                            Action::OpenApp { target: url.into() },
-                            Action::Wait { ms: 700 },
-                        ],
-                    },
-                    format!("On {label} ({url}, now opening in browser): {rest}"),
-                ));
-            }
-            if looks_like_domain(arg) {
-                let orig_arg = first[prefix.len()..].trim();
-                let orig_lower = orig_arg.to_ascii_lowercase();
-                let url = if orig_lower.starts_with("http://") || orig_lower.starts_with("https://") {
-                    orig_arg.to_string()
-                } else {
-                    format!("https://{orig_arg}")
-                };
-                return Some((
-                    ReflexPlan {
-                        summary: format!("Pre-opened {url}"),
-                        actions: vec![
-                            Action::OpenApp { target: url.clone() },
-                            Action::Wait { ms: 700 },
-                        ],
-                    },
-                    format!("On {url} (now opening in browser): {rest}"),
-                ));
-            }
+            _ => format!("On {label} (now opening in browser): {rest}"),
         }
-    }
-    None
+    } else {
+        // A cold start of a big app takes seconds: the model must not start on the old screen.
+        actions.push(Action::WaitOpened { timeout_ms: 10_000 });
+        format!("In {label} (now open): {rest}")
+    };
+    Ok(Some((
+        ReflexPlan {
+            summary: format!("Pre-{} {label}", if target.web { "opened" } else { "launched" }),
+            actions,
+        },
+        handoff,
+    )))
 }
 
 /// Extract a crisp direct UIA click target for Tier-0 ~25 ms clicks (`"click Settings"`,
@@ -806,10 +1248,104 @@ mod tests {
 
     #[test]
     fn extracts_prelaunch_prefix_for_multistep_tasks() {
-        let (plan, rest) = extract_launch_prefix("Open Settings and check Windows Update").unwrap();
+        let (plan, rest) = extract_launch_prefix("Open Settings and check Windows Update")
+            .unwrap()
+            .unwrap();
         assert!(matches!(&plan.actions[0], Action::OpenApp { target } if target == "ms-settings:"));
-        assert!(matches!(&plan.actions[1], Action::WaitFor { text, .. } if text == "Settings"));
+        assert!(matches!(&plan.actions[1], Action::WaitOpened { .. }));
         assert!(rest.contains("check Windows Update"));
+
+        let (plan, rest) = extract_launch_prefix("open up youtube and then search for cats")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&plan.actions[0], Action::OpenApp { target } if target == "https://www.youtube.com"));
+        assert!(rest.contains("https://www.youtube.com") && rest.ends_with("search for cats"));
+    }
+
+    fn opens(prompt: &str) -> String {
+        match try_match(prompt).map(|p| p.actions) {
+            Some(a) => match &a[0] {
+                Action::OpenApp { target } => target.clone(),
+                other => format!("{other:?}"),
+            },
+            None => "-".into(),
+        }
+    }
+
+    #[test]
+    fn open_is_understood_the_way_people_say_it() {
+        // Every one of these went to the vision model (12-17 s, nothing opened) before 0.9.0.
+        assert_eq!(opens("open the calculator"), "calc.exe");
+        assert_eq!(opens("open up notepad"), "notepad.exe");
+        assert_eq!(opens("run notepad"), "notepad.exe");
+        assert_eq!(opens("pull up the calculator"), "calc.exe");
+        assert_eq!(opens("open notepad app"), "notepad.exe");
+        assert_eq!(opens("open the settings app"), "ms-settings:");
+        assert_eq!(opens("open a new notepad window"), "notepad.exe");
+        assert_eq!(opens("launch the terminal"), "wt.exe");
+        assert_eq!(opens("open my downloads folder"), "shell:Downloads");
+        assert_eq!(opens("open the documents folder"), "shell:Personal");
+        assert_eq!(opens("show me my downloads"), "shell:Downloads");
+        assert_eq!(opens("Hey Clippy, could you fire up the task manager for me?"), "taskmgr.exe");
+        assert_eq!(opens("open my music folder"), "shell:My Music");
+        assert_eq!(opens("open bluetooth settings"), "ms-settings:bluetooth");
+        assert_eq!(opens("go to the display settings"), "ms-settings:display");
+        assert_eq!(opens("open windows update settings"), "ms-settings:windowsupdate");
+        // "docs" alone is the site; with "my"/"folder" it is the folder.
+        assert_eq!(opens("open docs"), "https://docs.google.com");
+        assert_eq!(opens("open my docs folder"), "shell:Personal");
+
+        let req = open_request("Open up the KiCad app, please").unwrap();
+        assert_eq!((req.name.as_str(), req.strong), ("kicad", true));
+        assert_eq!(open_request("open chrome browser").unwrap().name, "chrome");
+        assert_eq!(open_request("open my web browser").unwrap().name, "browser");
+        assert!(!open_request("go to spotify").unwrap().strong);
+        assert!(open_request("open settings and turn on dark mode").is_none());
+
+        let start = try_match("open the start menu").unwrap();
+        assert!(matches!(&start.actions[0], Action::Keys { combo } if combo == "win"));
+        let tab = try_match("open a new tab").unwrap();
+        assert!(matches!(&tab.actions[0], Action::Keys { combo } if combo == "ctrl+t"));
+    }
+
+    #[test]
+    fn open_then_one_simple_step_needs_no_model() {
+        let p = plan("open notepad and type hello world").unwrap().unwrap();
+        assert!(matches!(&p.actions[0], Action::OpenApp { target } if target == "notepad.exe"));
+        assert!(matches!(&p.actions[1], Action::WaitOpened { .. }));
+        assert!(matches!(&p.actions[2], Action::Type { text } if text == "hello world"));
+        assert_eq!(p.actions.len(), 3);
+
+        // Typed text is taken whole, "and" included; a trailing "press enter" is a key.
+        let p = plan("Open Notepad, then type Salt and Pepper and press enter").unwrap().unwrap();
+        assert!(matches!(&p.actions[2], Action::Type { text } if text == "Salt and Pepper"));
+        assert!(matches!(&p.actions[3], Action::Keys { combo } if combo == "enter"));
+
+        let p = plan("open youtube and search for lofi beats").unwrap().unwrap();
+        assert_eq!(p.actions.len(), 1);
+        assert!(matches!(&p.actions[0], Action::OpenApp { target }
+            if target == "https://www.youtube.com/results?search_query=lofi+beats"));
+
+        let p = plan("open settings and maximize").unwrap().unwrap();
+        assert!(matches!(&p.actions[2], Action::Keys { combo } if combo == "win+up"));
+
+        // Anything that needs eyes still goes to the model (after the instant launch).
+        assert_eq!(plan("open settings and turn on dark mode"), Ok(None));
+        assert_eq!(plan("open notepad and write a letter to my landlord"), Ok(None));
+        assert_eq!(plan("open youtube and press f"), Ok(None));
+        assert!(extract_launch_prefix("open settings and turn on dark mode").unwrap().is_some());
+    }
+
+    #[test]
+    fn settings_pages_and_folders_are_allowlisted_but_arbitrary_uris_are_not() {
+        assert!(is_allowlisted_app_target("ms-settings:"));
+        assert!(is_allowlisted_app_target("ms-settings:network-wifi"));
+        assert!(is_allowlisted_app_target("shell:My Pictures"));
+        assert!(!is_allowlisted_app_target("ms-settings:display&calc.exe"));
+        assert!(!is_allowlisted_app_target("ms-settings:display?x=1"));
+        assert!(!is_allowlisted_app_target("shell:AppsFolder\\evil"));
+        assert!(!is_allowlisted_app_target("cmd.exe"));
+        assert!(!is_allowlisted_app_target("powershell.exe"));
     }
 
     #[test]

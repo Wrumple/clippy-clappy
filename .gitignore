@@ -1,4 +1,5 @@
 /target
+__pycache__/
 *.png
 *.jpg
 *.log

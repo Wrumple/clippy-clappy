@@ -270,6 +270,9 @@ fn main() -> ExitCode {
         engine::run(cfg)
     };
 
+    // A window that was just opened is still on its way to the front.
+    clippy_clappy::actions::finish_pending_raises(std::time::Duration::from_secs(8));
+
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

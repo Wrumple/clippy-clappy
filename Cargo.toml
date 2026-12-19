@@ -1,6 +1,6 @@
 [package]
 name = "clippy-clappy"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 description = "Insanely fast, local-first, secure desktop AI copilot for any model (GUI-Owl-1.5, local Ollama/llama.cpp/LM Studio/vLLM, OpenAI, Anthropic, Gemini HTTP, OpenRouter)."
@@ -57,6 +57,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",

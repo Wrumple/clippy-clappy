@@ -140,7 +140,7 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
     if cfg.once
         && cfg.use_reflexes
         && let Some(prompt) = &cfg.initial_prompt
-        && let Some(plan) = reflex::try_match(prompt)
+        && let Some(plan) = reflex::plan(prompt)?
     {
         let mons = monitors();
         let monitor = mons
@@ -250,6 +250,7 @@ pub fn run(cfg: RunConfig) -> Result<(), String> {
         return Ok(());
     }
 
+    crate::apps::prewarm();
     let (resolved, _managed_srv) = resolve_or_boot_backend(&cfg)?;
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
@@ -731,7 +732,31 @@ pub fn execute_task_events(
                 }
                 on_event(TaskEvent::Token(chunk.to_string()));
             };
-            let (reply, ms) = session.chat_reply(prompt, Some(&f), &mut on_tok)?;
+            // The frame is the whole monitor scaled down: small text in it is a blur, and a small
+            // model then "reads" some other window. Hand it the front window's actual text too.
+            let ask = match crate::agent_inspect::inspect_window(
+                cfg.inspect_hwnd,
+                last_external_hwnd,
+                &cfg.extra_private,
+            ) {
+                Ok(snap) if !snap.text.trim().is_empty() => {
+                    let text = snap.text.trim();
+                    let shown: String = if text.chars().count() > 800 {
+                        let head: String = text.chars().take(380).collect();
+                        let tail_rev: String = text.chars().rev().take(380).collect();
+                        let tail: String = tail_rev.chars().rev().collect();
+                        format!("{head}\n[...]\n{tail}")
+                    } else {
+                        text.to_string()
+                    };
+                    format!(
+                        "{prompt}\n\nThe window in front is \"{}\". Text read from it:\n---\n{shown}\n---",
+                        snap.title
+                    )
+                }
+                _ => prompt.to_string(),
+            };
+            let (reply, ms) = session.chat_reply(&ask, Some(&f), &mut on_tok)?;
             if echo_stdout {
                 println!();
             }
@@ -750,9 +775,25 @@ pub fn execute_task_events(
         Intent::Action => {}
     }
 
-    if cfg.use_reflexes
-        && let Some(plan) = reflex::try_match(prompt)
-    {
+    // A definite answer instead of an action ("Chrome is not installed") goes straight back.
+    let say = |why: String, on_event: &mut dyn FnMut(TaskEvent)| -> String {
+        ov.set_status(StatusMode::Listening, session.label());
+        ov.set_caption(&why);
+        if let Some(sp) = speaker {
+            sp.speak(&why);
+        }
+        on_event(TaskEvent::Blocked(why.clone()));
+        why
+    };
+    let reflex_plan = if cfg.use_reflexes {
+        match reflex::plan(prompt) {
+            Ok(p) => p,
+            Err(why) => return Err(say(why, on_event)),
+        }
+    } else {
+        None
+    };
+    if let Some(plan) = reflex_plan {
         let t0 = Instant::now();
         ov.set_status(StatusMode::Acting, &plan.summary);
         let mut hooks = ReflexHooks {
@@ -841,9 +882,15 @@ pub fn execute_task_events(
     // launches in ~15 ms BEFORE Turn 1 so the model starts right inside the target app/site!
     let mut active_prompt = prompt.to_string();
     let mut did_prelaunch = false;
-    if cfg.use_reflexes
-        && let Some((pre_plan, remaining_task)) = reflex::extract_launch_prefix(prompt)
-    {
+    let prefix = if cfg.use_reflexes {
+        match reflex::extract_launch_prefix(prompt) {
+            Ok(p) => p,
+            Err(why) => return Err(say(why, on_event)),
+        }
+    } else {
+        None
+    };
+    if let Some((pre_plan, remaining_task)) = prefix {
         let t0 = Instant::now();
         ov.set_status(StatusMode::Acting, &pre_plan.summary);
         let mut hooks = ReflexHooks {
@@ -858,7 +905,9 @@ pub fn execute_task_events(
             cfg.dry_run,
             &mut hooks,
         );
-        if out.stopped.is_none() {
+        // The launch is step 1. Once it went through the model continues inside the app, even
+        // if a slow cold start outlasted the wait: asking it to "open X" again would open two.
+        if out.completed >= 1 {
             eprintln!(
                 "[pre-launch {}ms] {} -> handing off to model",
                 t0.elapsed().as_millis(),
@@ -867,6 +916,10 @@ pub fn execute_task_events(
             active_prompt = remaining_task;
             did_prelaunch = true;
             stream.wait_until_settled(Duration::from_millis(220));
+        } else if let Some(why) = out.stopped {
+            // Nothing opened (not installed, private app, refused): say so instead of
+            // sending the model to hunt for an app that is not there.
+            return Err(say(why, on_event));
         }
     }
 
@@ -1053,6 +1106,10 @@ pub fn execute_task_events(
     let mut need_frame = true;
     let mut use_som_this_turn = false;
     let mut last_action_sig = String::new();
+    let mut last_raw_sig = String::new();
+    let mut last_step_ok = false;
+    let mut typed_place = Place::default();
+    let mut typed_log: Vec<(Place, String)> = Vec::new();
     let mut repeat_count = 0u8;
     let mut recorded_steps: Vec<String> = Vec::new();
     let mut saw_private_screen = false;
@@ -1186,6 +1243,61 @@ pub fn execute_task_events(
             return Ok(());
         }
 
+        // A small local model often does a step and then asks for the very same step again
+        // instead of saying it is done ("hello world" got typed five times). Typing and
+        // opening are never meant twice in a row: the repeat is the model's "done".
+        let raw_sig: String = turn
+            .tool_calls
+            .iter()
+            .map(|tc| format!("{}:{};", tc.name, tc.args))
+            .collect();
+        if last_step_ok
+            && raw_sig == last_raw_sig
+            && let Some(summary) = once_only_summary(&turn.tool_calls)
+        {
+            eprintln!("[step {step_idx}] same step asked twice -> done");
+            if echo_stdout {
+                println!("[done] {summary}");
+            }
+            if let Some(sp) = speaker {
+                sp.speak(&summary);
+            }
+            on_event(TaskEvent::Reply {
+                text: summary,
+                ms: turn.latency_ms,
+                tier: "done",
+            });
+            ov.set_status(StatusMode::Listening, session.label());
+            return Ok(());
+        }
+        last_raw_sig = raw_sig;
+
+        // The same loop with a click in between (click, type, click, type ...) left
+        // "hello worldhello worldhello world": text already typed at this place in this task
+        // is not typed again, the task is done.
+        let mut place_after = typed_place.clone();
+        let typing = typing_steps(&turn.tool_calls, &mut place_after);
+        if let Some((_, text)) = typing
+            .iter()
+            .find(|(p, t)| typed_log.iter().any(|(lp, lt)| lt == t && lp.same_as(p)))
+        {
+            let summary = format!("Typed {text:?}");
+            eprintln!("[step {step_idx}] text already typed here -> done");
+            if echo_stdout {
+                println!("[done] {summary}");
+            }
+            if let Some(sp) = speaker {
+                sp.speak(&summary);
+            }
+            on_event(TaskEvent::Reply {
+                text: summary,
+                ms: turn.latency_ms,
+                tier: "done",
+            });
+            ov.set_status(StatusMode::Listening, session.label());
+            return Ok(());
+        }
+
         let mut mutated = false;
         let mut finished = false;
         let mut step_refusal: Option<String> = None;
@@ -1280,6 +1392,13 @@ pub fn execute_task_events(
                 break;
             }
         }
+        last_step_ok = pending_results
+            .iter()
+            .all(|r| r.output["ok"].as_bool() != Some(false));
+        if last_step_ok && !cfg.dry_run {
+            typed_place = place_after;
+            typed_log.extend(typing);
+        }
 
         if let Some(hint_line) = turn.text.lines().next() {
             let clean = hint_line.trim().trim_start_matches("Action:").trim();
@@ -1342,6 +1461,101 @@ pub fn execute_task_events(
 
     ov.set_status(StatusMode::Listening, session.label());
     Err(format!("reached max steps ({})", cfg.max_steps))
+}
+
+/// When every action of a model turn is one that is never meant twice in a row (typing text,
+/// opening an app), a short "what was done" line. `None` for turns that may repeat (clicks,
+/// scrolls, key presses).
+fn once_only_summary(calls: &[crate::tools::ToolCall]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for tc in calls {
+        if tc.name != "run_actions" {
+            return None;
+        }
+        for act in tc.args["actions"].as_array()? {
+            let kind = act["kind"]
+                .as_str()
+                .or_else(|| act["action"].as_str())
+                .or_else(|| act["type"].as_str())?;
+            match kind {
+                "type" | "type_text" => parts.push(format!("Typed {:?}", act["text"].as_str()?)),
+                "open" | "open_app" | "launch" => parts.push(format!(
+                    "Opened {}",
+                    act["target"].as_str().or_else(|| act["app"].as_str())?
+                )),
+                _ => return None,
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Where the keyboard focus was put by the model's last click or key press, as far as its own
+/// actions tell: enough to see "the same text, typed at the same place again".
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Place {
+    /// What moved the focus: `click`, `click_text:file`, `keys:tab` ... (empty = nothing yet).
+    how: String,
+    at: Option<(f64, f64)>,
+}
+
+impl Place {
+    /// Two clicks this close (model coordinates) land in the same field.
+    const NEAR: f64 = 80.0;
+
+    fn same_as(&self, other: &Place) -> bool {
+        self.how == other.how
+            && match (self.at, other.at) {
+                (Some(a), Some(b)) => (a.0 - b.0).abs() <= Self::NEAR && (a.1 - b.1).abs() <= Self::NEAR,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// The `type` actions of a model turn, each with the place the focus is at when it runs.
+/// `place` carries the focus across turns and is left at where this turn ends.
+fn typing_steps(calls: &[crate::tools::ToolCall], place: &mut Place) -> Vec<(Place, String)> {
+    let mut typed = Vec::new();
+    for tc in calls.iter().filter(|tc| tc.name == "run_actions") {
+        let Some(actions) = tc.args["actions"].as_array() else {
+            continue;
+        };
+        for act in actions {
+            let Some(kind) = act["kind"]
+                .as_str()
+                .or_else(|| act["action"].as_str())
+                .or_else(|| act["type"].as_str())
+            else {
+                continue;
+            };
+            match kind {
+                "type" | "type_text" => {
+                    if let Some(text) = act["text"].as_str() {
+                        typed.push((place.clone(), text.to_string()));
+                    }
+                }
+                "keys" | "key" | "hotkey" | "press" => {
+                    // Tab, Enter, Ctrl+A ... move the focus or change what typing does.
+                    let combo = act["combo"].as_str().or_else(|| act["keys"].as_str()).unwrap_or("");
+                    *place = Place {
+                        how: format!("{}+keys:{}", place.how, combo.to_ascii_lowercase()),
+                        at: place.at,
+                    };
+                }
+                k if k.contains("click") => {
+                    let at = act["x"].as_f64().zip(act["y"].as_f64());
+                    let label = act["text"].as_str().unwrap_or("").to_ascii_lowercase();
+                    *place = Place {
+                        how: if at.is_some() { "click".to_string() } else { format!("{k}:{label}") },
+                        at,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    typed
 }
 
 /// System diagnostics: monitors, DPI, installed Vulkan llama-server + local models, live servers, API keys.
@@ -1648,6 +1862,50 @@ fn format_tool_outcome_lines(result: &Value, dry_run: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_text_at_the_same_place_is_a_repeat_but_a_second_field_is_not() {
+        let turn = |actions: Value| {
+            vec![crate::tools::ToolCall {
+                id: "t".into(),
+                name: "run_actions".into(),
+                args: json!({ "actions": actions }),
+            }]
+        };
+        let repeat = |log: &[(Place, String)], steps: &[(Place, String)]| {
+            steps.iter().any(|(p, t)| log.iter().any(|(lp, lt)| lt == t && lp.same_as(p)))
+        };
+        let mut place = Place::default();
+        let mut log = typing_steps(&turn(json!([{"kind": "click", "x": 500, "y": 400}])), &mut place);
+        log.extend(typing_steps(&turn(json!([{"kind": "type", "text": "hello world"}])), &mut place));
+        assert_eq!(log.len(), 1);
+
+        // click near the same spot, same text: the model is looping
+        let mut again = place.clone();
+        let steps = typing_steps(
+            &turn(json!([{"kind": "click", "x": 530, "y": 410}, {"kind": "type", "text": "hello world"}])),
+            &mut again,
+        );
+        assert!(repeat(&log, &steps));
+        // no click at all, same text
+        assert!(repeat(&log, &typing_steps(&turn(json!([{"kind": "type", "text": "hello world"}])), &mut place.clone())));
+
+        // another field (far click, or Tab), same text: "confirm e-mail" must still work
+        let mut far = place.clone();
+        let steps = typing_steps(
+            &turn(json!([{"kind": "click", "x": 500, "y": 700}, {"kind": "type", "text": "hello world"}])),
+            &mut far,
+        );
+        assert!(!repeat(&log, &steps));
+        let mut tabbed = place.clone();
+        let steps = typing_steps(
+            &turn(json!([{"kind": "keys", "combo": "tab"}, {"kind": "type", "text": "hello world"}])),
+            &mut tabbed,
+        );
+        assert!(!repeat(&log, &steps));
+        // other text at the same place
+        assert!(!repeat(&log, &typing_steps(&turn(json!([{"kind": "type", "text": "bye"}])), &mut place.clone())));
+    }
 
     #[test]
     fn formats_action_dry_run_and_blocked_outcomes() {

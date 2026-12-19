@@ -5,6 +5,7 @@ Insanely fast, model-agnostic, local-first desktop copilot written in pure Rust 
 ## Why it beats Skydive locally
 
 - **0-ms local reflexes:** handles single-step commands (open apps/folders, URLs, web search, scroll, window snap, zoom, shortcuts, focus) in **15-31 ms** with zero model call.
+- **Opens anything installed:** "open kicad", "open up the calculator", "open my downloads folder", "open bluetooth settings" resolve against the Start menu's own app list, come to the front, and report "not installed" instead of pretending. "open notepad and type hello" and "open youtube and search for lofi" run without the model.
 - **Native MRPO GUI-Owl-1.5 harness:** automatically speaks `GUI-Owl-1.5`'s compact RL-trained `<tools>computer_use</tools>` grammar with append-only KV-cache prefix reuse (`cache_prompt: true`), `temperature: 0.0`, `stop: ["</tool_call>"]`, 28-px Qwen3-VL ViT patch alignment (`784x476`), and a 2-frame sliding visual window.
 - **Managed Vulkan `llama-server` auto-start:** detects `%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe` + local GGUF + `mmproj` and launches silently (`CREATE_NO_WINDOW`) with full Vulkan GPU offload (`-ngl 99 -fa on -ub 512 -ctk f16 -ctv f16 -cram 2048 --mmproj-offload --image-max-tokens 768 --no-ui`).
 - **Pre-launch app/URL prefix:** multi-step prompts like `"Open Settings and check Windows Update"` launch the app and run `wait_for` in ~150 ms before Turn 1, skipping 2-3 model round trips.
@@ -49,6 +50,25 @@ cargo build --release
 # Start persistent background Vulkan llama-server (stays warm across runs)
 .\target\release\clippy-clappy.exe --server-start
 ```
+
+## Tests
+
+```powershell
+cargo test                          # unit tests
+python tests\e2e\e2e_open.py        # 51 real "open ..." commands: the window must appear, in front
+python tests\e2e\e2e_tasks.py       # typing, hotkeys, search, chat, screen question, multi-step
+python tests\e2e\e2e_tasks.py --only type --repeat 10   # hunt a flaky scenario
+```
+
+The e2e scripts drive the real binary over `--rpc` on the real desktop (windows open and close
+while they run) and need the local model server for the chat and vision scenarios.
+`--exe <path>` tests another build, such as the installed one.
+
+Notepad reopens its last session, unsaved tabs included, so the scripts start it once first,
+minimize what comes back and only type into the new empty windows they open after that
+(`tests/e2e/notepad_guard.py`). A run stops if one of your windows changes. `--model` adds the
+one scenario the vision model steers by itself: it clicks where it likes, so run it with
+nothing unsaved on screen.
 
 ## License
 

@@ -29,6 +29,7 @@ enum RpcMsg {
 
 pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     cfg.use_composer = false;
+    crate::apps::prewarm();
     let (mut resolved, mut _managed_srv) = engine::resolve_or_boot_backend(&cfg)?;
     let mut stream = ScreenStream::open(
         cfg.monitor_index,

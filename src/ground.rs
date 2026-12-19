@@ -121,11 +121,141 @@ pub fn is_qt_class(cls: &str) -> bool {
 
 /// Enumerate visible, non-minimized, non-private top-level application windows front to back.
 pub fn list_windows(extra_private: &[String]) -> Vec<WinInfo> {
+    list_windows_with(extra_private, false)
+}
+
+/// Same list plus minimized windows (after the open ones): what "switch to X" has to search,
+/// since the window people ask for is often the one they minimized.
+pub fn list_all_windows(extra_private: &[String]) -> Vec<WinInfo> {
+    list_windows_with(extra_private, true)
+}
+
+/// The window the user named for "switch to X": an open one first, else a minimized one.
+pub fn find_window_to_focus(query: &str, extra_private: &[String]) -> Option<WinInfo> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() || q == "foreground" {
+        return resolve_window(query, extra_private);
+    }
+    let hit = |w: &WinInfo| {
+        w.title.to_ascii_lowercase().contains(&q) || w.process.to_ascii_lowercase().contains(&q)
+    };
+    let all = list_all_windows(extra_private);
+    let minimized = |w: &WinInfo| unsafe { IsIconic(w.h()) }.as_bool();
+    all.iter()
+        .find(|w| hit(w) && !minimized(w))
+        .or_else(|| all.iter().find(|w| hit(w)))
+        .cloned()
+}
+
+/// Put `h` in front of everything and give it the keyboard. Returns whether it got there.
+///
+/// Windows only lets the process that received the last input event change the foreground
+/// window. Clippy Clappy usually is not that process (it was told by voice, by Siege Vault or
+/// by the model), so a plain `SetForegroundWindow` just flashes the taskbar button.
+pub fn bring_to_front(h: HWND) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+    let is_front = || {
+        let fg = unsafe { GetForegroundWindow() };
+        fg == h || (!fg.0.is_null() && unsafe { GetAncestor(fg, GA_ROOTOWNER) } == h)
+    };
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(12));
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        if is_front() {
+            return true;
+        }
+        let _ = SetForegroundWindow(h);
+        settle();
+        if is_front() {
+            return true;
+        }
+        // An empty injected input makes this process the owner of the last input event.
+        let nudge = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        let _ = SendInput(&[nudge], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(h);
+        settle();
+        if is_front() {
+            return true;
+        }
+        // Last resort: share the input queue of whatever holds the foreground.
+        let fg = GetForegroundWindow();
+        let cur = GetCurrentThreadId();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        if fg_thread != 0 && fg_thread != cur && AttachThreadInput(cur, fg_thread, true).as_bool() {
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            let _ = AttachThreadInput(cur, fg_thread, false);
+            settle();
+        }
+        is_front()
+    }
+}
+
+/// The classic edit control (Edit / RichEdit: Notepad, the Run box, file dialogs, most Win32
+/// forms) holding the keyboard focus in the foreground window, when that is what holds it.
+pub fn focused_edit_control() -> Option<HWND> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut gi = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(GetWindowThreadProcessId(fg, None), &mut gi).ok()?;
+        let h = gi.hwndFocus;
+        if h.0.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, &mut buf).max(0) as usize;
+        let class = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
+        (class == "edit" || class.starts_with("richedit")).then_some(h)
+    }
+}
+
+/// Put `text` at the caret of an edit control (replacing its selection) in one message, the
+/// way a paste does but without touching the clipboard. `false` when the control took
+/// nothing (read-only, or a window this process may not message): the caller types instead.
+pub fn insert_text_in_edit(h: HWND, text: &str) -> bool {
+    use windows::Win32::Foundation::{ERROR_TIMEOUT, GetLastError, WPARAM};
+    const EM_GETSEL: u32 = 0x00B0;
+    const EM_REPLACESEL: u32 = 0x00C2;
+    let ask = |msg: u32, w: usize, l: isize| -> Option<usize> {
+        let mut out = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(h, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2_000, Some(&mut out))
+        };
+        (sent.0 != 0).then_some(out)
+    };
+    let Some(before) = ask(WM_GETTEXTLENGTH, 0, 0) else {
+        return false;
+    };
+    let (mut from, mut to) = (0u32, 0u32);
+    let _ = ask(EM_GETSEL, &raw mut from as usize, &raw mut to as isize);
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    if ask(EM_REPLACESEL, 1, wide.as_ptr() as isize).is_none() {
+        // A busy window may still handle the message later: typing on top would double it.
+        return unsafe { GetLastError() } == ERROR_TIMEOUT;
+    }
+    let after = ask(WM_GETTEXTLENGTH, 0, 0).unwrap_or(before);
+    // A selection of the same length leaves the length as it was, yet the text went in.
+    after != before || from != to
+}
+
+fn list_windows_with(extra_private: &[String], include_minimized: bool) -> Vec<WinInfo> {
     let priv_set = PrivateSet::scan(extra_private);
     let names = process_names();
     let mut hwnds: Vec<isize> = Vec::new();
     unsafe extern "system" fn visit(h: HWND, lp: LPARAM) -> BOOL {
-        if unsafe { IsWindowVisible(h) }.as_bool() && !unsafe { IsIconic(h) }.as_bool() {
+        if unsafe { IsWindowVisible(h) }.as_bool() {
             let v = unsafe { &mut *(lp.0 as *mut Vec<isize>) };
             v.push(h.0 as isize);
         }
@@ -135,8 +265,13 @@ pub fn list_windows(extra_private: &[String]) -> Vec<WinInfo> {
         let _ = EnumWindows(Some(visit), LPARAM(&mut hwnds as *mut Vec<isize> as isize));
     }
     let mut out = Vec::new();
+    let mut minimized_out = Vec::new();
     for raw in hwnds {
         let h = HWND(raw as *mut _);
+        let minimized = unsafe { IsIconic(h) }.as_bool();
+        if minimized && !include_minimized {
+            continue;
+        }
         let pid = pid_of(h);
         if priv_set.is_private(pid) || is_cloaked(h) {
             continue;
@@ -150,20 +285,27 @@ pub fn list_windows(extra_private: &[String]) -> Vec<WinInfo> {
             continue;
         }
         let rect = frame_rect(h);
-        if rect.w() < 40 || rect.h() < 30 {
+        // A minimized window reports a tiny off-screen frame: its size says nothing.
+        if !minimized && (rect.w() < 40 || rect.h() < 30) {
             continue;
         }
         let class = window_class(h);
         let process = names.get(&pid).cloned().unwrap_or_default();
-        out.push(WinInfo {
+        let info = WinInfo {
             hwnd: raw,
             pid,
             process,
             title,
             class,
             rect,
-        });
+        };
+        if minimized {
+            minimized_out.push(info);
+        } else {
+            out.push(info);
+        }
     }
+    out.extend(minimized_out);
     out
 }
 
@@ -374,6 +516,41 @@ pub fn focused_label() -> Option<String> {
         let name = el.CurrentName().ok()?.to_string();
         let t = name.trim();
         (!t.is_empty()).then(|| t.to_string())
+    }
+}
+
+/// The menu (item) that has the keyboard, if one is open. Letters typed now are not text:
+/// each one runs a menu shortcut (Notepad's Edit menu took "hello world" as eleven commands
+/// and one of them opened a recent file).
+pub fn menu_under_focus() -> Option<String> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut gi = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if !fg.0.is_null()
+            && GetGUIThreadInfo(GetWindowThreadProcessId(fg, None), &mut gi).is_ok()
+            && (gi.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 != 0
+        {
+            return Some("menu".to_string());
+        }
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(u3) = uia.cast::<IUIAutomation3>() {
+            let _ = u3.SetAutoSetFocus(false);
+        }
+        let el = uia.GetFocusedElement().ok()?;
+        let kind = el.CurrentControlType().ok()?;
+        if kind != UIA_MenuItemControlTypeId
+            && kind != UIA_MenuControlTypeId
+            && kind != UIA_MenuBarControlTypeId
+        {
+            return None;
+        }
+        let name = el.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+        let name = name.trim();
+        Some(if name.is_empty() { "menu".to_string() } else { format!("menu item {name:?}") })
     }
 }
 
