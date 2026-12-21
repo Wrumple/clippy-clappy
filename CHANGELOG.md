@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.13.1
+
+Ready to be downloaded by someone who has never seen it.
+
+- **Starts with nothing installed beside it.** The program needed the Visual C++ runtime
+  (`vcruntime140.dll`) and did not start on a PC without it. The runtime is now linked in
+  (`.cargo/config.toml`); the program is 5.0 MB.
+- **Releases.** Pushing a tag `v<version>` builds the zip on GitHub Actions with a checksum
+  and a build attestation, and publishes it with that version's section of this file as the
+  notes. CI runs the linter, the unit tests, a release build and `--doctor` on every push.
+- **README** for a stranger: what it needs, where the model files come from and how big they
+  are (2.50 GB + 0.84 GB), the measured numbers with the PC each is from, where it is weak, and
+  what the safety rules do not cover. New: LICENSE, SECURITY.md, CONTRIBUTING.md,
+  THIRD-PARTY-NOTICES.md, the toolchain pinned in `rust-toolchain.toml`.
+
+Not yet run: the workflows on a GitHub runner. Their steps pass run by hand on this PC (lint,
+56 unit tests, release build, `--doctor`, the zip with its checksum, the notes); the first run
+on a runner is the first push after the repository is public.
+
+Known: the source is not rustfmt-formatted, so CI has no format check yet. `--dry-run` prints
+a reflex's own words ("Opened Calculator") for a step it only planned.
+
 ## 0.13.0
 
 Any camera game, not only the one that was coded.

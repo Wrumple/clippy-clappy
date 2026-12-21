@@ -1,0 +1,34 @@
+name: Bug
+description: Something Clippy Clappy did wrong, or did not do
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you said or typed, what you expected, and what it did. Paste the output.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: clippy-clappy --doctor
+      description: Paste the output of `clippy-clappy --doctor`.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and server
+      description: For example GUI-Owl-1.5-4B Q4_K_M on llama-server (Vulkan), or a cloud model.
+  - type: input
+    id: app
+    attributes:
+      label: The app it was working on
+      description: Name and version, if the problem is with one app's window.
+  - type: markdown
+    attributes:
+      value: |
+        Look over what you paste first: window titles and file names can hold private things.
+        A way past one of Clippy Clappy's protections is a security report, not a bug: see SECURITY.md.

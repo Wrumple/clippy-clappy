@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # the toolchain is pinned in rust-toolchain.toml; rustup installs it on first use
+      - name: Toolchain
+        run: |
+          rustup toolchain install
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+      # unit tests only: they need no model, graphics card, webcam or person's screen.
+      # The tests/e2e scripts drive a real desktop and are run by hand.
+      - name: Test
+        run: cargo test
+      - name: Build
+        run: cargo build --release
+      - name: Smoke
+        shell: pwsh
+        run: |
+          ./target/release/clippy-clappy.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version exited $LASTEXITCODE" }
+          ./target/release/clippy-clappy.exe --doctor
+          if ($LASTEXITCODE -ne 0) { throw "--doctor exited $LASTEXITCODE" }

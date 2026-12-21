@@ -1,0 +1,7 @@
+# The C runtime is linked in: clippy-clappy.exe runs on a PC that has no Visual C++
+# Redistributable installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

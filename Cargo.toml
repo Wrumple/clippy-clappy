@@ -1,10 +1,14 @@
 [package]
 name = "clippy-clappy"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 license = "MIT"
-description = "Insanely fast, local-first, secure desktop AI copilot for any model (GUI-Owl-1.5, local Ollama/llama.cpp/LM Studio/vLLM, OpenAI, Anthropic, Gemini HTTP, OpenRouter)."
+description = "A desktop copilot for Windows you type or talk to: opens apps, works a window's controls by name and finds files with no model, and hands the rest to a vision model you choose (GUI-Owl-1.5 on llama.cpp, Ollama, LM Studio, vLLM, OpenAI, Anthropic, Gemini, OpenRouter)."
 repository = "https://github.com/tutlouise/clippy-clappy"
+readme = "README.md"
+keywords = ["windows", "desktop", "copilot", "computer-use", "ui-automation"]
+categories = ["command-line-utilities", "os::windows-apis", "accessibility"]
+publish = false
 
 [lib]
 name = "clippy_clappy"

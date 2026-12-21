@@ -1,4 +1,4 @@
-//! Clippy Clappy — insanely fast, model-agnostic, local-first desktop copilot.
+//! Clippy Clappy: a model-agnostic, local-first desktop copilot for Windows.
 
 pub mod actions;
 pub mod agent_inspect;
