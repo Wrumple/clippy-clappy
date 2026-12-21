@@ -255,8 +255,6 @@ fn known_app_target(name: &str) -> Option<(&'static str, &'static str)> {
             Some(("File Explorer", "explorer.exe"))
         }
         "terminal" | "windows terminal" | "wt" => Some(("Terminal", "wt.exe")),
-        "powershell" => Some(("PowerShell", "powershell.exe")),
-        "cmd" | "command prompt" => Some(("Command Prompt", "cmd.exe")),
         "task manager" | "taskmgr" => Some(("Task Manager", "taskmgr.exe")),
         "paint" | "mspaint" => Some(("Paint", "mspaint.exe")),
         "snipping tool" | "screenshot" => Some(("Snipping Tool", "ms-screenclip:")),
@@ -345,6 +343,11 @@ fn well_known_app(name: &str) -> Option<(&'static str, &'static str)> {
         "opera" => ("Opera", "Opera"),
         "code" | "vscode" | "vs code" | "visual studio code" => ("Visual Studio Code", "VS Code"),
         "visual studio" => ("Visual Studio", "Visual Studio"),
+        // Through the Start menu like any app: "powershell.exe" as a bare target asked the
+        // owner to confirm a launch they had just typed.
+        "powershell" => ("PowerShell", "PowerShell"),
+        "windows powershell" => ("Windows PowerShell", "Windows PowerShell"),
+        "cmd" | "command prompt" | "command line" => ("Command Prompt", "Command Prompt"),
         "cursor" => ("Cursor", "Cursor"),
         "word" | "microsoft word" => ("Word", "Word"),
         "excel" | "microsoft excel" => ("Excel", "Excel"),
@@ -513,11 +516,83 @@ fn encode_query(q: &str) -> String {
     out
 }
 
+/// Words that start a second command after "and" or a comma: "type hi and click send" is two
+/// steps, "type salt and pepper" is one text.
+const CHAIN_VERBS: &[&str] = &[
+    "click", "double", "right", "press", "hit", "tap", "open", "close", "save", "send", "submit",
+    "select", "choose", "pick", "scroll", "go", "search", "switch", "focus", "copy", "paste",
+    "cut", "undo", "redo", "delete", "clear", "check", "uncheck", "enable", "disable", "turn",
+    "minimize", "maximize", "refresh", "reload", "launch", "start", "run", "play", "pause",
+    "wait", "type", "write", "enter", "then", "fill", "set", "show", "take", "find",
+];
+
+/// "type salt and pepper", "type hello, world and press enter": everything after "type" is the
+/// text, its "and"s and commas included (these used to go to the model: 10-30 s, and it typed
+/// the words several times). Not when a second command follows ("type hi and click send",
+/// "type x then save"): those are steps for the window commands and the model.
+fn type_reflex(raw: &str) -> Option<ReflexPlan> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.starts_with("type ") || raw.len() > 2_000 {
+        return None;
+    }
+    let mut body = raw[5..].trim();
+    let mut enter = false;
+    for tail in [
+        " and then press enter",
+        " and press enter",
+        " then press enter",
+        " and hit enter",
+        " then hit enter",
+        ", press enter",
+        ", then press enter",
+    ] {
+        if body.len() > tail.len() && body.to_ascii_lowercase().ends_with(tail) {
+            body = body[..body.len() - tail.len()].trim_end();
+            enter = true;
+            break;
+        }
+    }
+    let quoted = body.len() >= 2 && body.starts_with('"') && body.ends_with('"') && body[1..body.len() - 1].find('"').is_none();
+    if !quoted {
+        let low = body.to_ascii_lowercase();
+        if low.contains(" then ") {
+            return None;
+        }
+        for sep in [" and ", ", ", "; "] {
+            let mut from = 0;
+            while let Some(i) = low[from..].find(sep) {
+                let after = &low[from + i + sep.len()..];
+                let word = after.split_whitespace().next().unwrap_or("");
+                if CHAIN_VERBS.contains(&word) {
+                    return None;
+                }
+                from += i + sep.len();
+            }
+        }
+    }
+    let text = if quoted { &body[1..body.len() - 1] } else { body.trim_matches('"') };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let text = text.to_string();
+    let mut actions = vec![Action::Type { text: text.clone() }];
+    let summary = if enter {
+        actions.push(Action::Keys { combo: "enter".into() });
+        format!("Typed {text:?} and pressed enter")
+    } else {
+        format!("Typed {text:?}")
+    };
+    Some(ReflexPlan { summary, actions })
+}
+
 /// Try to resolve a simple single-step user prompt into instant local actions (zero LLM call).
 /// Returns `None` for any multi-step, conditional, or ambiguous task so the vision model handles it.
 pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
     let stripped = strip_conversational_wrappers(prompt);
     let raw = stripped.trim();
+    if let Some(p) = type_reflex(raw) {
+        return Some(p);
+    }
     if raw.is_empty() || raw.len() > 120 {
         return None;
     }
@@ -557,7 +632,25 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "switch window" | "alt tab" | "next window" => Some(("Switched window", "alt+tab")),
         "snap left" | "window left" => Some(("Snapped left", "win+left")),
         "snap right" | "window right" => Some(("Snapped right", "win+right")),
-        "minimize" | "minimize window" => Some(("Minimized window", "win+down")),
+        "minimize" | "minimize window" | "minimize this" | "minimize this window" | "hide this window" => {
+            Some(("Minimized window", "win+down"))
+        }
+        "minimize all" | "minimize everything" | "minimize all windows" | "hide all windows" => {
+            Some(("Minimized all windows", "win+m"))
+        }
+        "full screen" | "fullscreen" | "go full screen" | "toggle full screen" | "exit full screen"
+        | "make it full screen" => Some(("Toggled full screen", "f11")),
+        "new window" | "open a new window" | "open new window" => Some(("Opened new window", "ctrl+n")),
+        "new incognito window" | "new private window" | "open an incognito window"
+        | "open a private window" => Some(("Opened private window", "ctrl+shift+n")),
+        "print" | "print this" | "print this page" => Some(("Opened print", "ctrl+p")),
+        "rename" | "rename this" | "rename it" => Some(("Renaming", "f2")),
+        "emoji" | "emojis" | "open emoji" | "open emojis" | "open the emoji picker" | "open emoji picker"
+        | "emoji picker" => Some(("Opened emoji", "win+.")),
+        "open run" | "open the run dialog" | "run dialog" | "open run dialog" => Some(("Opened Run", "win+r")),
+        "find on page" | "search this page" | "search the page" => Some(("Opened find", "ctrl+f")),
+        "bookmark this" | "bookmark this page" | "bookmark page" => Some(("Bookmarked", "ctrl+d")),
+        "focus the address bar" | "address bar" | "go to the address bar" => Some(("Address bar", "ctrl+l")),
         "maximize" | "maximize window" => Some(("Maximized window", "win+up")),
         "show desktop" => Some(("Toggled desktop", "win+d")),
         "start menu" | "open start" | "open start menu" | "open the start menu" => {
@@ -572,9 +665,16 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "open clipboard history" | "clipboard history" => Some(("Opened clipboard history", "win+v")),
         "open file" | "open a file" => Some(("Opened file picker", "ctrl+o")),
         "close window" | "close app" => Some(("Closed window", "alt+f4")),
-        "mute" | "unmute" | "toggle mute" => Some(("Toggled mute", "volumemute")),
-        "volume up" | "louder" => Some(("Volume up", "volumeup")),
-        "volume down" | "quieter" => Some(("Volume down", "volumedown")),
+        "mute" | "unmute" | "toggle mute" | "mute the sound" | "mute sound" | "mute audio"
+        | "mute the volume" | "unmute the sound" => Some(("Toggled mute", "volumemute")),
+        "volume up" | "louder" | "turn it up" | "turn the volume up" | "turn up the volume"
+        | "turn volume up" | "raise the volume" | "increase volume" | "increase the volume" => {
+            Some(("Volume up", "volumeup"))
+        }
+        "volume down" | "quieter" | "turn it down" | "turn the volume down" | "turn down the volume"
+        | "turn volume down" | "lower the volume" | "decrease volume" | "decrease the volume" => {
+            Some(("Volume down", "volumedown"))
+        }
         "play" | "pause" | "play pause" | "resume media" | "pause media" => {
             Some(("Toggled playback", "mediaplay"))
         }
@@ -596,28 +696,28 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "scroll down" | "page down" => {
             return Some(ReflexPlan {
                 summary: "Scrolled down".into(),
-                actions: vec![Action::Scroll {
-                    x: 500,
-                    y: 500,
-                    dy: -6,
-                    dx: 0,
-                    normalized: true,
-                }],
+                actions: vec![Action::ScrollFront { dy: -6, dx: 0 }],
             });
         }
         "scroll up" | "page up" => {
             return Some(ReflexPlan {
                 summary: "Scrolled up".into(),
-                actions: vec![Action::Scroll {
-                    x: 500,
-                    y: 500,
-                    dy: 6,
-                    dx: 0,
-                    normalized: true,
-                }],
+                actions: vec![Action::ScrollFront { dy: 6, dx: 0 }],
             });
         }
-        "scroll to top" | "go to top" => {
+        "scroll left" => {
+            return Some(ReflexPlan {
+                summary: "Scrolled left".into(),
+                actions: vec![Action::ScrollFront { dy: 0, dx: -6 }],
+            });
+        }
+        "scroll right" => {
+            return Some(ReflexPlan {
+                summary: "Scrolled right".into(),
+                actions: vec![Action::ScrollFront { dy: 0, dx: 6 }],
+            });
+        }
+        "scroll to top" | "go to top" | "go to the top" | "scroll to the top" => {
             return Some(ReflexPlan {
                 summary: "Scrolled to top".into(),
                 actions: vec![Action::Keys {
@@ -625,7 +725,7 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
                 }],
             });
         }
-        "scroll to bottom" | "go to bottom" => {
+        "scroll to bottom" | "go to bottom" | "go to the bottom" | "scroll to the bottom" => {
             return Some(ReflexPlan {
                 summary: "Scrolled to bottom".into(),
                 actions: vec![Action::Keys {
@@ -690,27 +790,15 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         }
     }
 
-    // 5. Direct typing & key-combo reflexes (~10 ms, zero model tokens)
-    if let Some(rest) = lower.strip_prefix("type ")
-        && !rest.trim().is_empty()
-    {
-        let text = raw[5..].trim().trim_matches('"').to_string();
-        if !text.is_empty() {
-            return Some(ReflexPlan {
-                summary: format!("Typed {text:?}"),
-                actions: vec![Action::Type { text }],
-            });
-        }
-    }
+    // 5. Key-combo reflexes (~10 ms, zero model tokens). Typing is `type_reflex`, above.
     for prefix in ["press ", "hit "] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            let combo = rest.trim().replace(' ', "+");
-            if crate::actions::is_valid_key_combo(&combo) {
-                return Some(ReflexPlan {
-                    summary: format!("Pressed {combo}"),
-                    actions: vec![Action::Keys { combo }],
-                });
-            }
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Some(combo) = crate::actions::spoken_combo(rest)
+        {
+            return Some(ReflexPlan {
+                summary: format!("Pressed {combo}"),
+                actions: vec![Action::Keys { combo }],
+            });
         }
     }
 
@@ -910,7 +998,7 @@ const ON_SCREEN_WORDS: &[&str] = &[
 /// Look the name up in this PC's Start menu. `Err` is a definite answer for the user
 /// ("Chrome is not installed"); `Ok(None)` means it is not an app request we can settle.
 fn installed_target(req: &OpenRequest) -> Result<Option<OpenTarget>, String> {
-    use crate::apps::{Lookup, STRONG_MATCH, WEAK_MATCH, default_browser_name, find};
+    use crate::apps::{Lookup, STRONG_MATCH, WEAK_MATCH, default_browser_name, find, find_or_recheck};
     let name = req.name.as_str();
 
     if name == "browser" {
@@ -930,7 +1018,7 @@ fn installed_target(req: &OpenRequest) -> Result<Option<OpenTarget>, String> {
         if !req.strong {
             return Ok(None);
         }
-        return match find(start_name, 76) {
+        return match find_or_recheck(start_name, 76) {
             Lookup::Found(app) => Ok(Some(app_target(app))),
             // Two editions of the app the user named (stable + beta): take the first.
             Lookup::Ambiguous(names) => Ok(names
@@ -948,7 +1036,7 @@ fn installed_target(req: &OpenRequest) -> Result<Option<OpenTarget>, String> {
     if !req.strong || name.split_whitespace().any(|t| ON_SCREEN_WORDS.contains(&t)) {
         return Ok(None);
     }
-    match find(name, WEAK_MATCH) {
+    match find_or_recheck(name, WEAK_MATCH) {
         Lookup::Found(app) => Ok(Some(app_target(app))),
         Lookup::Ambiguous(names) => Err(format!("\"{name}\" matches several apps: {}", names.join(", "))),
         Lookup::None => Ok(None),
@@ -979,7 +1067,7 @@ pub fn plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
 
 fn split_first_step(raw: &str) -> Option<(&str, &str)> {
     let lower = raw.to_ascii_lowercase();
-    let (idx, len) = [", and then ", " and then ", ", then ", " then ", ", and ", " and "]
+    let (idx, len) = [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "]
         .iter()
         .filter_map(|sep| lower.find(sep).map(|i| (i, sep.len())))
         .min_by_key(|(i, _)| *i)?;
@@ -1096,22 +1184,11 @@ fn plan_chain(raw: &str) -> Result<Option<ReflexPlan>, String> {
 /// `Err` is a definite answer for the user ("Chrome is not installed").
 pub fn extract_launch_prefix(prompt: &str) -> Result<Option<(ReflexPlan, String)>, String> {
     let stripped = strip_conversational_wrappers(prompt);
-    let raw = stripped.trim();
-    let lower = raw.to_ascii_lowercase();
-    let Some((sep_idx, sep_len)) = lower
-        .find(" and then ")
-        .map(|i| (i, 10))
-        .or_else(|| lower.find(" then ").map(|i| (i, 6)))
-        .or_else(|| lower.find(" and ").map(|i| (i, 5)))
-    else {
+    // The first "and"/"then" ends the launch: "open notepad and type hi then save" launches
+    // Notepad (it used to split at "then", leaving "open notepad and type hi" to the model).
+    let Some((first, rest)) = split_first_step(stripped.trim()) else {
         return Ok(None);
     };
-
-    let first = raw[..sep_idx].trim();
-    let rest = raw[sep_idx + sep_len..].trim();
-    if first.is_empty() || rest.is_empty() {
-        return Ok(None);
-    }
     let Some(req) = open_request(first) else {
         return Ok(None);
     };
@@ -1237,7 +1314,7 @@ mod tests {
         assert!(matches!(&g.actions[0], Action::OpenApp { target } if target == "https://github.com/rust-lang"));
 
         let s = try_match("scroll down").unwrap();
-        assert!(matches!(&s.actions[0], Action::Scroll { dy: -6, .. }));
+        assert!(matches!(&s.actions[0], Action::ScrollFront { dy: -6, dx: 0 }));
     }
 
     #[test]
@@ -1334,6 +1411,62 @@ mod tests {
         assert_eq!(plan("open notepad and write a letter to my landlord"), Ok(None));
         assert_eq!(plan("open youtube and press f"), Ok(None));
         assert!(extract_launch_prefix("open settings and turn on dark mode").unwrap().is_some());
+    }
+
+    fn typed(prompt: &str) -> Option<(String, bool)> {
+        let p = try_match(prompt)?;
+        let text = match &p.actions[0] {
+            Action::Type { text } => text.clone(),
+            _ => return None,
+        };
+        let enter = matches!(p.actions.get(1), Some(Action::Keys { combo }) if combo == "enter");
+        Some((text, enter))
+    }
+
+    #[test]
+    fn typed_text_keeps_its_ands_and_commas() {
+        assert_eq!(typed("type salt and pepper"), Some(("salt and pepper".into(), false)));
+        assert_eq!(typed("type Hello, world"), Some(("Hello, world".into(), false)));
+        assert_eq!(typed("type rock and roll and press enter"), Some(("rock and roll".into(), true)));
+        assert_eq!(typed(r#"type "click and save""#), Some(("click and save".into(), false)));
+        // A second command is not text.
+        assert_eq!(typed("type hello and click send"), None);
+        assert_eq!(typed("type hello, then save"), None);
+        assert_eq!(typed("type hi then press tab"), None);
+    }
+
+    #[test]
+    fn keys_are_understood_as_said() {
+        let key = |p: &str| match try_match(p).map(|p| p.actions) {
+            Some(a) => match &a[0] {
+                Action::Keys { combo } => combo.clone(),
+                other => format!("{other:?}"),
+            },
+            None => "-".into(),
+        };
+        assert_eq!(key("press the enter key"), "enter");
+        assert_eq!(key("press page down"), "pagedown");
+        assert_eq!(key("press control shift t"), "control+shift+t");
+        assert_eq!(key("hit ctrl + c"), "ctrl+c");
+        assert_eq!(key("press the down arrow"), "down");
+        assert_eq!(key("go full screen"), "f11");
+        assert_eq!(key("minimize everything"), "win+m");
+        assert_eq!(key("turn the volume up"), "volumeup");
+        assert_eq!(key("open the emoji picker"), "win+.");
+        assert_eq!(key("press the road"), "-");
+        let s = try_match("scroll right").unwrap();
+        assert!(matches!(&s.actions[0], Action::ScrollFront { dy: 0, dx: 6 }));
+    }
+
+    #[test]
+    fn the_first_and_ends_the_launch() {
+        let (plan, rest) = extract_launch_prefix("open settings and turn on bluetooth then close it")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&plan.actions[0], Action::OpenApp { target } if target == "ms-settings:"));
+        assert!(rest.ends_with("turn on bluetooth then close it"));
+        let (plan, _) = extract_launch_prefix("open notepad, type hello then save it").unwrap().unwrap();
+        assert!(matches!(&plan.actions[0], Action::OpenApp { target } if target == "notepad.exe"));
     }
 
     #[test]
