@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Clippy Clappy. Tell your PC what to do. The quick things need no model.">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a0f1a"/>
+      <stop offset="1" stop-color="#101b33"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="accentd" gradientUnits="userSpaceOnUse" x1="80" y1="104" x2="170" y2="190">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#60a5fa"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.82" cy="0.1" r="0.7">
+      <stop offset="0" stop-color="#5eead4" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#5eead4" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#22304d" stroke-width="1" opacity="0.35"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+  <rect width="1280" height="640" fill="url(#glow)"/>
+
+  <g font-family="'Segoe UI Variable Display', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif">
+    <!-- mark -->
+    <g fill="none" stroke="url(#accentd)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="82" y="116" width="84" height="60" rx="14" fill="#0b111b"/>
+      <path d="M100 137l9 9-9 9"/>
+      <path d="M121 155v-18M132 151v-10M143 158v-24"/>
+    </g>
+    <path d="M147 161l6 31 7-11 12-2z" fill="#f3f6fb" stroke="#0b111b" stroke-width="2.5" stroke-linejoin="round"/>
+
+    <text x="192" y="174" font-size="76" font-weight="800" letter-spacing="-2" fill="#f3f6fb">Clippy Clappy</text>
+
+    <text x="80" y="292" font-size="41" font-weight="600" letter-spacing="-0.5" fill="#f3f6fb">Tell your PC what to do.</text>
+    <text x="80" y="348" font-size="41" font-weight="600" letter-spacing="-0.5" fill="url(#accent)">The quick things need no model.</text>
+
+    <g font-size="21" font-weight="600" fill="#e6ecf5">
+      <rect x="80" y="404" width="160" height="44" rx="22" fill="#131c2e" stroke="#2a3850" stroke-width="1.5"/>
+      <text x="160" y="433" text-anchor="middle">Type or talk</text>
+      <rect x="254" y="404" width="240" height="44" rx="22" fill="#131c2e" stroke="#2a3850" stroke-width="1.5"/>
+      <text x="374" y="433" text-anchor="middle">Local or cloud model</text>
+    </g>
+
+    <text x="80" y="566" font-size="22" fill="#8fa3bf">github.com/tutlouise/clippy-clappy</text>
+
+    <!-- the card -->
+    <rect x="716" y="104" width="488" height="432" rx="18" fill="#0b111b" stroke="#24405a" stroke-width="2"/>
+    <path d="M716 156H1204" stroke="#1b2a42" stroke-width="2"/>
+    <circle cx="742" cy="130" r="6" fill="#5eead4"/>
+    <text x="758" y="137" font-size="19" font-weight="700" fill="#f3f6fb">Your desktop</text>
+    <text x="882" y="137" font-size="19" fill="#8fa3bf">· you say it, you watch it</text>
+
+    <g font-family="'Cascadia Mono', 'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="18">
+      <text x="740" y="198" fill="#5eead4">›</text>
+      <text x="762" y="198" fill="#f3f6fb">open notepad and type hello</text>
+      <text x="740" y="282" fill="#5eead4">›</text>
+      <text x="762" y="282" fill="#f3f6fb">check remember me</text>
+      <text x="740" y="366" fill="#5eead4">›</text>
+      <text x="762" y="366" fill="#f3f6fb">find the doc that has invoice in it</text>
+      <text x="740" y="450" fill="#60a5fa">›</text>
+      <text x="762" y="450" fill="#f3f6fb">Open Settings and check Windows Update</text>
+    </g>
+    <g font-size="16" font-weight="600">
+      <rect x="762" y="212" width="92" height="27" rx="13.5" fill="#0f2a2c" stroke="#1f5a55" stroke-width="1.5"/>
+      <text x="808" y="231" text-anchor="middle" fill="#5eead4">no model</text>
+      <text x="866" y="231" fill="#b6c2d6" font-weight="400">0.7 s</text>
+
+      <rect x="762" y="296" width="92" height="27" rx="13.5" fill="#0f2a2c" stroke="#1f5a55" stroke-width="1.5"/>
+      <text x="808" y="315" text-anchor="middle" fill="#5eead4">no model</text>
+      <text x="866" y="315" fill="#b6c2d6" font-weight="400">0.24 s</text>
+
+      <rect x="762" y="380" width="92" height="27" rx="13.5" fill="#0f2a2c" stroke="#1f5a55" stroke-width="1.5"/>
+      <text x="808" y="399" text-anchor="middle" fill="#5eead4">no model</text>
+      <text x="866" y="399" fill="#b6c2d6" font-weight="400">0.1 to 0.3 s</text>
+
+      <rect x="762" y="464" width="172" height="27" rx="13.5" fill="#10203c" stroke="#2a4f8a" stroke-width="1.5"/>
+      <text x="848" y="483" text-anchor="middle" fill="#60a5fa">local 4B vision model</text>
+      <text x="946" y="483" fill="#b6c2d6" font-weight="400">1.4 to 3.8 s a step</text>
+    </g>
+    <text x="1180" y="520" text-anchor="end" font-size="13" fill="#6f829e">measured on a laptop with a Radeon 880M</text>
+  </g>
+</svg>
