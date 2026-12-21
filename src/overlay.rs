@@ -1,5 +1,5 @@
 //! Standalone pure-Win32 DPI-aware click-through layered overlay (zero external UI framework):
-//! - Top-center status pill (Listening / Acting / Paused / Local / Stopped + live voice bars + captions)
+//! - Top-center status pill (Ready / Acting / Paused / Stopped, the last result, live voice bars)
 //! - Crisp vector annotations (boxes, circles, arrows, labels) and expanding click ripples
 //! - Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so models never hallucinate over it
 //! - Automatically stows off-screen while a fullscreen game is active.
@@ -29,7 +29,8 @@ impl StatusMode {
     fn label(&self) -> &'static str {
         match self {
             Self::Connecting => "Connecting",
-            Self::Listening => "Listening",
+            // Idle and ready: the microphone is not open unless voice is on.
+            Self::Listening => "Ready",
             Self::Acting => "Acting",
             Self::Paused => "Paused",
             Self::Stopped => "Stopped",
@@ -214,6 +215,9 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
 
 struct TextRaster {
     dc: HDC,
+    /// Fonts by pixel height: the pill is drawn 30 times a second while voice is on, and made
+    /// a new GDI font for each measure and draw.
+    fonts: std::cell::RefCell<Vec<(i32, HFONT)>>,
 }
 
 impl TextRaster {
@@ -222,8 +226,19 @@ impl TextRaster {
         if dc.0.is_null() {
             None
         } else {
-            Some(Self { dc })
+            Some(Self { dc, fonts: std::cell::RefCell::new(Vec::new()) })
         }
+    }
+
+    fn font(&self, px_size: f32) -> HFONT {
+        let key = px_size.round() as i32;
+        let mut fonts = self.fonts.borrow_mut();
+        if let Some((_, f)) = fonts.iter().find(|(k, _)| *k == key) {
+            return *f;
+        }
+        let f = Self::make_font(px_size);
+        fonts.push((key, f));
+        f
     }
 
     fn make_font(px_size: f32) -> HFONT {
@@ -249,12 +264,10 @@ impl TextRaster {
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let font = Self::make_font(px_size);
-            let old = SelectObject(self.dc, font.into());
+            let old = SelectObject(self.dc, self.font(px_size).into());
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(self.dc, &wide, &mut sz);
             SelectObject(self.dc, old);
-            let _ = DeleteObject(font.into());
             sz.cx + 2
         }
     }
@@ -304,8 +317,7 @@ impl TextRaster {
 
             let _ = SetBkMode(self.dc, TRANSPARENT);
             let _ = SetTextColor(self.dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
-            let font = Self::make_font(px_size);
-            let old_font = SelectObject(self.dc, font.into());
+            let old_font = SelectObject(self.dc, self.font(px_size).into());
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let mut draw_rc = windows::Win32::Foundation::RECT {
                 left: 0,
@@ -352,7 +364,6 @@ impl TextRaster {
             }
 
             SelectObject(self.dc, old_font);
-            let _ = DeleteObject(font.into());
             SelectObject(self.dc, old_bmp);
             let _ = DeleteObject(bmp.into());
         }
@@ -362,6 +373,9 @@ impl TextRaster {
 impl Drop for TextRaster {
     fn drop(&mut self) {
         unsafe {
+            for (_, f) in self.fonts.borrow_mut().drain(..) {
+                let _ = DeleteObject(f.into());
+            }
             let _ = DeleteDC(self.dc);
         }
     }
@@ -570,7 +584,7 @@ fn draw_pill(
     h: i32,
     scale: f32,
     mode: &StatusMode,
-    detail: &str,
+    text: &str,
     level: f32,
     raster: Option<&TextRaster>,
 ) {
@@ -610,7 +624,9 @@ fn draw_pill(
     }
 
     let bar_x0 = w as f32 - 42.0 * scale;
-    for (i, &s) in [0.45f32, 0.85, 1.0, 0.75, 0.4].iter().enumerate() {
+    // No microphone (voice off): no level bars, they would stand for nothing.
+    let bars: &[f32] = if level < 0.0 { &[] } else { &[0.45, 0.85, 1.0, 0.75, 0.4] };
+    for (i, &s) in bars.iter().enumerate() {
         let bh = ((4.5 + (level * 18.0 * s).min(16.0)) * scale).clamp(3.0 * scale, 18.0 * scale);
         let bx = bar_x0 + i as f32 * (5.5 * scale);
         let by = (h as f32 - bh) * 0.5;
@@ -623,13 +639,8 @@ fn draw_pill(
     }
 
     if let Some(r) = raster {
-        let text = if detail.is_empty() {
-            format!("Clippy Clappy · {}", mode.label())
-        } else {
-            format!("{} · {detail}", mode.label())
-        };
         let tx = (34.0 * scale).round() as i32;
-        let max_w = (w - (84.0 * scale).round() as i32).max(60);
+        let max_w = (w - (pill_pad(level) * scale).round() as i32).max(60);
         r.draw_into(
             buf,
             w as usize,
@@ -638,11 +649,48 @@ fn draw_pill(
             0,
             max_w,
             h,
-            &text,
-            15.0 * scale,
+            text,
+            PILL_FONT * scale,
             (241, 245, 249),
         );
     }
+}
+
+/// Pill text size, logical px.
+const PILL_FONT: f32 = 15.0;
+/// `level` before any microphone level arrived: voice is off.
+const NO_MIC: f32 = -1.0;
+
+/// Room around the text (logical px): the dot on the left, the level bars (when the
+/// microphone is on) or a margin on the right.
+fn pill_pad(level: f32) -> f32 {
+    if level < 0.0 { 54.0 } else { 84.0 }
+}
+const PILL_MIN_W: f32 = 180.0;
+const PILL_MAX_W: f32 = 640.0;
+
+/// What the pill says: the last result while it is fresh ("Opened Notepad"), else the state
+/// and what it is about ("Acting · Click Settings").
+fn pill_text(mode: &StatusMode, detail: &str, caption: &str) -> String {
+    if !caption.is_empty() {
+        caption.to_string()
+    } else if detail.is_empty() {
+        mode.label().to_string()
+    } else {
+        format!("{} · {detail}", mode.label())
+    }
+}
+
+/// The pill is as wide as what it says (logical px), so a short state covers little screen
+/// and a long result is not cut at a fixed 420 px.
+fn pill_width(text_px: f32, level: f32) -> f32 {
+    (text_px + pill_pad(level)).clamp(PILL_MIN_W, PILL_MAX_W)
+}
+
+/// How long a result stays in the pill: long enough to read it (about 15 letters a second).
+fn caption_ttl(text: &str) -> Duration {
+    let ms = 2_000 + 65 * text.chars().count() as u64;
+    Duration::from_millis(ms.clamp(3_000, 12_000))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -839,6 +887,9 @@ fn pump_messages() {
     }
 }
 
+/// The longest the overlay sleeps when nothing moves: also how soon it steps aside for a game.
+const IDLE_TICK: Duration = Duration::from_millis(250);
+
 fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -851,7 +902,7 @@ fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
     let mut detail = String::new();
     let mut caption = String::new();
     let mut caption_until: Option<Instant> = None;
-    let mut level = 0.0f32;
+    let mut level = NO_MIC;
     let mut shapes: Vec<LiveShape> = Vec::new();
     let mut ripples: Vec<Ripple> = Vec::new();
     let mut pill_dirty = true;
@@ -860,10 +911,13 @@ fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
 
     loop {
         pump_messages();
+        // 30 fps while something moves; else wake only for a caption that ends or the game
+        // check (was every 80 ms, idle or not).
         let timeout = if !ripples.is_empty() || level > 0.02 {
             Duration::from_millis(33)
         } else {
-            Duration::from_millis(80)
+            let to_caption = caption_until.map_or(IDLE_TICK, |u| u.saturating_duration_since(Instant::now()));
+            to_caption.clamp(Duration::from_millis(10), IDLE_TICK)
         };
         let mut quit = false;
         match rx.recv_timeout(timeout) {
@@ -916,16 +970,16 @@ fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
 
         if pill_dirty {
             pill_dirty = false;
-            let shown = if !detail.is_empty() { detail.as_str() } else { caption.as_str() };
-            let logical_w = if shown.is_empty() { 260.0 } else { 420.0 };
-            let pw = (logical_w * scale).round() as i32;
+            let shown = pill_text(&mode, &detail, &caption);
+            let text_px = raster.as_ref().map_or(400, |r| r.measure_width(&shown, PILL_FONT * scale)) as f32;
+            let pw = (pill_width(text_px / scale, level) * scale).round() as i32;
             let ph = (42.0 * scale).round() as i32;
             let px = monitor.l + (monitor.w() - pw) / 2;
             let py = monitor.t + (28.0 * scale).round() as i32;
             if let Some(p) = pill.as_mut()
                 && let Some(buf) = p.ensure_buf(pw, ph)
             {
-                draw_pill(buf, pw, ph, scale, &mode, shown, level, raster.as_ref());
+                draw_pill(buf, pw, ph, scale, &mode, &shown, level, raster.as_ref());
                 let _ = p.present(px, py);
             }
         }
@@ -960,13 +1014,18 @@ fn apply_cmd(
 ) -> bool {
     match cmd {
         Cmd::Status(m, d) => {
+            // A new state ends the last result (a new task started, or a pause).
+            if *mode != m || *detail != d {
+                caption.clear();
+                *caption_until = None;
+            }
             *mode = m;
             *detail = d;
             *pill_dirty = true;
         }
         Cmd::Caption(t) => {
-            *caption = t;
-            *caption_until = (!caption.is_empty()).then(|| Instant::now() + Duration::from_secs(4));
+            *caption = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+            *caption_until = (!caption.is_empty()).then(|| Instant::now() + caption_ttl(caption));
             *pill_dirty = true;
         }
         Cmd::AudioLevel(l) => {
@@ -1034,14 +1093,17 @@ pub fn render_preview_png(path: &std::path::Path) -> Result<(), String> {
     let raster = TextRaster::new();
     let mut overlay_buf = vec![0u8; (w * h * 4) as usize];
 
-    for (m, d, lvl, ox, oy) in [
-        (StatusMode::Listening, "Local Qwen4", 0.6f32, 20, 20),
-        (StatusMode::Acting, "Click Settings", 0.2f32, 340, 20),
-        (StatusMode::Paused, "Mouse moved", 0.0f32, 660, 20),
+    for (m, d, cap, lvl, ox, oy) in [
+        (StatusMode::Listening, "Local Qwen4", "", 0.6f32, 20, 20),
+        (StatusMode::Acting, "Click Settings", "", 0.2f32, 340, 20),
+        (StatusMode::Paused, "Mouse moved", "", 0.0f32, 660, 20),
+        (StatusMode::Listening, "Local Qwen4", "Opened Notepad, typed \"hello world\"", NO_MIC, 20, 470),
     ] {
-        let (pw, ph) = (290i32, 40i32);
+        let text = pill_text(&m, d, cap);
+        let tw = raster.as_ref().map_or(200, |r| r.measure_width(&text, PILL_FONT)) as f32;
+        let (pw, ph) = (pill_width(tw, lvl) as i32, 40i32);
         let mut pbuf = vec![0u8; (pw * ph * 4) as usize];
-        draw_pill(&mut pbuf, pw, ph, 1.0, &m, d, lvl, raster.as_ref());
+        draw_pill(&mut pbuf, pw, ph, 1.0, &m, &text, lvl, raster.as_ref());
         blend_over(&mut bg.px, w as usize, h as usize, &pbuf, pw as usize, ph as usize, ox, oy);
     }
 
@@ -1109,6 +1171,36 @@ fn blend_over(dst: &mut [u8], dw: usize, dh: usize, src: &[u8], sw: usize, sh: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pill_shows_the_last_result_then_the_state() {
+        let ready = StatusMode::Listening;
+        // The result was hidden behind the model's name before: detail always won.
+        assert_eq!(pill_text(&ready, "GUI-Owl", "Opened Notepad"), "Opened Notepad");
+        assert_eq!(pill_text(&ready, "GUI-Owl", ""), "Ready · GUI-Owl");
+        assert_eq!(pill_text(&StatusMode::Paused, "", ""), "Paused");
+        assert_eq!(pill_width(20.0, NO_MIC), PILL_MIN_W);
+        assert_eq!(pill_width(2_000.0, 0.5), PILL_MAX_W);
+        assert!(pill_width(200.0, NO_MIC) < pill_width(200.0, 0.0), "no bars, no room for them");
+        assert_eq!(caption_ttl("Opened Notepad"), Duration::from_millis(3_000));
+        assert!(caption_ttl(&"word ".repeat(40)) > Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_new_state_ends_the_last_result() {
+        let (mut mode, mut detail, mut caption) = (StatusMode::Listening, "m".to_string(), String::new());
+        let (mut until, mut level, mut shapes, mut ripples) = (None, 0.0, Vec::new(), Vec::new());
+        let (mut pd, mut ad) = (false, false);
+        let mut apply = |cmd: Cmd, mode: &mut StatusMode, detail: &mut String, caption: &mut String| {
+            apply_cmd(cmd, mode, detail, caption, &mut until, &mut level, &mut shapes, &mut ripples, &mut pd, &mut ad)
+        };
+        apply(Cmd::Caption("Opened\nNotepad".into()), &mut mode, &mut detail, &mut caption);
+        assert_eq!(caption, "Opened Notepad");
+        apply(Cmd::Status(StatusMode::Listening, "m".into()), &mut mode, &mut detail, &mut caption);
+        assert_eq!(caption, "Opened Notepad", "the same state again keeps it");
+        apply(Cmd::Status(StatusMode::Acting, "Click".into()), &mut mode, &mut detail, &mut caption);
+        assert!(caption.is_empty());
+    }
 
     #[test]
     fn preview_renders_valid_png() {
