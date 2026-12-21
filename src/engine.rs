@@ -524,6 +524,14 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
             ov.clear();
             continue;
         }
+        // "stop" with nothing running: hush the voice, do not hand "stop" to the model as a task.
+        if cmd.eq_ignore_ascii_case("stop") || cmd.eq_ignore_ascii_case("cancel") {
+            if let Some(sp) = spk.as_ref() {
+                sp.stop();
+            }
+            ov.set_status(StatusMode::Listening, session.label());
+            continue;
+        }
         if tk.is_paused() {
             tk.resume();
         }
