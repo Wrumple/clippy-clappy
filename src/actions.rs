@@ -84,6 +84,13 @@ pub enum Action {
     WaitOpened {
         timeout_ms: u64,
     },
+    /// Close the windows of an app the user named ("close notepad"), as its X button would:
+    /// the app still asks to save. `all` = every such window, else the front one. Only the
+    /// reflex planner builds this.
+    CloseWindow {
+        app: String,
+        all: bool,
+    },
 }
 
 pub fn resolve_point(x: i32, y: i32, normalized: bool, monitor: Rect) -> (i32, i32) {
@@ -1371,6 +1378,26 @@ pub fn run_batch(
                     } else {
                         Err(format!("Windows kept {} in the background", w.title))
                     }
+                }
+            }
+            Action::CloseWindow { app, all } => {
+                let wins: Vec<ground::WinInfo> = ground::list_all_windows(extra_private)
+                    .into_iter()
+                    .filter(|w| crate::reflex::names_window(app, &w.process, &w.title))
+                    .take(if *all { usize::MAX } else { 1 })
+                    .collect();
+                if wins.is_empty() {
+                    Err(format!("no {app} window is open"))
+                } else if dry_run {
+                    Ok(format!("dry-run close {} window(s) of {app}", wins.len()))
+                } else {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+                    for w in &wins {
+                        hooks.status(&format!("Close {}", w.title));
+                        let _ = unsafe { PostMessageW(Some(w.h()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    }
+                    Ok(format!("closed {} window(s) of {app}", wins.len()))
                 }
             }
             Action::WaitOpened { timeout_ms } => {

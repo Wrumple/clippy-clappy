@@ -218,7 +218,7 @@ pub fn classify_intent(prompt: &str) -> Intent {
 
     // Conversational greetings, thanks, and general questions (text-only ~300 ms!).
     const CHAT_EXACT: &[&str] = &[
-        "hi", "hello", "hey", "yo", "sup", "thanks", "thank you", "cool", "nice", "awesome",
+        "hi", "hello", "hey", "yo", "sup", "thanks", "thank you", "cool", "nice", "awesome", "help",
         "good morning", "good afternoon", "good evening", "how are you", "who are you",
         "what can you do", "are you there", "you there",
     ];
@@ -616,13 +616,16 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "refresh" | "reload" | "reload page" | "refresh page" => Some(("Refreshed", "ctrl+r")),
         "go back" | "back" => Some(("Went back", "alt+left")),
         "go forward" | "forward" => Some(("Went forward", "alt+right")),
-        "copy" => Some(("Copied", "ctrl+c")),
-        "paste" => Some(("Pasted", "ctrl+v")),
-        "cut" => Some(("Cut", "ctrl+x")),
-        "undo" => Some(("Undid", "ctrl+z")),
-        "redo" => Some(("Redid", "ctrl+y")),
-        "select all" => Some(("Selected all", "ctrl+a")),
-        "save" | "save file" => Some(("Saved", "ctrl+s")),
+        "copy" | "copy that" | "copy this" | "copy it" => Some(("Copied", "ctrl+c")),
+        "paste" | "paste it" | "paste that" | "paste here" | "paste it here" => Some(("Pasted", "ctrl+v")),
+        "cut" | "cut that" | "cut this" | "cut it" => Some(("Cut", "ctrl+x")),
+        "undo" | "undo that" | "undo it" | "undo this" => Some(("Undid", "ctrl+z")),
+        "redo" | "redo that" | "redo it" => Some(("Redid", "ctrl+y")),
+        "select all" | "select everything" | "select all text" => Some(("Selected all", "ctrl+a")),
+        "save" | "save file" | "save it" | "save this" | "save the file" => Some(("Saved", "ctrl+s")),
+        "save as" | "save this as" | "save it as" => Some(("Opened Save as", "ctrl+shift+s")),
+        "screenshot" | "take a screenshot" | "take screenshot" | "snip" | "screen snip"
+        | "grab the screen" => Some(("Snipping", "win+shift+s")),
         "find" | "open find" => Some(("Opened find", "ctrl+f")),
         "zoom in" => Some(("Zoomed in", "ctrl+plus")),
         "zoom out" => Some(("Zoomed out", "ctrl+minus")),
@@ -1058,11 +1061,107 @@ pub fn plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
     if let Some(p) = try_match(prompt) {
         return Ok(Some(p));
     }
+    if let Some(p) = close_plan(prompt)? {
+        return Ok(Some(p));
+    }
     if let Some(req) = req {
         return Ok(installed_target(&req)?.map(opened));
     }
     let stripped = strip_conversational_wrappers(prompt);
     plan_chain(stripped.trim())
+}
+
+/// "close notepad", "quit spotify", "close all chrome windows": the app's name and whether
+/// every window of it is meant.
+fn close_request(prompt: &str) -> Option<(String, bool)> {
+    let stripped = strip_conversational_wrappers(prompt);
+    let low = stripped.trim().trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase();
+    if [" and ", " then ", ", ", "; "].iter().any(|sep| low.contains(sep)) {
+        return None;
+    }
+    let mut name = ["close ", "quit ", "exit "].iter().find_map(|v| low.strip_prefix(v))?.trim();
+    let mut all = false;
+    loop {
+        let before = name;
+        for lead in ["the ", "my ", "out of ", "all ", "every "] {
+            if let Some(rest) = name.strip_prefix(lead) {
+                all |= matches!(lead, "all " | "every ");
+                name = rest.trim_start();
+            }
+        }
+        for tail in [" windows", " window", " app", " apps", " application", " program"] {
+            if let Some(rest) = name.strip_suffix(tail) {
+                all |= tail == " windows" || tail == " apps";
+                name = rest.trim_end();
+            }
+        }
+        if name == before {
+            break;
+        }
+    }
+    let on_screen = name.split_whitespace().any(|t| ON_SCREEN_WORDS.contains(&t));
+    if name.is_empty() || on_screen || name.split_whitespace().count() > 3 {
+        return None;
+    }
+    Some((name.to_string(), all))
+}
+
+/// Whether a window (its process and title) belongs to the app called `name`. Stricter than
+/// "switch to": a wrong guess closes somebody's work, so "code" must not match a terminal
+/// titled "Claude Code". The process name ("notepad" for notepad.exe) or the app part of the
+/// title ("Untitled - Notepad", "Inbox – Outlook") has to be the name.
+pub fn names_window(name: &str, process: &str, title: &str) -> bool {
+    let squash = |s: &str| s.to_ascii_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let want = squash(name);
+    if want.len() < 2 {
+        return false;
+    }
+    let stem = process.rsplit(['\\', '/']).next().unwrap_or(process);
+    let stem = stem.get(..stem.len().saturating_sub(4)).filter(|_| stem.to_ascii_lowercase().ends_with(".exe")).unwrap_or(stem);
+    if squash(stem) == want {
+        return true;
+    }
+    let app_part = [" - ", " \u{2013} ", " \u{2014} "]
+        .iter()
+        .filter_map(|sep| title.rfind(sep).map(|i| &title[i + sep.len()..]))
+        .min_by_key(|tail| tail.len())
+        .unwrap_or(title);
+    squash(app_part) == want || squash(title) == want
+}
+
+/// "close notepad": its windows when one is open; "Notepad is not open" when it is an app of
+/// this PC without a window; anything else ("close the sidebar") is not ours.
+fn close_plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
+    let Some((name, all)) = close_request(prompt) else {
+        return Ok(None);
+    };
+    let open = crate::ground::list_all_windows(&[])
+        .iter()
+        .filter(|w| names_window(&name, &w.process, &w.title))
+        .count();
+    let label = match crate::apps::find(&name, crate::apps::STRONG_MATCH) {
+        crate::apps::Lookup::Found(app) => app.name,
+        _ => match well_known_app(&name) {
+            Some((_, label)) => label.to_string(),
+            None if open > 0 => name
+                .split_whitespace()
+                .map(|w| {
+                    let mut c = w.chars();
+                    c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => return Ok(None),
+        },
+    };
+    if open == 0 {
+        return Err(format!("{label} is not open"));
+    }
+    let n = if all { open } else { 1 };
+    Ok(Some(ReflexPlan {
+        summary: if n > 1 { format!("Closed {n} {label} windows") } else { format!("Closed {label}") },
+        actions: vec![Action::CloseWindow { app: name, all }],
+    }))
 }
 
 fn split_first_step(raw: &str) -> Option<(&str, &str)> {
@@ -1456,6 +1555,22 @@ mod tests {
         assert_eq!(key("press the road"), "-");
         let s = try_match("scroll right").unwrap();
         assert!(matches!(&s.actions[0], Action::ScrollFront { dy: 0, dx: 6 }));
+    }
+
+    #[test]
+    fn close_names_the_app_not_any_window_that_mentions_it() {
+        assert_eq!(close_request("close notepad"), Some(("notepad".into(), false)));
+        assert_eq!(close_request("Please quit Spotify"), Some(("spotify".into(), false)));
+        assert_eq!(close_request("close all the chrome windows"), Some(("chrome".into(), true)));
+        assert_eq!(close_request("close this"), None);
+        assert_eq!(close_request("close the first tab"), None);
+        assert_eq!(close_request("close notepad and open paint"), None);
+        assert!(names_window("notepad", "Notepad.exe", "Untitled - Notepad"));
+        assert!(names_window("chrome", "chrome.exe", "Inbox - Gmail - Google Chrome"));
+        assert!(names_window("outlook", "olk.exe", "Inbox \u{2013} Outlook"));
+        assert!(names_window("task manager", "Taskmgr.exe", "Task Manager"));
+        assert!(!names_window("code", "WindowsTerminal.exe", "Claude Code"));
+        assert!(!names_window("note", "notepad.exe", "Untitled - Notepad"));
     }
 
     #[test]
