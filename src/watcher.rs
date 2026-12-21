@@ -176,39 +176,16 @@ impl Drop for ActivityWatcher {
 mod tests {
     use super::*;
 
-    /// A window that comes to the front is in the timeline: run on a hidden desktop, it opens
-    /// a console window there (`cargo test --lib watcher_live -- --ignored`).
+    /// Watches what the user brings to the front for `CLAPPY_WATCH_PASSIVE` seconds (default
+    /// 30) and prints the timeline; opens nothing. A hidden desktop has no foreground window,
+    /// so this runs on the real one: `cargo test --lib watcher_live -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn watcher_live() {
-        use std::os::windows::process::CommandExt;
         let w = ActivityWatcher::start(Vec::new());
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        // Passive: only watch what the user does for that many seconds, open nothing.
-        if let Some(secs) = std::env::var("CLAPPY_WATCH_PASSIVE").ok().and_then(|v| v.parse().ok()) {
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-            println!("{}", w.summary().unwrap_or_default());
-            return;
-        }
-        let mut child = std::process::Command::new("cmd.exe")
-            .args(["/k", "title clappy-watch-probe"])
-            .creation_flags(0x10) // CREATE_NEW_CONSOLE
-            .spawn()
-            .unwrap();
-        let end = Instant::now() + std::time::Duration::from_secs(5);
-        let mut seen = None;
-        while Instant::now() < end {
-            if let Some(s) = w.summary()
-                && s.contains("clappy-watch-probe")
-            {
-                seen = Some(s);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        println!("{seen:?}");
-        assert!(seen.is_some(), "timeline: {:?}", w.summary());
+        let secs = std::env::var("CLAPPY_WATCH_PASSIVE").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        println!("{}", w.summary().unwrap_or_default());
     }
 
     #[test]
