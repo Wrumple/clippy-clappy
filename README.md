@@ -54,7 +54,9 @@ set an API key for a cloud one.
 | "type alice in the name field", "check remember me", "set color to green" | **No model.** The fields, check boxes, lists, drop-downs, menus and buttons Windows lists for the window in front | 0.24 s typical |
 | "open the file menu and click print", "fill in name with Bob and city with Oslo" | **No model.** One step at a time, each against the window as it is then | 0.1 to 0.8 s |
 | "find the doc that has invoice in it", "which file mentions warranty" | **No model.** Windows Search, by name and by contents, shown in its folder | 0.1 to 0.3 s |
-| "scroll down", "snap left", "new tab", "close window", "search for rust let chains" | **No model.** A key, a scroll or a page | 15 to 31 ms |
+| "scroll down", "snap left", "new tab", "copy that", "take a screenshot", "press page down", "search for rust let chains" | **No model.** A key, a scroll or a page | 15 to 31 ms |
+| "type salt and pepper and press enter" | **No model.** The words as said, "and" included | 15 to 40 ms |
+| "close notepad", "quit spotify", "close all chrome windows" | **No model.** The app's own windows, as their X button would (the app still asks to save) | about 20 ms |
 | "Open Settings and check Windows Update" | **Model.** The app is opened first, then the model looks at the screen and clicks, step by step | 1.4 to 3.8 s a step |
 | "what does this say?" | **Model.** The front window's text and a picture | one reply |
 | "show me the camera", "place my name over my head", "play rock paper scissors" | **Model** for the game. A camera window, a label that follows your face, a round it referees from the picture | about 3 s a read |
@@ -63,12 +65,13 @@ set an API key for a cloud one.
 Times are from a laptop with integrated graphics; [Measured](#measured) has the details and the
 weak spots.
 
-Press **Ctrl+Alt+Space** for the command bar. Type while a task runs to steer it. `--voice`
+Press **Ctrl+Alt+Space** for the command bar. Type while a task runs to steer it. Up and Down
+bring back earlier commands. `--voice`
 listens through the microphone with Windows' offline speech recognition; `--speak` reads replies
 aloud. `--dry-run` shows what it would do and sends no clicks or keys.
 
 <p align="center">
-  <img src="assets/overlay.png" width="640" alt="The status pill in its three states (Listening, Acting, Paused) and the marks drawn where a click or typing is about to land."><br>
+  <img src="assets/overlay.png" width="640" alt="The status pill in its states (Ready, Acting, Paused, and the last result) and the marks drawn where a click or typing is about to land."><br>
   <sub>What it draws on your screen while it works: a status pill and a mark where it is about to act. The model never sees them.</sub>
 </p>
 

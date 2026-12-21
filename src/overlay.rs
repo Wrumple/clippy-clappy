@@ -1094,10 +1094,10 @@ pub fn render_preview_png(path: &std::path::Path) -> Result<(), String> {
     let mut overlay_buf = vec![0u8; (w * h * 4) as usize];
 
     for (m, d, cap, lvl, ox, oy) in [
-        (StatusMode::Listening, "Local Qwen4", "", 0.6f32, 20, 20),
+        (StatusMode::Listening, "GUI-Owl-1.5-4B", "", 0.6f32, 20, 20),
         (StatusMode::Acting, "Click Settings", "", 0.2f32, 340, 20),
-        (StatusMode::Paused, "Mouse moved", "", 0.0f32, 660, 20),
-        (StatusMode::Listening, "Local Qwen4", "Opened Notepad, typed \"hello world\"", NO_MIC, 20, 470),
+        (StatusMode::Paused, "Mouse moved", "", NO_MIC, 660, 20),
+        (StatusMode::Listening, "GUI-Owl-1.5-4B", "Opened Notepad, typed \"hello world\"", NO_MIC, 20, 470),
     ] {
         let text = pill_text(&m, d, cap);
         let tw = raster.as_ref().map_or(200, |r| r.measure_width(&text, PILL_FONT)) as f32;
