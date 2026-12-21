@@ -141,6 +141,27 @@ pub trait VisionModelSession {
     }
 }
 
+/// The session when no model can be reached: commands that need no model (open, type, find,
+/// window controls) still run, and a prompt that needs one is answered with
+/// [`crate::local_server::NO_MODEL`].
+pub struct NoModelSession;
+
+impl VisionModelSession for NoModelSession {
+    fn label(&self) -> &str {
+        "no model"
+    }
+
+    fn step(
+        &mut self,
+        _user_text: Option<&str>,
+        _frame: Option<&TurnFrame>,
+        _tool_results: &[ToolResultMsg],
+        _on_token: &mut dyn FnMut(&str),
+    ) -> Result<ModelTurn, String> {
+        Err(crate::local_server::NO_MODEL.into())
+    }
+}
+
 /// Fast 150 ms TCP probe so discovery never stalls when no local server is running.
 fn tcp_alive(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -407,10 +428,8 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
                 return Ok(local);
             }
             if cfg.local_only {
-                return Err(
-                    "no local model server running on 127.0.0.1 (checked Ollama :11434, llama.cpp :8080/:8081, LM Studio :1234, vLLM :8000). Start one or pass --endpoint http://127.0.0.1:<port>."
-                        .into(),
-                );
+                // read by a person in another program's card (`--rpc`): the label, not the manual
+                return Err(crate::local_server::NO_MODEL.into());
             }
             if env_nonempty("OPENAI_API_KEY").is_some() {
                 let mut c = cfg.clone();

@@ -83,7 +83,8 @@ aloud. `--dry-run` shows what it would do and sends no clicks or keys.
     (1234), vLLM or SGLang (8000) are found by themselves, any other with `--endpoint`,
   - a cloud model: set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or
     `OPENROUTER_API_KEY`.
-- A graphics card with Vulkan for the local model at the speeds below.
+- A graphics card with Vulkan for the local model at the speeds below. With none, or with a
+  card that is full, the model runs on the CPU, slower.
 - File search uses the Windows Search index. The camera view needs a webcam. `--voice` needs a
   Windows speech language installed.
 
@@ -114,6 +115,12 @@ that order).
 
 The server is started hidden when a task first needs it, with the whole model on the graphics
 card. `--server-start` starts it ahead of time and leaves it running.
+
+It goes on one card or the CPU, never split and never spilled into shared memory: the card the
+screen is on when the model fits in its free memory (its files plus 1 GiB), else the CPU. A
+server on the CPU moves to the card at the next `--server-start` once there is room, while it
+is answering nobody. `--server-stop` ends it and frees its memory at once. `CLIPPY_CLAPPY_DEVICE`
+names where it runs: `cpu`, a device (`Vulkan1`) or part of a card's name.
 
 <details>
 <summary><b>A cloud model, or a server of your own</b></summary>
@@ -198,6 +205,8 @@ GUI-Owl-1.5-4B Q4_K_M with the f16 mmproj on llama-server.
 | 560x560 close-up crop | 0.8 to 1.3 ms |
 | A check that finds the screen unchanged | 19 to 31 µs |
 | The list of controls on screen | 11 to 33 ms |
+| The model on a Radeon RX 7900 XT: load, card memory | 14.2 s, 3.9 GB |
+| Model speed there, a 380-token text answered in 200 tokens | 168 tokens/s writing, 1.0 to 1.2 s in all |
 
 **Where it is weak.** The reflexes carry it. With them off (`--no-reflex`) the 4B model alone
 gets 15 of the same 45 practice-form tasks right, and a typing task only the model could do went

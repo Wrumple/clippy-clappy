@@ -194,12 +194,86 @@ pub fn monitors() -> Vec<Monitor> {
     out
 }
 
+/// True while a fullscreen game or presentation is in front on the screen the owner sees.
+/// Windows answers for the calling thread's desktop, and a desktop with no shell on it (a hidden
+/// one an agent works on) reads as busy whatever is on the screen: off the input desktop the
+/// question is put from a thread moved onto it. Where that cannot be done the answer is the one
+/// for this desktop, as before.
 pub fn is_fullscreen_game() -> bool {
+    fn ask() -> bool {
+        unsafe {
+            matches!(
+                SHQueryUserNotificationState(),
+                Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY)
+            )
+        }
+    }
+    if on_input_desktop() {
+        return ask();
+    }
+    std::thread::spawn(|| {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, DESKTOP_ACCESS_FLAGS, GetThreadDesktop, OpenInputDesktop, SetThreadDesktop,
+        };
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        unsafe {
+            let Ok(own) = GetThreadDesktop(GetCurrentThreadId()) else {
+                return ask();
+            };
+            // DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
+            let Ok(input) = OpenInputDesktop(Default::default(), false, DESKTOP_ACCESS_FLAGS(0x0001 | 0x0040)) else {
+                return ask();
+            };
+            let moved = SetThreadDesktop(input).is_ok();
+            let busy = ask();
+            if moved {
+                let _ = SetThreadDesktop(own);
+            }
+            let _ = CloseDesktop(input);
+            busy
+        }
+    })
+    .join()
+    .unwrap_or(true)
+}
+
+/// Whether the calling thread is on the desktop the owner's input goes to. True when Windows
+/// will not say (the lock screen): the caller then asks on its own desktop.
+fn on_input_desktop() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_ACCESS_FLAGS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
+        OpenInputDesktop, UOI_NAME,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    unsafe fn name(h: HDESK) -> Option<Vec<u16>> {
+        let mut buf = [0u16; 256];
+        unsafe {
+            GetUserObjectInformationW(
+                HANDLE(h.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * 2) as u32,
+                None,
+            )
+            .ok()?;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(buf[..len].to_vec())
+    }
     unsafe {
-        matches!(
-            SHQueryUserNotificationState(),
-            Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY)
-        )
+        let Ok(own) = GetThreadDesktop(GetCurrentThreadId()) else {
+            return true;
+        };
+        let Ok(input) = OpenInputDesktop(Default::default(), false, DESKTOP_ACCESS_FLAGS(0x0001)) else {
+            return true;
+        };
+        let same = match (name(own), name(input)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let _ = CloseDesktop(input);
+        same
     }
 }
 
@@ -953,5 +1027,42 @@ mod tests {
         let mut b = a.clone();
         b.fill(Rect::new(0, 0, 100, 100), [250, 250, 250]);
         assert!(frame_diff(&ta, &thumbnail(&b)) > 0.2);
+    }
+
+    /// A thread on a desktop of its own (no shell there) is told what is in front on the screen
+    /// the owner sees, not that its own desktop is busy.
+    #[test]
+    fn a_hidden_desktop_asks_about_the_screen_the_owner_sees() {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, GetThreadDesktop, SetThreadDesktop,
+        };
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        if !input_desktop_open() || !on_input_desktop() {
+            return; // a locked session, or a test run that is itself off the input desktop
+        }
+        let here = is_fullscreen_game();
+        let name: Vec<u16> = format!("clippy-clappy-test-{}\0", std::process::id()).encode_utf16().collect();
+        let there = std::thread::spawn(move || unsafe {
+            let own = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+            // GENERIC_ALL
+            let hidden = CreateDesktopW(
+                windows::core::PCWSTR(name.as_ptr()),
+                windows::core::PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                0x1000_0000,
+                None,
+            )
+            .unwrap();
+            SetThreadDesktop(hidden).unwrap();
+            let seen = (on_input_desktop(), is_fullscreen_game());
+            SetThreadDesktop(own).unwrap();
+            let _ = CloseDesktop(hidden);
+            seen
+        })
+        .join()
+        .unwrap();
+        assert!(!there.0, "a desktop of its own is not the input desktop");
+        assert_eq!(there.1, here, "the answer is the input desktop's");
     }
 }

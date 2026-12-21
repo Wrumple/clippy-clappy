@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.14.0
+
+A PC with two graphics cards, a card that is already full, and a PC with no model yet.
+
+- **One card, by name.** The model server was started with no device, so llama.cpp spread the
+  model over every card it saw. It now goes on the card the screen is on (`--device Vulkan0`),
+  never split over two: a second card that another program switches off took the server with it.
+- **A full card sends the model to the CPU.** Before the start the card's free memory is read
+  (`llama-server --list-devices`). The model needs its files plus 1 GiB; when that is not free
+  (a big model or a game is on the card) the server starts on the CPU instead of spilling into
+  shared memory, which is slower than the CPU and slows what is already on the card.
+- **Back to the card by itself.** `--server-start` moves a server that was put on the CPU onto
+  the card once the model fits there, and only while it is answering nobody.
+- **`--server-stop`** ends the installed server, so its card memory is free at once. Only the
+  process whose program is `%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe` is ended.
+- **`CLIPPY_CLAPPY_DEVICE`** names where it runs: `cpu`, a device (`Vulkan1`) or part of a
+  card's name (`quadro`). A named card that is full or not there is still never swapped for
+  another card.
+- **`--rpc` starts with no model.** It ended at once when no model could be reached, so opening
+  apps, typing, finding files and a window's own controls did not work either. They work now; a
+  prompt that needs the model is answered "No local model", and the model is looked for again
+  on the next such prompt (at most every 5 s).
+- **`--doctor`** lists the cards, the card the screen is on, what the model needs and where it
+  would start, and says what is missing ("no model: put a .gguf (and its mmproj) in ...").
+
+Tests: 5 new unit tests (the device list, the choice of card or CPU, whose `llama-server.exe`
+is ours). `tests/server_live.rs` starts the real `llama-server` with a stand-in model on its
+own port (never 8080): on the screen's card, on the CPU, detached and stopped. It runs only
+when `CLIPPY_CLAPPY_TEST_MODEL` names a .gguf, and its last step ends every installed server
+that runs.
+
+- **Fast on a busy PC.** On a card the server now runs above normal priority. Its CPU work
+  there is one thread feeding the card, and at normal priority a busy CPU starved it: while
+  compilers held the CPU at 100%, 9-17 tok/s at normal and 168 tok/s above normal. On the CPU it
+  stays at normal.
+
+- **`--server-start` returns when read through a pipe.** The server it leaves running held the
+  caller's output pipe, so a script that captured the output waited until the server ended.
+
+Measured with GUI-Owl-1.5-4B Q4_K_M and its f16 mmproj on an RX 7900 XT (20 GB), CPU at 100%
+from other work: the model loads in 14.2 s (7.6 s the second time) and holds 3,888 MiB of the card (its files are
+3,180 MiB, so the 1 GiB of headroom covers it with 316 MiB to spare); a 380-token text answered
+in 200 tokens takes 1.0-1.2 s at 168 tok/s.
+
+Known limits: the CPU start was tried with a stand-in model only: its speed with the real 4B
+model on an 8-core CPU is not measured.
+
 ## 0.13.1
 
 Ready to be downloaded by someone who has never seen it.

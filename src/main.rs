@@ -45,7 +45,10 @@ VOICE & CONVERSATION:
   --inspect-hwnd <n>   Inspect a specific window HWND (agent/terminal TLDR) and exit with --once
 
 LOCAL SERVER:
-  --server-start       Start persistent local Vulkan llama-server in the background and exit
+  --server-start       Start the local llama-server in the background and exit: on the screen's card
+                       when the model fits in its free memory, else on the CPU (CLIPPY_CLAPPY_DEVICE
+                       names a card or cpu)
+  --server-stop        End that server: its card memory is free at once
 
 SAFETY & CONTROL:
   --private <proc>     Extra process name to black out & block input on (repeatable)
@@ -74,6 +77,7 @@ fn main() -> ExitCode {
     let mut smoke = false;
     let mut benchmark = false;
     let mut server_start = false;
+    let mut server_stop = false;
     let mut rpc_mode = false;
     let mut render_overlay: Option<PathBuf> = None;
     let mut read_hands: Option<PathBuf> = None;
@@ -220,6 +224,10 @@ fn main() -> ExitCode {
                 server_start = true;
                 Ok(())
             }
+            "--server-stop" => {
+                server_stop = true;
+                Ok(())
+            }
             "--no-overlay" => {
                 cfg.use_overlay = false;
                 Ok(())
@@ -267,6 +275,8 @@ fn main() -> ExitCode {
         overlay::render_preview_png(&path).map(|()| println!("wrote {}", path.display()))
     } else if rpc_mode {
         rpc::run(cfg)
+    } else if server_stop {
+        engine::stop_local_server()
     } else if server_start {
         engine::start_local_server_detached()
     } else if let Some(dir) = read_hands {

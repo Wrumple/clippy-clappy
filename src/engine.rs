@@ -101,8 +101,9 @@ fn boot_managed_server(
         .map(str::to_string)
         .unwrap_or_else(|| srv.model_name.clone());
     eprintln!(
-        "[server] ready in {} ms (Vulkan GPU offload, Flash Attention ON)",
-        t0.elapsed().as_millis()
+        "[server] ready in {} ms on {}",
+        t0.elapsed().as_millis(),
+        srv.placement.words()
     );
     let resolved = ResolvedBackend {
         kind: BackendKind::Local,
@@ -117,21 +118,44 @@ fn boot_managed_server(
 
 /// Start a persistent local Vulkan `llama-server` daemon (`--server-start`).
 pub fn start_local_server_detached() -> Result<(), String> {
+    let assets = local_server::find_installed_assets();
     if local_server::health_ok(DEFAULT_LOCAL_PORT) {
-        println!("Local llama-server is already running on http://127.0.0.1:{DEFAULT_LOCAL_PORT}");
-        return Ok(());
+        // A server put on the CPU because the card was full moves to the card once the model
+        // fits there, and only while it is answering nobody.
+        let on_cpu = local_server::running_state().is_some_and(|(device, _, _)| device == "cpu");
+        let card = assets
+            .as_ref()
+            .filter(|_| on_cpu)
+            .map(local_server::placement_now)
+            .filter(|p| matches!(p, local_server::Placement::Card(_)));
+        if card.is_none() || !local_server::server_idle(DEFAULT_LOCAL_PORT) {
+            println!("Local llama-server is already running on http://127.0.0.1:{DEFAULT_LOCAL_PORT}");
+            return Ok(());
+        }
+        local_server::stop_installed_server();
     }
-    let assets = local_server::find_installed_assets()
-        .ok_or("no local llama-server.exe + GGUF model found under %LOCALAPPDATA%\\ClippyClappy")?;
+    let assets = assets.ok_or_else(local_server::install_gap)?;
     let t0 = Instant::now();
+    // the server outlives this program: it must not hold the pipes this program was given
+    local_server::keep_std_handles_from_children();
     let srv = ManagedLlamaServer::start_detached(&assets, DEFAULT_LOCAL_PORT, 4096)?;
     println!(
-        "Started local Vulkan llama-server ({}) on http://127.0.0.1:{} in {} ms",
+        "Started local llama-server ({}) on http://127.0.0.1:{} in {} ms on {}",
         srv.model_name,
         srv.port,
-        t0.elapsed().as_millis()
+        t0.elapsed().as_millis(),
+        srv.placement.words()
     );
     srv.detach();
+    Ok(())
+}
+
+/// End the installed model server (`--server-stop`): its card memory is free at once.
+pub fn stop_local_server() -> Result<(), String> {
+    match local_server::stop_installed_server() {
+        0 => println!("No local llama-server of Clippy Clappy's is running"),
+        n => println!("Stopped local llama-server ({n} process{})", if n == 1 { "" } else { "es" }),
+    }
     Ok(())
 }
 
@@ -2041,17 +2065,38 @@ pub fn run_doctor(cfg: &RunConfig) -> Result<(), String> {
     }
 
     match local_server::find_installed_assets() {
-        Some(a) => println!(
-            "Installed local engine: {} · model={} · mmproj={}",
-            a.server_exe.display(),
-            a.model_name,
-            a.mmproj_gguf
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("none")
-        ),
-        None => println!("Installed local engine: none found under %LOCALAPPDATA%\\ClippyClappy"),
+        Some(a) => {
+            println!(
+                "Installed local engine: {} · model={} · mmproj={}",
+                a.server_exe.display(),
+                a.model_name,
+                a.mmproj_gguf
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("none")
+            );
+            println!(
+                "Model placement: needs {} MiB of a card; would start on {}",
+                local_server::need_mib(&a),
+                local_server::placement_now(&a).words()
+            );
+        }
+        None => println!("Installed local engine: {}", local_server::install_gap()),
+    }
+    if let Some(server) = local_server::installed_server_exe() {
+        let screen = local_server::display_adapter().unwrap_or_else(|| "unknown".into());
+        let devices = local_server::list_devices(&server);
+        println!("Graphics cards llama-server lists ({}; the screen is on {screen}):", devices.len());
+        for d in &devices {
+            println!("  {}: {} ({} MiB, {} MiB free)", d.id, d.name, d.total_mib, d.free_mib);
+        }
+    }
+    if local_server::health_ok(DEFAULT_LOCAL_PORT)
+        && let Some((device, name, why)) = local_server::running_state()
+    {
+        let why = if why.is_empty() { String::new() } else { format!(": {why}") };
+        println!("Clippy Clappy's server runs on {name} ({device}{why})");
     }
 
     let locals = providers::discover_local_servers();
