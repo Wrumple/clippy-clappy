@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.15.0
+
+More everyday commands with no model, results you can see, and a command bar that edits like a
+text box.
+
+- **The pill shows what was done.** "Opened Notepad", a reply, "Chrome is not installed". Before,
+  results never appeared: the model's name always took the spot. A result stays up for 3 to 12 s
+  by its length. Idle, the pill says "Ready" (not "Listening"), shows the microphone bars only
+  when voice is on, and is as wide as its text.
+- **Close an app with no model.** "close notepad", "quit spotify" and "close all chrome windows"
+  take about 20 ms. The app still asks to save. With no window open it says "Chrome is not
+  open". "close vs code" finds Code's windows by the app's own name.
+- **Typing as said.** "type salt and pepper and press enter" types "salt and pepper", "and"
+  included, then presses Enter. Before, it went to the model: 10 to 30 s, and the words were
+  sometimes typed several times.
+- **More phrases skip the model:** copy that, paste it, undo that, save it, save as, take a
+  screenshot, full screen, minimize everything, new window, private window, print, rename, emoji
+  picker, Run, bookmark, address bar, scroll left or right, and more volume phrasings.
+- **Keys as people say them:** "press the enter key", "page down", "control shift t", "ctrl + c".
+  "and" joins modifiers only ("control and c"); "tab and enter" stays two presses.
+- **"scroll down"** scrolls the window in front without moving the mouse when the pointer is
+  already over it.
+- **"open powershell" and "open cmd"** no longer ask to confirm a launch you typed yourself.
+- **Command bar.** Up and Down bring back earlier commands, Ctrl+Backspace deletes a word, Ctrl+A
+  selects all, and the "New task" placeholder shows. The program now carries the Windows
+  common-controls 6 manifest (`build.rs`), so the bar and confirm boxes are the current controls.
+  "stop" typed with nothing running is not sent to the model.
+- **Stop from another program** (`--rpc`) ends the task that is running. Before, it waited for
+  that task to finish and ended the next one.
+- **Faster start.** Finding the model: 600 ms down to 155 ms, every local server port is checked
+  at once. No command waits on the Start menu list any more: it was re-read every 2 minutes, which
+  cost that command 180 to 660 ms. A just-installed app is still found.
+- **Quieter when idle.** The window timeline reacts to window switches instead of checking 4 times
+  a second, and the overlay wakes every 250 ms instead of every 80 ms.
+- **`--speak --once`** waits until the sentence has been spoken. Before, it cut off after 900 ms.
+
+Tests: 76 unit tests pass (4 live tests ignored). Checked with the real program and `--dry-run`:
+"close notepad", "type salt and pepper and press enter", "press the enter key", "press control
+shift t", "press ctrl + c", "copy that", "scroll down" and "page down" answer in 8 to 12 ms with
+no model.
+
+Known limits: stopping a real model task mid-run, `--speak` aloud, and the e2e suites were not
+run. "lock my computer", brightness and "set a timer" still go to the model. The window timeline
+records window switches, not title changes inside one window (browser tabs).
+
 ## 0.14.0
 
 A PC with two graphics cards, a card that is already full, and a PC with no model yet.
