@@ -46,7 +46,7 @@
       <text x="374" y="433" text-anchor="middle">Local or cloud model</text>
     </g>
 
-    <text x="80" y="566" font-size="22" fill="#8fa3bf">github.com/tutlouise/clippy-clappy</text>
+    <text x="80" y="566" font-size="22" fill="#8fa3bf">github.com/Wrumple/clippy-clappy</text>
 
     <!-- the card -->
     <rect x="716" y="104" width="488" height="432" rx="18" fill="#0b111b" stroke="#24405a" stroke-width="2"/>

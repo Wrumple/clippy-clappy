@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tutlouise/clippy-clappy/releases/latest"><img src="https://img.shields.io/github/v/release/tutlouise/clippy-clappy?style=flat-square&label=release&labelColor=0d1420&color=5eead4" alt="Latest release"></a>
-  <a href="https://github.com/tutlouise/clippy-clappy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tutlouise/clippy-clappy/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0d1420" alt="CI"></a>
+  <a href="https://github.com/Wrumple/clippy-clappy/releases/latest"><img src="https://img.shields.io/github/v/release/Wrumple/clippy-clappy?style=flat-square&label=release&labelColor=0d1420&color=5eead4" alt="Latest release"></a>
+  <a href="https://github.com/Wrumple/clippy-clappy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Wrumple/clippy-clappy/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0d1420" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5eead4?style=flat-square&labelColor=0d1420" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/Windows-11-60a5fa?style=flat-square&labelColor=0d1420" alt="Windows 11">
   <img src="https://img.shields.io/badge/model-local%20or%20cloud-b6c2d6?style=flat-square&labelColor=0d1420" alt="Local or cloud model">
@@ -27,7 +27,7 @@
 
 ## Quick start
 
-1. Download the zip from [Releases](https://github.com/tutlouise/clippy-clappy/releases/latest)
+1. Download the zip from [Releases](https://github.com/Wrumple/clippy-clappy/releases/latest)
    and unpack it anywhere.
 2. In that folder, in PowerShell:
 
@@ -232,12 +232,12 @@ over whenever you like:
 
 The release is not code-signed, so Windows SmartScreen may warn about the download. Release zips
 carry a build attestation you can check with
-`gh attestation verify <zip> -R tutlouise/clippy-clappy`, or build from source.
+`gh attestation verify <zip> -R Wrumple/clippy-clappy`, or build from source.
 Found a way past one of these? See [SECURITY.md](SECURITY.md).
 
 ## Clippy Clappy and clippy
 
-[clippy](https://github.com/tutlouise/clippy) is the toolbox an AI agent drives: an MCP server
+[clippy](https://github.com/Wrumple/clippy) is the toolbox an AI agent drives: an MCP server
 that runs apps on a hidden desktop, away from your pointer and keyboard. Clippy Clappy is the
 copilot you talk to: it works on your own desktop, with your pointer and keyboard, while you
 watch. Neither needs the other.
@@ -247,7 +247,7 @@ Neither is Microsoft's Clippy. This project is not affiliated with or endorsed b
 ## Build and test
 
 ```powershell
-git clone https://github.com/tutlouise/clippy-clappy
+git clone https://github.com/Wrumple/clippy-clappy
 cd clippy-clappy
 cargo build --release                        # the program lands in target\release
 cargo test                                   # unit tests, under a second, nothing on screen

@@ -1233,8 +1233,8 @@ mod tests {
         assert_eq!(try_direct_click_target("click the first video"), None);
         assert_eq!(try_direct_click_target("click the blue icon"), None);
 
-        let g = try_match("go to github.com/tutlouise").unwrap();
-        assert!(matches!(&g.actions[0], Action::OpenApp { target } if target == "https://github.com/tutlouise"));
+        let g = try_match("go to github.com/rust-lang").unwrap();
+        assert!(matches!(&g.actions[0], Action::OpenApp { target } if target == "https://github.com/rust-lang"));
 
         let s = try_match("scroll down").unwrap();
         assert!(matches!(&s.actions[0], Action::Scroll { dy: -6, .. }));
