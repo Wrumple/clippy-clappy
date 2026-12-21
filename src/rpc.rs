@@ -106,8 +106,11 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         voice_listener = Some(start_voice(&msg_tx));
     }
 
-    // Read JSON-line commands from stdin on a dedicated thread.
+    // Read JSON-line commands from stdin on a dedicated thread. "stop" and "steer" go to the
+    // running task from here: the main loop is inside that task until it ends, so a "stop"
+    // it handled used to arrive only after the task had finished (and then ended the next one).
     let tx_in = msg_tx.clone();
+    let steer_in = steer_tx;
     std::thread::Builder::new()
         .name("clappy-rpc-in".into())
         .spawn(move || {
@@ -117,9 +120,18 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                 if t.is_empty() {
                     continue;
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(t)
-                    && tx_in.send(RpcMsg::Cmd(v)).is_err()
-                {
+                let Ok(v) = serde_json::from_str::<Value>(t) else { continue };
+                match live_note(&v) {
+                    Some(LiveNote::Stop) => {
+                        let _ = steer_in.send("stop".into());
+                    }
+                    Some(LiveNote::Steer(text)) => {
+                        let _ = steer_in.send(text);
+                        continue;
+                    }
+                    None => {}
+                }
+                if tx_in.send(RpcMsg::Cmd(v)).is_err() {
                     break;
                 }
             }
@@ -245,7 +257,9 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                     }
                     "stop" | "cancel" => {
                         spk.stop();
-                        let _ = steer_tx.send("stop".into());
+                        // The running task (if any) got it from the reader; one sent while
+                        // idle must not end the next task.
+                        while steer_rx.try_recv().is_ok() {}
                         ov.set_status(StatusMode::Listening, session.label());
                         emit(json!({"ev": "stopped"}));
                     }
@@ -342,6 +356,25 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum LiveNote {
+    Stop,
+    /// `{"cmd":"steer","text":"use the second window"}`: a note for the task that is running.
+    Steer(String),
+}
+
+/// A command meant for the task that is running, not for the queue after it.
+fn live_note(v: &Value) -> Option<LiveNote> {
+    match v["cmd"].as_str()? {
+        "stop" | "cancel" => Some(LiveNote::Stop),
+        "steer" => {
+            let text = v["text"].as_str()?.trim();
+            (!text.is_empty()).then(|| LiveNote::Steer(text.to_string()))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rpc_prompt(
     cfg: &RunConfig,
@@ -399,5 +432,22 @@ fn no_model_backend() -> providers::ResolvedBackend {
         model: String::new(),
         api_key: None,
         is_local: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_and_steer_go_to_the_running_task() {
+        assert_eq!(live_note(&json!({"cmd": "stop"})), Some(LiveNote::Stop));
+        assert_eq!(live_note(&json!({"cmd": "cancel"})), Some(LiveNote::Stop));
+        assert_eq!(
+            live_note(&json!({"cmd": "steer", "text": " the second one "})),
+            Some(LiveNote::Steer("the second one".into()))
+        );
+        assert_eq!(live_note(&json!({"cmd": "steer", "text": " "})), None);
+        assert_eq!(live_note(&json!({"cmd": "send", "text": "open notepad"})), None);
     }
 }

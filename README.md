@@ -157,7 +157,8 @@ cloud backend.
 ```
 
 `.\clippy-clappy.exe --help` lists every option. `--rpc` speaks JSON lines on stdin and stdout,
-for another program that wants to send it prompts and read what it did.
+for another program that wants to send it prompts and read what it did. `{"cmd":"stop"}` ends
+the task that is running, and `{"cmd":"steer","text":"..."}` gives it a note, while it runs.
 
 ## How it works
 
