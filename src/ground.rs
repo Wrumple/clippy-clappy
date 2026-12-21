@@ -150,7 +150,7 @@ pub fn find_window_to_focus(query: &str, extra_private: &[String]) -> Option<Win
 /// Put `h` in front of everything and give it the keyboard. Returns whether it got there.
 ///
 /// Windows only lets the process that received the last input event change the foreground
-/// window. Clippy Clappy usually is not that process (it was told by voice, by Siege Vault or
+/// window. Clippy Clappy usually is not that process (it was told by voice, by another program or
 /// by the model), so a plain `SetForegroundWindow` just flashes the taskbar button.
 pub fn bring_to_front(h: HWND) -> bool {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};

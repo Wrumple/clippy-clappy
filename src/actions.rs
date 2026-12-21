@@ -670,7 +670,7 @@ impl OpenWatch {
     /// Bring what the launch opens to the front, off-thread: the reply stays instant and a
     /// slow cold start is still raised when its window finally shows.
     ///
-    /// A launch asked for by voice, by Siege Vault or by the model comes from a process that
+    /// A launch asked for by voice, by another program or by the model comes from a process that
     /// does not own the foreground, so Windows opens the new window *behind* the current one
     /// and only flashes its taskbar button: to the user that reads as "it did not open".
     fn raise_when_opened(self) {

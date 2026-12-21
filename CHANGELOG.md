@@ -145,7 +145,7 @@ and turn out not to be.
 - **Honest results.** "open chrome" with no Chrome installed answers "Chrome is not
   installed" (it used to say "Opened Chrome"). Every launch reports what Windows answered.
   "open git" with Git Bash, Git CMD and Git GUI installed asks which.
-- **Opened windows come to the front.** Started from Siege Vault, by voice or by the model,
+- **Opened windows come to the front.** Started from another program, by voice or by the model,
   a new window used to open behind the current one. "switch to X" now also finds a
   minimized window.
 - **Key combos land.** Keys are held for 12 ms instead of pressed and released in the same
@@ -179,5 +179,5 @@ went wrong in 9 of 25 runs: the 4B model clicks the wrong thing. It is tested on
 `e2e_tasks.py --model`.
 
 Unchanged gates: a model's `open_app` for an app outside the allowlist still asks first;
-"open powershell" / "open cmd" still ask; private apps (Siege Vault, password managers) are
+"open powershell" / "open cmd" still ask; private apps (password managers and the like) are
 refused; nothing runs while the session is locked or a screen saver is up.
