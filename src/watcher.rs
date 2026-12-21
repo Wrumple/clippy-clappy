@@ -1,16 +1,27 @@
-//! Lightweight 4 Hz background foreground-window activity log (inspired by OpenDive):
-//! Gives the vision model a tiny text timeline of recent window switches without uploading video,
-//! while strictly redacting private/vault windows (including owned/child windows and lock screens).
+//! Foreground-window activity log (inspired by OpenDive): gives the vision model a tiny text
+//! timeline of recent window switches without uploading video, while strictly redacting
+//! private/vault windows (including owned/child windows and lock screens).
+//!
+//! Driven by Windows' foreground-change event: it used to ask four times a second, all day,
+//! with nothing going on; now it runs only when the window in front changes, and catches a
+//! private window that was in front for less than a quarter second.
 
 use crate::capture::is_session_locked;
 use crate::ground::window_text;
 use crate::privacy::PrivacyGuard;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use std::time::Instant;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW, MSG, PostThreadMessageW,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+};
 
 #[derive(Clone, Debug)]
 struct ActivityEntry {
@@ -18,10 +29,63 @@ struct ActivityEntry {
     label: String,
 }
 
+/// What the event callback writes to (it runs on the watcher thread, which owns this).
+struct Sink {
+    guard: PrivacyGuard,
+    last_label: String,
+    entries: Arc<Mutex<VecDeque<ActivityEntry>>>,
+    saw_private: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+}
+
+impl Sink {
+    fn note(&mut self, fg: HWND) {
+        if fg.0.is_null() || is_session_locked() {
+            return;
+        }
+        let label = if self.guard.is_hwnd_private(fg) {
+            self.saw_private.store(true, Ordering::Release);
+            "[private window]".to_string()
+        } else {
+            let t = window_text(fg);
+            if t.trim().is_empty() { "(desktop)".to_string() } else { t.trim().chars().take(64).collect() }
+        };
+        if label == self.last_label {
+            return;
+        }
+        self.last_label = label.clone();
+        if let Ok(mut q) = self.entries.lock() {
+            q.push_back(ActivityEntry { at: Instant::now(), label });
+            while q.len() > 8 {
+                q.pop_front();
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    SINK.with(|s| {
+        if let Some(sink) = s.borrow_mut().as_mut() {
+            sink.note(hwnd);
+        }
+    });
+}
+
 pub struct ActivityWatcher {
     entries: Arc<Mutex<VecDeque<ActivityEntry>>>,
     saw_private: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    thread_id: Arc<std::sync::atomic::AtomicU32>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -29,56 +93,43 @@ impl ActivityWatcher {
     pub fn start(extra_private: Vec<String>) -> Self {
         let entries = Arc::new(Mutex::new(VecDeque::with_capacity(12)));
         let saw_private = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let e2 = entries.clone();
-        let p2 = saw_private.clone();
-        let s2 = stop.clone();
+        let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (e2, p2, t2) = (entries.clone(), saw_private.clone(), thread_id.clone());
 
         let thread = std::thread::Builder::new()
             .name("clappy-watcher".into())
             .spawn(move || {
-                let mut priv_guard = PrivacyGuard::new(extra_private);
-                let mut last_label = String::new();
-                while !s2.load(Ordering::Acquire) {
-                    if !is_session_locked() {
-                        let fg = unsafe { GetForegroundWindow() };
-                        if !fg.0.is_null() {
-                            let label = if priv_guard.is_hwnd_private(fg) {
-                                p2.store(true, Ordering::Release);
-                                "[private window]".to_string()
-                            } else {
-                                let t = window_text(fg);
-                                if t.trim().is_empty() {
-                                    "(desktop)".to_string()
-                                } else {
-                                    t.trim().chars().take(64).collect()
-                                }
-                            };
-                            if label != last_label {
-                                last_label = label.clone();
-                                if let Ok(mut q) = e2.lock() {
-                                    q.push_back(ActivityEntry {
-                                        at: Instant::now(),
-                                        label,
-                                    });
-                                    while q.len() > 8 {
-                                        q.pop_front();
-                                    }
-                                }
-                            }
-                        }
+                let mut sink =
+                    Sink { guard: PrivacyGuard::new(extra_private), last_label: String::new(), entries: e2, saw_private: p2 };
+                sink.note(unsafe { GetForegroundWindow() });
+                SINK.with(|s| *s.borrow_mut() = Some(sink));
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(on_foreground),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                t2.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
                     }
-                    std::thread::sleep(Duration::from_millis(250));
                 }
+                if !hook.0.is_null() {
+                    let _ = unsafe { UnhookWinEvent(hook) };
+                }
+                SINK.with(|s| *s.borrow_mut() = None);
             })
             .ok();
 
-        Self {
-            entries,
-            saw_private,
-            stop,
-            thread,
-        }
+        Self { entries, saw_private, thread_id, thread }
     }
 
     /// Returns true (and resets the latch) if any private window came to foreground since last check.
@@ -104,9 +155,44 @@ impl ActivityWatcher {
 
 impl Drop for ActivityWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else { return };
+        // The thread may still be starting: wait for its id (it is set before the loop).
+        let end = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let id = self.thread_id.load(Ordering::Acquire);
+            if id != 0 && unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+                let _ = t.join();
+                return;
+            }
+            if Instant::now() > end || t.is_finished() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Watches what the user brings to the front for `CLAPPY_WATCH_PASSIVE` seconds (default
+    /// 30) and prints the timeline; opens nothing. A hidden desktop has no foreground window,
+    /// so this runs on the real one: `cargo test --lib watcher_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn watcher_live() {
+        let w = ActivityWatcher::start(Vec::new());
+        let secs = std::env::var("CLAPPY_WATCH_PASSIVE").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        println!("{}", w.summary().unwrap_or_default());
+    }
+
+    #[test]
+    fn starts_and_stops_at_once() {
+        let t = Instant::now();
+        let w = ActivityWatcher::start(Vec::new());
+        drop(w);
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
     }
 }

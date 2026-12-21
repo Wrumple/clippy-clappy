@@ -3,9 +3,10 @@
 //! - Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so the vision model never sees it
 //! - Rounded dark Windows 11 native frame (`DWMWA_WINDOW_CORNER_PREFERENCE` + `DWMWA_USE_IMMERSIVE_DARK_MODE`)
 //! - Press Enter to send a task or live steering update mid-run; Esc hides immediately.
+//! - Up / Down bring back earlier commands; Ctrl+Backspace deletes a word; Ctrl+A selects all.
 
 use crate::capture::Rect;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, RegisterHotKey, SetFocus, UnregisterHotKey, VK_ESCAPE,
-    VK_RETURN, VK_SPACE,
+    VK_DOWN, VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
@@ -35,6 +36,106 @@ struct ComposerState {
     orig_edit_proc: isize,
     shown_at: Cell<Option<Instant>>,
     last_target: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    history: RefCell<History>,
+}
+
+/// Commands sent this session, for Up / Down: "again, but in the other window" is one key
+/// and an edit, not retyping the whole sentence.
+#[derive(Default)]
+struct History {
+    sent: Vec<String>,
+    /// Index into `sent` being shown; `None` = the line being written.
+    at: Option<usize>,
+    /// What was in the box before Up was first pressed.
+    draft: String,
+}
+
+impl History {
+    const MAX: usize = 100;
+
+    fn push(&mut self, text: &str) {
+        self.at = None;
+        self.draft.clear();
+        if self.sent.last().is_some_and(|l| l == text) {
+            return;
+        }
+        self.sent.retain(|l| l != text);
+        self.sent.push(text.to_string());
+        if self.sent.len() > Self::MAX {
+            self.sent.remove(0);
+        }
+    }
+
+    /// Up: the command before the one shown. `None` = nothing older.
+    fn older(&mut self, current: &str) -> Option<&str> {
+        let next = match self.at {
+            None if self.sent.is_empty() => return None,
+            None => {
+                self.draft = current.to_string();
+                self.sent.len() - 1
+            }
+            Some(0) => return None,
+            Some(i) => i - 1,
+        };
+        self.at = Some(next);
+        Some(&self.sent[next])
+    }
+
+    /// Down: the command after the one shown, then the line that was being written.
+    fn newer(&mut self) -> Option<&str> {
+        let i = self.at?;
+        if i + 1 < self.sent.len() {
+            self.at = Some(i + 1);
+            Some(&self.sent[i + 1])
+        } else {
+            self.at = None;
+            Some(&self.draft)
+        }
+    }
+}
+
+/// Where Ctrl+Backspace deletes back to: the start of the word before `caret` (UTF-16 units),
+/// spaces before the caret included.
+fn word_start(text: &[u16], caret: usize) -> usize {
+    let caret = caret.min(text.len());
+    let is_space = |u: u16| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace);
+    let is_word = |u: u16| char::from_u32(u32::from(u)).is_none_or(char::is_alphanumeric);
+    let mut i = caret;
+    while i > 0 && is_space(text[i - 1]) {
+        i -= 1;
+    }
+    if i > 0 && is_word(text[i - 1]) {
+        while i > 0 && is_word(text[i - 1]) {
+            i -= 1;
+        }
+    } else {
+        while i > 0 && !is_space(text[i - 1]) && !is_word(text[i - 1]) {
+            i -= 1;
+        }
+    }
+    i
+}
+
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
+
+fn edit_text(hwnd: HWND) -> Vec<u16> {
+    let n = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
+    let mut buf = vec![0u16; n + 1];
+    let got = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+    buf.truncate(got);
+    buf
+}
+
+/// Put `text` in the box with the caret at its end.
+fn set_edit_text(hwnd: HWND, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+        let end = wide.len() - 1;
+        let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+    }
 }
 
 /// Force-focus a topmost popup reliably on Windows 11 even when invoked from a background process.
@@ -85,18 +186,50 @@ unsafe extern "system" fn edit_subclass_proc(
             // Swallow Enter / Esc WM_CHAR so single-line EDIT never triggers MessageBeep.
             return LRESULT(0);
         }
+        if msg == WM_CHAR && w.0 == 0x01 {
+            // Ctrl+A: select everything (the classic EDIT control beeps instead).
+            let _ = unsafe { SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
+            return LRESULT(0);
+        }
+        if msg == WM_CHAR && w.0 == 0x7F {
+            // Ctrl+Backspace: delete the word before the caret (the EDIT control types a box).
+            let text = edit_text(hwnd);
+            let (mut from, mut to) = (0u32, 0u32);
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    EM_GETSEL,
+                    Some(WPARAM(&mut from as *mut u32 as usize)),
+                    Some(LPARAM(&mut to as *mut u32 as isize)),
+                );
+            }
+            let start = if from != to { from as usize } else { word_start(&text, to as usize) };
+            let empty: [u16; 1] = [0];
+            unsafe {
+                let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(to as isize)));
+                let _ = SendMessageW(hwnd, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(empty.as_ptr() as isize)));
+            }
+            return LRESULT(0);
+        }
         if msg == WM_KEYDOWN {
             let vk = w.0 as u16;
+            if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                let current = String::from_utf16_lossy(&edit_text(hwnd));
+                let mut h = st.history.borrow_mut();
+                let shown = if vk == VK_UP.0 { h.older(&current) } else { h.newer() }.map(str::to_string);
+                drop(h);
+                if let Some(t) = shown {
+                    set_edit_text(hwnd, &t);
+                }
+                return LRESULT(0);
+            }
             if vk == VK_RETURN.0 {
-                let mut buf = [0u16; 512];
-                let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-                let text = String::from_utf16_lossy(&buf[..n.max(0) as usize])
-                    .trim()
-                    .to_string();
+                let text = String::from_utf16_lossy(&edit_text(hwnd)).trim().to_string();
                 let empty: [u16; 1] = [0];
                 let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(empty.as_ptr())) };
                 let _ = unsafe { ShowWindow(parent, SW_HIDE) };
                 if !text.is_empty() {
+                    st.history.borrow_mut().push(&text);
                     let _ = st.tx.send(text);
                 }
                 return LRESULT(0);
@@ -128,6 +261,8 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                     }
                     st.shown_at.set(Some(Instant::now()));
                     unsafe { activate_popup(hwnd, st.edit) };
+                    // What was left in the box is selected: typing replaces it, Right keeps it.
+                    let _ = unsafe { SendMessageW(st.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
                 }
             }
             return LRESULT(0);
@@ -317,6 +452,7 @@ impl FloatingComposer {
                         orig_edit_proc,
                         shown_at: Cell::new(None),
                         last_target: lt2,
+                        history: RefCell::new(History::default()),
                     });
                     let ptr = Box::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -376,5 +512,120 @@ impl Drop for FloatingComposer {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real bar, driven by its own messages: `cargo test --lib composer_live -- --ignored`
+    /// with `CLAPPY_SHOT=<dir>` writes what it looks like. Run it on a hidden desktop: the bar
+    /// takes the keyboard while it is shown.
+    #[test]
+    #[ignore]
+    fn composer_live() {
+        use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+        };
+        let (tx, rx) = mpsc::channel();
+        let bar = FloatingComposer::start(Rect::new(0, 0, 1280, 720), 100, tx);
+        let t0 = Instant::now();
+        while bar.hwnd_raw.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(3), "no window");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hwnd = HWND(bar.hwnd_raw.load(std::sync::atomic::Ordering::SeqCst) as *mut _);
+        let cls: Vec<u16> = "EDIT\0".encode_utf16().collect();
+        let edit = unsafe { FindWindowExW(Some(hwnd), None, PCWSTR(cls.as_ptr()), PCWSTR::null()) }.unwrap();
+        let send = |h: HWND, m: u32, w: usize| unsafe {
+            SendMessageW(h, m, Some(WPARAM(w)), Some(LPARAM(0)));
+        };
+        let typed = |text: &str| text.encode_utf16().for_each(|u| send(edit, WM_CHAR, u as usize));
+        let text = || String::from_utf16_lossy(&edit_text(edit));
+        let shot = |name: &str| {
+            let Ok(dir) = std::env::var("CLAPPY_SHOT") else { return };
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rc) }.unwrap();
+            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+            let mut img = crate::capture::Image::new(w as u32, h as u32);
+            unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, w, h);
+                let old = SelectObject(dc, bmp.into());
+                let _ = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(0));
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                GetDIBits(dc, bmp, 0, h as u32, Some(img.px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS);
+                img.px.chunks_mut(4).for_each(|p| p[3] = 255);
+                SelectObject(dc, old);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+            }
+            let png = crate::capture::WicEncoder::new().unwrap().encode_png(&img).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join(name), png).unwrap();
+        };
+
+        send(hwnd, WM_HOTKEY, HOTKEY_ID as usize);
+        std::thread::sleep(Duration::from_millis(150));
+        shot("composer-empty.png");
+        typed("open notepad");
+        send(edit, WM_KEYDOWN, VK_RETURN.0 as usize);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "open notepad");
+        send(hwnd, WM_HOTKEY, HOTKEY_ID as usize);
+        typed("type hi");
+        send(edit, WM_KEYDOWN, VK_UP.0 as usize);
+        assert_eq!(text(), "open notepad");
+        send(edit, WM_CHAR, 0x7F);
+        assert_eq!(text(), "open ");
+        send(edit, WM_KEYDOWN, VK_DOWN.0 as usize);
+        assert_eq!(text(), "type hi");
+        shot("composer-typed.png");
+        send(edit, WM_CHAR, 0x01);
+        send(edit, WM_CHAR, 'x' as usize);
+        assert_eq!(text(), "x", "Ctrl+A then a letter replaces everything");
+    }
+
+    #[test]
+    fn up_and_down_walk_the_sent_commands_and_back_to_the_draft() {
+        let mut h = History::default();
+        assert_eq!(h.older("x"), None);
+        h.push("open notepad");
+        h.push("type hello");
+        h.push("open notepad");
+        assert_eq!(h.sent, ["type hello", "open notepad"], "a repeat moves to the end, once");
+        assert_eq!(h.older("half writ"), Some("open notepad"));
+        assert_eq!(h.older(""), Some("type hello"));
+        assert_eq!(h.older(""), None);
+        assert_eq!(h.newer(), Some("open notepad"));
+        assert_eq!(h.newer(), Some("half writ"));
+        assert_eq!(h.newer(), None);
+    }
+
+    #[test]
+    fn ctrl_backspace_takes_the_word_before_the_caret() {
+        let w = |s: &str, caret: usize| -> String {
+            let u: Vec<u16> = s.encode_utf16().collect();
+            String::from_utf16_lossy(&u[..word_start(&u, caret)])
+        };
+        assert_eq!(w("open note", 9), "open ");
+        assert_eq!(w("open note  ", 11), "open ");
+        assert_eq!(w("go to github.com", 16), "go to github.");
+        assert_eq!(w("go to github.", 13), "go to github");
+        assert_eq!(w("hello", 0), "");
+        assert_eq!(w("héllo wörld", 11), "héllo ");
     }
 }

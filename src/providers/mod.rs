@@ -208,69 +208,57 @@ fn pick_best_vision_model(models: &[String]) -> Option<String> {
     models.first().cloned()
 }
 
+/// Ports of the local inference servers looked for, in order of preference.
+const LOCAL_PORTS: &[(&str, u16)] = &[
+    ("Ollama", 11434),
+    ("llama.cpp", 8080),
+    ("llama.cpp", 8081),
+    ("LM Studio", 1234),
+    ("vLLM/SGLang", 8000),
+];
+
+/// Model names in a server's model list: Ollama's `/api/tags` or an OpenAI-style `/v1/models`.
+fn model_names(v: &Value) -> Vec<String> {
+    let (list, key) = if v["models"].is_array() { (&v["models"], "name") } else { (&v["data"], "id") };
+    list.as_array()
+        .map(|a| a.iter().filter_map(|m| m[key].as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+fn probe_local_server(kind: &'static str, port: u16) -> Option<LocalServer> {
+    if !tcp_alive(port) {
+        return None;
+    }
+    let url = if kind == "Ollama" {
+        format!("http://127.0.0.1:{port}/api/tags")
+    } else {
+        format!("http://127.0.0.1:{port}/v1/models")
+    };
+    let Ok((200, body)) = HttpClient::new(true).get(&url, &[], Duration::from_millis(500)) else {
+        return None;
+    };
+    let v = serde_json::from_str::<Value>(&body).ok()?;
+    let models = model_names(&v);
+    let preferred_model = pick_best_vision_model(&models);
+    Some(LocalServer {
+        kind,
+        endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        models,
+        preferred_model,
+    })
+}
+
 /// Probe well-known local inference servers on `127.0.0.1` (Ollama, llama.cpp, LM Studio, vLLM).
+/// All ports at once: on Windows a closed loopback port takes the whole 150 ms probe, so one
+/// after the other cost 600-750 ms of every cold start with no server running.
 pub fn discover_local_servers() -> Vec<LocalServer> {
-    let client = HttpClient::new(true);
-    let mut found = Vec::new();
-    let timeout = Duration::from_millis(500);
-
-    // 1. Ollama (11434)
-    if tcp_alive(11434)
-        && let Ok((200, body)) = client.get("http://127.0.0.1:11434/api/tags", &[], timeout)
-        && let Ok(v) = serde_json::from_str::<Value>(&body)
-    {
-        let models: Vec<String> = v["models"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| m["name"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let preferred_model = pick_best_vision_model(&models);
-        found.push(LocalServer {
-            kind: "Ollama",
-            endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
-            models,
-            preferred_model,
-        });
-    }
-
-    // 2. llama.cpp / llama-server (8080, 8081), LM Studio (1234), vLLM/SGLang (8000)
-    for (kind, port) in [
-        ("llama.cpp", 8080u16),
-        ("llama.cpp", 8081u16),
-        ("LM Studio", 1234u16),
-        ("vLLM/SGLang", 8000u16),
-    ] {
-        if !tcp_alive(port) {
-            continue;
-        }
-        let models_url = format!("http://127.0.0.1:{port}/v1/models");
-        let Ok((200, body)) = client.get(&models_url, &[], timeout) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&body) else {
-            continue;
-        };
-        let models: Vec<String> = v["data"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| m["id"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let preferred_model = pick_best_vision_model(&models);
-        found.push(LocalServer {
-            kind,
-            endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
-            models,
-            preferred_model,
-        });
-    }
-
-    found
+    std::thread::scope(|sc| {
+        let probes: Vec<_> = LOCAL_PORTS
+            .iter()
+            .map(|&(kind, port)| sc.spawn(move || probe_local_server(kind, port)))
+            .collect();
+        probes.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -539,6 +527,15 @@ mod tests {
         let r = resolve_backend(&cfg).unwrap();
         assert!(r.is_local);
         assert_eq!(r.endpoint, "http://127.0.0.1:8080/v1/chat/completions");
+    }
+
+    #[test]
+    fn model_lists_of_both_kinds_are_read() {
+        let ollama = serde_json::json!({"models": [{"name": "gui-owl:4b"}, {"name": "llama3"}]});
+        assert_eq!(model_names(&ollama), ["gui-owl:4b", "llama3"]);
+        let openai = serde_json::json!({"data": [{"id": "GUI-Owl-1.5-4B"}]});
+        assert_eq!(model_names(&openai), ["GUI-Owl-1.5-4B"]);
+        assert!(model_names(&serde_json::json!({})).is_empty());
     }
 
     #[test]

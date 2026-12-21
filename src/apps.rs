@@ -128,35 +128,118 @@ fn enumerate_apps() -> Result<Vec<InstalledApp>, String> {
     Ok(out)
 }
 
-type AppCache = Mutex<Option<(Instant, std::sync::Arc<Vec<InstalledApp>>)>>;
-fn cache() -> &'static AppCache {
-    static CACHE: OnceLock<AppCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+type AppList = std::sync::Arc<Vec<InstalledApp>>;
+
+#[derive(Default)]
+struct CacheState {
+    list: Option<(Instant, AppList)>,
+    /// An enumeration is running: a caller with nothing to show waits for it instead of
+    /// starting a second one (the prewarm and the first command used to race, 2 x 200-600 ms).
+    busy: bool,
 }
 
-/// The Start menu's app list (cached for two minutes so a just-installed app is found).
-pub fn installed_apps() -> std::sync::Arc<Vec<InstalledApp>> {
-    if let Ok(g) = cache().lock()
-        && let Some((at, list)) = g.as_ref()
-        && at.elapsed() < LIST_TTL
-    {
-        return list.clone();
+struct AppCache {
+    state: Mutex<CacheState>,
+    done: std::sync::Condvar,
+}
+
+fn cache() -> &'static AppCache {
+    static CACHE: OnceLock<AppCache> = OnceLock::new();
+    CACHE.get_or_init(|| AppCache { state: Mutex::new(CacheState::default()), done: std::sync::Condvar::new() })
+}
+
+/// What a caller does with the cache as it stands.
+#[derive(Debug, PartialEq, Eq)]
+enum Use {
+    /// Fresh: use it.
+    Fresh,
+    /// Old: use it now and refresh it behind the caller's back.
+    StaleRefresh,
+    /// Old, and a refresh is already running: use it.
+    Stale,
+    /// Nothing yet: enumerate (or wait for the enumeration that runs).
+    Cold,
+}
+
+fn cache_use(age: Option<Duration>, busy: bool) -> Use {
+    match age {
+        Some(a) if a < LIST_TTL => Use::Fresh,
+        Some(_) if busy => Use::Stale,
+        Some(_) => Use::StaleRefresh,
+        None => Use::Cold,
     }
-    // Enumerate on a worker so the caller's COM apartment (UIA, WinRT) is never touched.
-    let list = std::thread::Builder::new()
+}
+
+/// Enumerate on a worker so the caller's COM apartment (UIA, WinRT) is never touched.
+fn enumerate_on_worker() -> Vec<InstalledApp> {
+    std::thread::Builder::new()
         .name("clappy-apps".into())
         .spawn(enumerate_apps)
         .ok()
         .and_then(|h| h.join().ok())
         .and_then(Result::ok)
-        .unwrap_or_default();
-    let list = std::sync::Arc::new(list);
-    if !list.is_empty()
-        && let Ok(mut g) = cache().lock()
-    {
-        *g = Some((Instant::now(), list.clone()));
+        .unwrap_or_default()
+}
+
+/// Enumerate now and store the result. The caller has set `busy`.
+fn refresh_now() -> AppList {
+    let list = std::sync::Arc::new(enumerate_on_worker());
+    let c = cache();
+    let mut g = c.state.lock().unwrap_or_else(|e| e.into_inner());
+    g.busy = false;
+    if !list.is_empty() {
+        g.list = Some((Instant::now(), list.clone()));
     }
-    list
+    let out = if list.is_empty() { g.list.as_ref().map_or(list, |(_, l)| l.clone()) } else { list };
+    drop(g);
+    c.done.notify_all();
+    out
+}
+
+fn age_of_list() -> Option<Duration> {
+    let g = cache().state.lock().unwrap_or_else(|e| e.into_inner());
+    g.list.as_ref().map(|(at, _)| at.elapsed())
+}
+
+/// The Start menu's app list. An old list (over two minutes) is answered at once and
+/// refreshed in the background, so no command waits the 200-600 ms an enumeration takes;
+/// [`find`] enumerates again on a miss, so a just-installed app is still found.
+pub fn installed_apps() -> AppList {
+    let c = cache();
+    let mut g = c.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let age = g.list.as_ref().map(|(at, _)| at.elapsed());
+        match cache_use(age, g.busy) {
+            Use::Fresh | Use::Stale => return g.list.as_ref().map(|(_, l)| l.clone()).unwrap_or_default(),
+            Use::StaleRefresh => {
+                g.busy = true;
+                let list = g.list.as_ref().map(|(_, l)| l.clone()).unwrap_or_default();
+                drop(g);
+                let spawned = std::thread::Builder::new().name("clappy-apps-refresh".into()).spawn(|| {
+                    refresh_now();
+                });
+                if spawned.is_err() {
+                    let mut g = c.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.busy = false;
+                }
+                return list;
+            }
+            Use::Cold if g.busy => {
+                g = c.done.wait(g).unwrap_or_else(|e| e.into_inner());
+                // Woken with still nothing (the Start menu could not be read): read it here.
+                if g.list.is_none() && !g.busy {
+                    g.busy = true;
+                    drop(g);
+                    return refresh_now();
+                }
+            }
+            Use::Cold => {
+                g.busy = true;
+                drop(g);
+                return refresh_now();
+            }
+        }
+    }
 }
 
 /// Fill the cache off-thread so the first "open ..." of a long-running session is instant.
@@ -167,6 +250,10 @@ pub fn prewarm() {
             let _ = installed_apps();
         });
 }
+
+/// A list younger than this is not read again on a miss: "open the first link" said twice
+/// costs one enumeration, not two.
+const RECHECK_AFTER: Duration = Duration::from_secs(20);
 
 /// Lowercase alphanumeric words: "7-Zip File Manager" -> ["7", "zip", "file", "manager"].
 fn tokens(s: &str) -> Vec<String> {
@@ -270,6 +357,30 @@ pub fn best_match(query: &str, apps: &[InstalledApp], min_score: u32) -> Lookup 
 /// Look `query` up in this PC's Start menu.
 pub fn find(query: &str, min_score: u32) -> Lookup {
     best_match(query, &installed_apps(), min_score)
+}
+
+/// [`find`] for an answer the user will be told ("KiCad is not installed"): a miss on a list
+/// that is not brand new reads the Start menu again, the app may have been installed since.
+pub fn find_or_recheck(query: &str, min_score: u32) -> Lookup {
+    let hit = find(query, min_score);
+    if hit != Lookup::None || age_of_list().is_none_or(|a| a < RECHECK_AFTER) {
+        return hit;
+    }
+    {
+        let c = cache();
+        let mut g = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.busy {
+            g = c.done.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        // Another caller refreshed it while this one waited.
+        if g.list.as_ref().is_some_and(|(at, _)| at.elapsed() < RECHECK_AFTER) {
+            let list = g.list.as_ref().map(|(_, l)| l.clone()).unwrap_or_default();
+            drop(g);
+            return best_match(query, &list, min_score);
+        }
+        g.busy = true;
+    }
+    best_match(query, &refresh_now(), min_score)
 }
 
 /// The app that opens web links ("Microsoft Edge"), for "open my browser".
@@ -416,6 +527,17 @@ mod tests {
         // A weak (prefix) match is not enough when the caller asks for a confident one.
         assert_eq!(best_match("calc", &fixture(), STRONG_MATCH), Lookup::None);
         assert!(matches!(best_match("kicad", &fixture(), STRONG_MATCH), Lookup::Found(_)));
+    }
+
+    #[test]
+    fn an_old_list_answers_at_once_and_is_refreshed_behind() {
+        let old = LIST_TTL + Duration::from_secs(1);
+        assert_eq!(cache_use(Some(Duration::from_secs(5)), false), Use::Fresh);
+        assert_eq!(cache_use(Some(Duration::from_secs(5)), true), Use::Fresh);
+        assert_eq!(cache_use(Some(old), false), Use::StaleRefresh);
+        assert_eq!(cache_use(Some(old), true), Use::Stale);
+        assert_eq!(cache_use(None, false), Use::Cold);
+        assert_eq!(cache_use(None, true), Use::Cold);
     }
 
     #[test]

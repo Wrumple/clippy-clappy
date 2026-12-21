@@ -500,15 +500,14 @@ fn clause(p: P<'_>, prev: Option<Verb>, ui: &dyn Ui, exact: bool) -> Option<(Ste
 
     for (pre, class) in CLICK_VERBS {
         let Some(body) = p.after(pre) else { continue };
-        if *class == ClickClass::Press {
-            let combo = body.l.trim().replace(' ', "+");
-            if actions::is_valid_key_combo(&combo) {
-                // A lone "press enter" belongs to the key reflex; inside a chain it is ours.
-                return (prev.is_some() && !exact).then(|| {
-                    let summary = format!("Pressed {combo}");
-                    (Step::Batch { actions: vec![Action::Keys { combo }], summary }, Verb::Keys)
-                });
-            }
+        if *class == ClickClass::Press
+            && let Some(combo) = actions::spoken_combo(body.l)
+        {
+            // A lone "press enter" belongs to the key reflex; inside a chain it is ours.
+            return (prev.is_some() && !exact).then(|| {
+                let summary = format!("Pressed {combo}");
+                (Step::Batch { actions: vec![Action::Keys { combo }], summary }, Verb::Keys)
+            });
         }
         let (name, suffix) = strip_words(strip_article(body), CLICK_WORDS);
         let name = strip_article(name);
@@ -599,7 +598,7 @@ fn reflex_link(text: &str) -> Option<(Step, Verb)> {
     let plan = reflex::try_match(text)?;
     plan.actions
         .iter()
-        .all(|a| matches!(a, Action::Keys { .. } | Action::Scroll { .. } | Action::Wait { .. } | Action::Focus { .. }))
+        .all(|a| matches!(a, Action::Keys { .. } | Action::Scroll { .. } | Action::ScrollFront { .. } | Action::Wait { .. } | Action::Focus { .. }))
         .then_some((Step::Batch { actions: plan.actions, summary: plan.summary }, Verb::Keys))
 }
 

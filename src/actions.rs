@@ -49,6 +49,12 @@ pub enum Action {
         dx: i32,
         normalized: bool,
     },
+    /// Scroll the window in front ("scroll down"): where the pointer is when it is over that
+    /// window already, else in the window's middle. Only the reflex planner builds this.
+    ScrollFront {
+        dy: i32,
+        dx: i32,
+    },
     Type {
         text: String,
     },
@@ -77,6 +83,13 @@ pub enum Action {
     /// Wait until the window of the launch just before this is in front and ready for keys.
     WaitOpened {
         timeout_ms: u64,
+    },
+    /// Close the windows of an app the user named ("close notepad"), as its X button would:
+    /// the app still asks to save. `all` = every such window, else the front one. Only the
+    /// reflex planner builds this.
+    CloseWindow {
+        app: String,
+        all: bool,
     },
 }
 
@@ -420,6 +433,27 @@ fn cursor_pos() -> (i32, i32) {
     let mut pt = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pt) };
     (pt.x, pt.y)
+}
+
+/// Where "scroll down" scrolls: the pointer's own place when it is over the window in front
+/// (nothing moves), else the middle of that window. `true` = the pointer has to move there.
+fn front_scroll_point() -> (i32, i32, bool) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowRect, WindowFromPoint};
+    let (cx, cy) = cursor_pos();
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return (cx, cy, false);
+    }
+    let under = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
+    if !under.0.is_null() && unsafe { GetAncestor(under, GA_ROOT) } == unsafe { GetAncestor(fg, GA_ROOT) } {
+        return (cx, cy, false);
+    }
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(fg, &mut r) }.is_err() || r.right <= r.left || r.bottom <= r.top {
+        return (cx, cy, false);
+    }
+    ((r.left + r.right) / 2, (r.top + r.bottom) / 2, true)
 }
 
 fn glide_to(x: i32, y: i32, speed: Speed, takeover: &TakeoverHandle) -> Result<(), String> {
@@ -889,7 +923,7 @@ fn open_target(
         || (t.contains(':') && trusted.is_none())
         || [".exe", ".bat", ".cmd", ".com", ".lnk", ".msc", ".ps1"].iter().any(|e| low.ends_with(e));
     if !is_path {
-        return match apps::find(trusted.unwrap_or(&t), if trusted.is_some() { 76 } else { apps::WEAK_MATCH }) {
+        return match apps::find_or_recheck(trusted.unwrap_or(&t), if trusted.is_some() { 76 } else { apps::WEAK_MATCH }) {
             Lookup::Found(app) => {
                 refuse_if_private(&app, extra_private)?;
                 if trusted.is_none() {
@@ -926,6 +960,52 @@ pub fn is_valid_key_combo(combo: &str) -> bool {
     }
     let parts: Vec<&str> = c.split('+').filter(|p| !p.is_empty()).collect();
     !parts.is_empty() && parts.iter().all(|p| vk_of(p).is_some())
+}
+
+/// A key combo as people say it: "the enter key", "page down", "control shift t", "down arrow",
+/// "ctrl + c". `None` when the words are not keys.
+pub fn spoken_combo(said: &str) -> Option<String> {
+    let mut s = said.trim().trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase();
+    if s == "+" {
+        return Some(s);
+    }
+    if let Some(rest) = s.strip_prefix("the ") {
+        s = rest.trim_start().to_string();
+    }
+    // Not " button": "press the x button" is the window's close button, not the letter.
+    for tail in [" keys", " key"] {
+        if let Some(rest) = s.strip_suffix(tail) {
+            s = rest.trim_end().to_string();
+        }
+    }
+    for (two, one) in [
+        ("page down", "pagedown"),
+        ("page up", "pageup"),
+        ("down arrow", "down"),
+        ("up arrow", "up"),
+        ("left arrow", "left"),
+        ("right arrow", "right"),
+        ("arrow down", "down"),
+        ("arrow up", "up"),
+        ("arrow left", "left"),
+        ("arrow right", "right"),
+        ("back space", "backspace"),
+        ("space bar", "space"),
+        ("spacebar", "space"),
+        ("windows key", "win"),
+    ] {
+        s = s.replace(two, one);
+    }
+    let words: Vec<&str> = s.split(|c: char| c.is_whitespace() || c == '+').filter(|p| !p.is_empty()).collect();
+    // "control and c" is one chord; "tab and enter" is two keys one after the other, not ours.
+    let is_modifier = |w: &str| matches!(w, "ctrl" | "control" | "shift" | "alt" | "win" | "windows" | "cmd");
+    if let Some(i) = words.iter().position(|w| *w == "and")
+        && !words[..i].iter().all(|w| is_modifier(w))
+    {
+        return None;
+    }
+    let combo = words.into_iter().filter(|w| *w != "and").collect::<Vec<_>>().join("+");
+    is_valid_key_combo(&combo).then_some(combo)
 }
 
 fn do_keys(combo: &str) -> Result<(), String> {
@@ -1165,6 +1245,25 @@ pub fn run_batch(
                     }
                 })
             }
+            Action::ScrollFront { dy, dx } => {
+                let (px, py, moves) = front_scroll_point();
+                priv_guard.check_point(px, py).and_then(|()| {
+                    if dry_run {
+                        return Ok(format!("dry-run scroll ({px},{py}) dy={dy} dx={dx}"));
+                    }
+                    if moves {
+                        hooks.before_point(px, py, "Scroll");
+                        glide_to(px, py, speed, takeover)?;
+                    }
+                    if *dy != 0 {
+                        send_inputs(&[mouse_in(MOUSEEVENTF_WHEEL, (*dy).clamp(-50, 50) * 120)])?;
+                    }
+                    if *dx != 0 {
+                        send_inputs(&[mouse_in(MOUSEEVENTF_HWHEEL, (*dx).clamp(-50, 50) * 120)])?;
+                    }
+                    Ok(format!("scrolled ({px},{py}) dy={dy} dx={dx}"))
+                })
+            }
             Action::Type { text } => priv_guard.check_foreground().and_then(|()| {
                 if !dry_run && text.contains('\n')
                     && let Some(lbl) = ground::focused_label()
@@ -1283,6 +1382,26 @@ pub fn run_batch(
                     } else {
                         Err(format!("Windows kept {} in the background", w.title))
                     }
+                }
+            }
+            Action::CloseWindow { app, all } => {
+                let wins: Vec<ground::WinInfo> = ground::list_all_windows(extra_private)
+                    .into_iter()
+                    .filter(|w| crate::reflex::names_window(app, &w.process, &w.title))
+                    .take(if *all { usize::MAX } else { 1 })
+                    .collect();
+                if wins.is_empty() {
+                    Err(format!("no {app} window is open"))
+                } else if dry_run {
+                    Ok(format!("dry-run close {} window(s) of {app}", wins.len()))
+                } else {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+                    for w in &wins {
+                        hooks.status(&format!("Close {}", w.title));
+                        let _ = unsafe { PostMessageW(Some(w.h()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    }
+                    Ok(format!("closed {} window(s) of {app}", wins.len()))
                 }
             }
             Action::WaitOpened { timeout_ms } => {

@@ -86,6 +86,8 @@ struct SpeakSlot {
 pub struct SpeakerHandle {
     slot: Arc<(Mutex<SpeakSlot>, Condvar)>,
     speaking: Arc<AtomicBool>,
+    /// The speech thread runs (false for a disabled handle, or when SAPI did not start).
+    alive: Arc<AtomicBool>,
 }
 
 impl SpeakerHandle {
@@ -93,6 +95,21 @@ impl SpeakerHandle {
         Self {
             slot: Arc::new((Mutex::new(SpeakSlot::default()), Condvar::new())),
             speaking: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Say `text` and return once it has been said (at most `max`): a one-shot run used to
+    /// exit 900 ms after starting, cutting longer sentences off, and idling after short ones.
+    pub fn speak_and_wait(&self, text: &str, max: Duration) {
+        self.speak(text);
+        let end = std::time::Instant::now() + max;
+        while self.alive.load(Ordering::Acquire) && std::time::Instant::now() < end {
+            let queued = self.slot.0.lock().map(|g| g.next.is_some()).unwrap_or(false);
+            if !queued && !self.speaking.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
         }
     }
 
@@ -129,13 +146,16 @@ impl Speaker {
     pub fn start() -> Self {
         let slot = Arc::new((Mutex::new(SpeakSlot::default()), Condvar::new()));
         let speaking = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let s2 = slot.clone();
         let sp2 = speaking.clone();
+        let alive2 = alive.clone();
         let thread = std::thread::Builder::new()
             .name("clappy-tts".into())
             .spawn(move || {
                 let _com = ComMta::enter();
                 let Ok(voice) = (unsafe { CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) }) else {
+                    alive2.store(false, Ordering::Release);
                     return;
                 };
                 // Prefer Zira / natural voice when available, slightly brisk (+1 rate) for responsiveness.
@@ -184,7 +204,12 @@ impl Speaker {
                         if g.quit {
                             break;
                         }
-                        g.next.take()
+                        // Speaking from the moment it is taken: a waiter never sees neither.
+                        let next = g.next.take();
+                        if next.is_some() {
+                            sp2.store(true, Ordering::Release);
+                        }
+                        next
                     };
                     if let Some(txt) = msg {
                         let wide: Vec<u16> = txt.encode_utf16().chain(std::iter::once(0)).collect();
@@ -195,11 +220,15 @@ impl Speaker {
                 let empty: [u16; 1] = [0];
                 let _ = unsafe { voice.Speak(PCWSTR(empty.as_ptr()), SPF_ASYNC_PURGE, None) };
                 sp2.store(false, Ordering::Release);
+                alive2.store(false, Ordering::Release);
             })
             .ok();
+        if thread.is_none() {
+            alive.store(false, Ordering::Release);
+        }
 
         Self {
-            handle: SpeakerHandle { slot, speaking },
+            handle: SpeakerHandle { slot, speaking, alive },
             thread,
         }
     }
@@ -390,6 +419,13 @@ impl Drop for VoiceListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_on_a_speaker_that_cannot_speak_returns_at_once() {
+        let t = std::time::Instant::now();
+        SpeakerHandle::disabled().speak_and_wait("Opened Notepad", Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
 
     #[test]
     fn cleans_tool_calls_and_markdown_for_speech() {
