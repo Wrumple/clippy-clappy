@@ -1132,27 +1132,41 @@ pub fn names_window(name: &str, process: &str, title: &str) -> bool {
 /// "close notepad": its windows when one is open; "Notepad is not open" when it is an app of
 /// this PC without a window; anything else ("close the sidebar") is not ours.
 fn close_plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
-    let Some((name, all)) = close_request(prompt) else {
+    let Some((said, all)) = close_request(prompt) else {
         return Ok(None);
     };
-    let open = crate::ground::list_all_windows(&[])
+    let windows = crate::ground::list_all_windows(&[]);
+    let open_of = |n: &str| windows.iter().filter(|w| names_window(n, &w.process, &w.title)).count();
+    // The name as said ("vs code"), then the app's own name ("Visual Studio Code"): either one
+    // may be what its windows are called.
+    let found = match crate::apps::find(&said, crate::apps::STRONG_MATCH) {
+        crate::apps::Lookup::Found(app) => Some(app.name),
+        _ => None,
+    };
+    let well_known = well_known_app(&said).map(|(full, label)| (full.to_string(), label.to_string()));
+    let mut names = vec![said.clone()];
+    names.extend(found.iter().cloned());
+    if let Some((full, label)) = &well_known {
+        names.push(full.clone());
+        names.push(label.clone());
+    }
+    let (name, open) = names
         .iter()
-        .filter(|w| names_window(&name, &w.process, &w.title))
-        .count();
-    let label = match crate::apps::find(&name, crate::apps::STRONG_MATCH) {
-        crate::apps::Lookup::Found(app) => app.name,
-        _ => match well_known_app(&name) {
-            Some((_, label)) => label.to_string(),
-            None if open > 0 => name
-                .split_whitespace()
-                .map(|w| {
-                    let mut c = w.chars();
-                    c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            None => return Ok(None),
-        },
+        .map(|n| (n.clone(), open_of(n)))
+        .find(|(_, o)| *o > 0)
+        .unwrap_or((said.clone(), 0));
+    let label = match (found, well_known) {
+        (Some(n), _) => n,
+        (None, Some((_, label))) => label,
+        (None, None) if open > 0 => said
+            .split_whitespace()
+            .map(|w| {
+                let mut c = w.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        (None, None) => return Ok(None),
     };
     if open == 0 {
         return Err(format!("{label} is not open"));
@@ -1553,6 +1567,8 @@ mod tests {
         assert_eq!(key("turn the volume up"), "volumeup");
         assert_eq!(key("open the emoji picker"), "win+.");
         assert_eq!(key("press the road"), "-");
+        assert_eq!(crate::actions::spoken_combo("control and c").as_deref(), Some("control+c"));
+        assert_eq!(crate::actions::spoken_combo("tab and enter"), None, "two keys in turn are not one chord");
         let s = try_match("scroll right").unwrap();
         assert!(matches!(&s.actions[0], Action::ScrollFront { dy: 0, dx: 6 }));
     }

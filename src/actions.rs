@@ -996,11 +996,15 @@ pub fn spoken_combo(said: &str) -> Option<String> {
     ] {
         s = s.replace(two, one);
     }
-    let combo: String = s
-        .split(|c: char| c.is_whitespace() || c == '+')
-        .filter(|p| !p.is_empty() && *p != "and")
-        .collect::<Vec<_>>()
-        .join("+");
+    let words: Vec<&str> = s.split(|c: char| c.is_whitespace() || c == '+').filter(|p| !p.is_empty()).collect();
+    // "control and c" is one chord; "tab and enter" is two keys one after the other, not ours.
+    let is_modifier = |w: &str| matches!(w, "ctrl" | "control" | "shift" | "alt" | "win" | "windows" | "cmd");
+    if let Some(i) = words.iter().position(|w| *w == "and")
+        && !words[..i].iter().all(|w| is_modifier(w))
+    {
+        return None;
+    }
+    let combo = words.into_iter().filter(|w| *w != "and").collect::<Vec<_>>().join("+");
     is_valid_key_combo(&combo).then_some(combo)
 }
 
