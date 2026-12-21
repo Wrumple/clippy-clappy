@@ -1,29 +1,14 @@
-<p align="center">
-  <img src="assets/hero.webp" alt="Clippy Clappy. Tell your PC what to do. The quick things need no model. Four example sentences with what answers them and how long it takes: open notepad and type hello, no model, 0.7 s. Check remember me, no model, 0.24 s. Find the doc that has invoice in it, no model, 0.1 to 0.3 s. Open Settings and check Windows Update, local 4B vision model, 1.4 to 3.8 s a step.">
-</p>
+# Clippy Clappy
 
-<p align="center">
-  <a href="https://github.com/Wrumple/clippy-clappy/releases/latest"><img src="https://img.shields.io/github/v/release/Wrumple/clippy-clappy?style=flat-square&label=release&labelColor=0d1420&color=5eead4" alt="Latest release"></a>
-  <a href="https://github.com/Wrumple/clippy-clappy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Wrumple/clippy-clappy/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0d1420" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5eead4?style=flat-square&labelColor=0d1420" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/Windows-11-60a5fa?style=flat-square&labelColor=0d1420" alt="Windows 11">
-  <img src="https://img.shields.io/badge/model-local%20or%20cloud-b6c2d6?style=flat-square&labelColor=0d1420" alt="Local or cloud model">
-</p>
+[![CI](https://github.com/Wrumple/clippy-clappy/actions/workflows/ci.yml/badge.svg)](https://github.com/Wrumple/clippy-clappy/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Wrumple/clippy-clappy)](https://github.com/Wrumple/clippy-clappy/releases/latest)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-<p align="center">
-  A desktop copilot for Windows that you <b>type or talk to</b>.<br>
-  It opens apps, works a window's controls by name and finds files with <b>no model at all</b>,<br>
-  and hands the rest to a vision model you choose: one on your own PC, or a cloud one.<br>
-  One 5 MB Rust program. No account, no telemetry.
-</p>
+A desktop copilot for Windows 11 that you type or talk to.
 
-<p align="center">
-  <a href="#quick-start"><b>Quick start</b></a> ·
-  <a href="#what-you-can-say"><b>What you can say</b></a> ·
-  <a href="#the-local-model"><b>The local model</b></a> ·
-  <a href="#measured"><b>Measured</b></a> ·
-  <a href="#safety-what-it-does-and-where-it-stops"><b>Safety</b></a>
-</p>
+The quick things need no model at all. It opens apps, works a window's controls by name and finds
+files by itself, usually in well under a second. Anything harder goes to a vision model you pick:
+one on your own PC, or a cloud one. It is one small Rust exe with no account and no telemetry.
 
 ## Quick start
 
