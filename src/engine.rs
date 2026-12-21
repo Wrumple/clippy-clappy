@@ -171,8 +171,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         println!("[files {ms}ms] {shown}");
         if cfg.speak_replies {
             let sp = Speaker::start();
-            sp.handle().speak(&said);
-            std::thread::sleep(Duration::from_millis(900));
+            sp.handle().speak_and_wait(&said, Duration::from_secs(15));
         }
         return Ok(());
     }
@@ -219,8 +218,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                 None => {
                     if cfg.speak_replies {
                         let sp = Speaker::start();
-                        sp.handle().speak(&out.summary());
-                        std::thread::sleep(Duration::from_millis(900));
+                        sp.handle().speak_and_wait(&out.summary(), Duration::from_secs(15));
                     }
                     return Ok(());
                 }
@@ -262,8 +260,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         println!("[reflex {}ms] {}", t0.elapsed().as_millis(), plan.summary);
         if cfg.speak_replies {
             let sp = Speaker::start();
-            sp.handle().speak(&plan.summary);
-            std::thread::sleep(Duration::from_millis(900));
+            sp.handle().speak_and_wait(&plan.summary, Duration::from_secs(15));
         }
         return Ok(());
     }
@@ -330,13 +327,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         };
         if cfg.speak_replies {
             let sp = Speaker::start();
-            let h = sp.handle();
-            h.speak(&reply);
-            let wait_end = Instant::now() + Duration::from_secs(10);
-            std::thread::sleep(Duration::from_millis(120));
-            while h.is_speaking() && Instant::now() < wait_end {
-                std::thread::sleep(Duration::from_millis(40));
-            }
+            sp.handle().speak_and_wait(&reply, Duration::from_secs(15));
         } else if overlay.is_some() {
             std::thread::sleep(Duration::from_secs(4));
         }
