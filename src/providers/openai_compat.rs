@@ -244,7 +244,7 @@ impl VisionModelSession for OpenAiCompatSession {
             headers.push(("Authorization", format!("Bearer {key}")));
         }
         if self.resolved.endpoint.contains("openrouter.ai") {
-            headers.push(("HTTP-Referer", "https://github.com/tutlouise/clippy-clappy".into()));
+            headers.push(("HTTP-Referer", "https://github.com/Wrumple/clippy-clappy".into()));
             headers.push(("X-Title", "Clippy Clappy".into()));
         }
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
