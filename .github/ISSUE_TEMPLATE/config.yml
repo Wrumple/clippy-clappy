@@ -3,3 +3,6 @@ contact_links:
   - name: Security report
     url: https://github.com/Wrumple/clippy-clappy/security/advisories/new
     about: A way past one of Clippy Clappy's protections. Reported privately.
+  - name: Question
+    url: https://github.com/Wrumple/clippy-clappy/discussions
+    about: How to do something with Clippy Clappy, or whether it can.

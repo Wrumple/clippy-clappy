@@ -1,0 +1,21 @@
+# One pull request a month for the crates and one for the workflow actions.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ["*"]
+    ignore:
+      # the windows crates move together and `windows` is pinned to one version on purpose:
+      # bumping one alone brings a second copy of windows-core into the build
+      - dependency-name: "windows*"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

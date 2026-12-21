@@ -1,0 +1,14 @@
+name: Idea
+description: A command, reflex, or model backend Clippy Clappy should support
+labels: [idea]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: What you tried to say or type
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you expected to happen

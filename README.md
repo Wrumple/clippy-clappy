@@ -10,21 +10,39 @@ The quick things need no model at all. It opens apps, works a window's controls 
 files by itself, usually in well under a second. Anything harder goes to a vision model you pick:
 one on your own PC, or a cloud one. It is one small Rust exe with no account and no telemetry.
 
+<p align="center">
+  <img src="assets/demo.webp" width="860" alt="Six typed commands work a practice form with no model: check remember me in 0.25 s, fill in name and city in 0.49 s, set color to green, select mango, set the size to large, open the file menu and click print. Then a local 4B vision model clicks the red circle. Last, the status pill reads Paused after the mouse moves.">
+</p>
+
+Each command runs in real time on a practice form, next to the time the program measured. The
+first six use no model. The red circle is a drawing with no control behind it, so a 4B vision
+model on the PC's own graphics card finds it. [The full video](assets/demo.mp4) is 36 seconds.
+
 ## Quick start
 
-1. Download the zip from [Releases](https://github.com/Wrumple/clippy-clappy/releases/latest)
-   and unpack it anywhere.
-2. In that folder, in PowerShell:
+In PowerShell:
 
 ```powershell
-.\clippy-clappy.exe --once "open calculator"
+irm https://raw.githubusercontent.com/Wrumple/clippy-clappy/main/install.ps1 | iex
+```
+
+This downloads the latest release, checks its checksum, puts `clippy-clappy.exe` in
+`%LOCALAPPDATA%\ClippyClappy\bin`, adds that folder to your Path and runs `--doctor`. See
+[what the script does](install.ps1) first if you like. Or do it by hand: download the zip from
+[Releases](https://github.com/Wrumple/clippy-clappy/releases/latest), unpack it anywhere and run
+`.\clippy-clappy.exe` from that folder.
+
+Then:
+
+```powershell
+clippy-clappy --once "open calculator"
 ```
 
 Calculator opens. That needed no model, no setup and no network. Next:
 
 ```powershell
-.\clippy-clappy.exe --doctor        # what it found on this PC, and what is missing
-.\clippy-clappy.exe --local-only    # stay running; Ctrl+Alt+Space opens the command bar
+clippy-clappy --doctor        # what it found on this PC, and what is missing
+clippy-clappy --local-only    # stay running; Ctrl+Alt+Space opens the command bar
 ```
 
 The second one needs a vision model. [The local model](#the-local-model) is three files, or
@@ -94,7 +112,7 @@ New-Item -ItemType Directory -Force "$root\llama", "$root\models" | Out-Null
 # unpack the llama.cpp Vulkan zip into $root\llama, then:
 curl.exe -L -o "$root\models\GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf" https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-i1-GGUF/resolve/main/GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf
 curl.exe -L -o "$root\models\GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf" https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-GGUF/resolve/main/GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf
-.\clippy-clappy.exe --doctor
+clippy-clappy --doctor
 ```
 
 The model and llama.cpp have their own licenses; read them on their pages. Other GGUF vision
@@ -116,10 +134,10 @@ names where it runs: `cpu`, a device (`Vulkan1`) or part of a card's name.
 ```powershell
 # a cloud model
 $env:ANTHROPIC_API_KEY = "..."
-.\clippy-clappy.exe --backend anthropic --model claude-sonnet-4-6
+clippy-clappy --backend anthropic --model claude-sonnet-4-6
 
 # any OpenAI-compatible server
-.\clippy-clappy.exe --backend custom --endpoint http://127.0.0.1:8080 --model my-model
+clippy-clappy --backend custom --endpoint http://127.0.0.1:8080 --model my-model
 ```
 
 `--backend` takes `auto`, `local`, `openai`, `openrouter`, `anthropic`, `gemini` or `custom`.
@@ -132,19 +150,19 @@ cloud backend.
 
 ```powershell
 # one task, then exit
-.\clippy-clappy.exe --local-only --once "Open Settings and check Windows Update"
+clippy-clappy --local-only --once "Open Settings and check Windows Update"
 
 # show what it would do without clicking or typing
-.\clippy-clappy.exe --dry-run --once "open calculator"
+clippy-clappy --dry-run --once "open calculator"
 
 # hands-free
-.\clippy-clappy.exe --local-only --voice
+clippy-clappy --local-only --voice
 
 # time the screen capture and the control list on this PC
-.\clippy-clappy.exe --benchmark
+clippy-clappy --benchmark
 ```
 
-`.\clippy-clappy.exe --help` lists every option. `--rpc` speaks JSON lines on stdin and stdout,
+`clippy-clappy --help` lists every option. `--rpc` speaks JSON lines on stdin and stdout,
 for another program that wants to send it prompts and read what it did. `{"cmd":"stop"}` ends
 the task that is running, and `{"cmd":"steer","text":"..."}` gives it a note, while it runs.
 
@@ -284,7 +302,8 @@ nothing unsaved on screen.
 
 </details>
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the rules for a change.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the rules for a change. Questions and
+ideas go in [Discussions](https://github.com/Wrumple/clippy-clappy/discussions).
 
 ## License
 
