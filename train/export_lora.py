@@ -43,8 +43,13 @@ def find_converter(explicit: Path | None) -> Path:
 
 
 def find_convert_python() -> str:
-    venv_py = Path.home() / "SiegeVault-AI" / "convert" / "venv" / "Scripts" / "python.exe"
-    return str(venv_py) if venv_py.is_file() else sys.executable
+    for p in (
+        Path(r"Z:\clippy-train-venv\Scripts\python.exe"),
+        Path.home() / "SiegeVault-AI" / "convert" / "venv" / "Scripts" / "python.exe",
+    ):
+        if p.is_file():
+            return str(p)
+    return sys.executable
 
 
 def export_lora(lora_dir: Path, out_file: Path, base_model: str, converter: Path | None, outtype: str, install: bool) -> None:
@@ -55,7 +60,8 @@ def export_lora(lora_dir: Path, out_file: Path, base_model: str, converter: Path
     if base_model:
         cmd += ["--base", base_model]
     print("Running:", " ".join(cmd))
-    subprocess.run(cmd, check=True)
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+    subprocess.run(cmd, env=env, check=True)
     print(f"Exported GGUF LoRA: {out_file} ({out_file.stat().st_size / (1024 * 1024):.1f} MiB)")
     if install:
         dest = Path(os.environ.get("LOCALAPPDATA", "")) / "ClippyClappy" / "models" / out_file.name

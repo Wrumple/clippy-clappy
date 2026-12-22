@@ -1,28 +1,34 @@
-"""Stage 1: QLoRA / LoRA Supervised Fine-Tuning (SFT) for Clippy Clappy.
+"""Stage 1: Native PyTorch + PEFT LoRA Supervised Fine-Tuning (SFT) for Clippy Clappy.
 
-Bakes `planner.txt` + `split.txt` + verified teacher RFT / real desktop trajectories directly into
-a LoRA adapter so the model runs with Clippy Clappy's compact ~200-token system prompt (~8x faster
-prefill) and emits crisp batched multi-step plans in one shot.
+Works cleanly on Windows ROCm (RX 7900 XT), Linux CUDA/ROCm, and multimodal VLMs
+(Qwen3-VL / GUI-Owl-1.5 / Qwen3.5 / Gemma-4) without requiring `torch.distributed` or `trl`.
 
-Works on:
-  - Linux / WSL2 with NVIDIA CUDA (A100/H100/RTX 4090/Quadro) or AMD ROCm (RX 7900 XT)
-  - Models: Qwen3.5-9B, GUI-Owl-1.5-8B, Qwen3-VL-8B, Gemma-4-12B/26B, Qwen3.5-35B-A3B, Qwen4-35B-A3B
+Bakes `planner.txt` + `split.txt` + verified real desktop trajectories directly into a
+language-model-only LoRA adapter (`q/k/v/o/gate/up/down_proj`) so `convert_lora_to_gguf.py`
+exports a clean llama.cpp GGUF LoRA that leaves `mmproj` untouched and runs with Clippy Clappy's
+compact ~200-token system prompt (~8x faster prefill).
 
 Usage:
-  python train/train_sft.py \
-      --model Qwen/Qwen3.5-9B \
-      --train-file train/data/sft_train.jsonl \
-      --val-file train/data/sft_val.jsonl \
-      --out train/out/clappy-sft-lora \
-      --qlora --epochs 2
+  Z:\\clippy-train-venv\\Scripts\\python.exe train/train_sft.py \\
+      --model Z:\\SiegeVault-AI\\models\\hf-train\\GUI-Owl-1.5-4B-Instruct \\
+      --train-file train/data/sft_train.jsonl \\
+      --extra-train-file train/data/real_sft.jsonl \\
+      --extra-train-file train/data/gold_rules_sft.jsonl \\
+      --val-file train/data/sft_val.jsonl \\
+      --out train/out/clappy-sft-lora \\
+      --max-steps 500
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import random
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 
 def validate_jsonl(path: Path) -> int:
@@ -37,112 +43,266 @@ def validate_jsonl(path: Path) -> int:
     return n
 
 
+def _extract_ids(enc: Any) -> list[int]:
+    if isinstance(enc, list):
+        return [int(x) for x in enc]
+    if hasattr(enc, "input_ids"):
+        ids = enc.input_ids
+        return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+    if isinstance(enc, dict) and "input_ids" in enc:
+        ids = enc["input_ids"]
+        return [int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+    return [int(x) for x in enc]
+
+
+def _encode_example(tokenizer: Any, msgs: list[dict[str, str]], max_len: int) -> tuple[list[int], list[int]] | None:
+    prompt_ids = _extract_ids(
+        tokenizer.apply_chat_template(
+            msgs[:-1],
+            tokenize=True,
+            add_generation_prompt=True,
+        )
+    )
+    full_ids = _extract_ids(
+        tokenizer.apply_chat_template(
+            msgs,
+            tokenize=True,
+            add_generation_prompt=False,
+        )
+    )
+    if len(full_ids) <= len(prompt_ids):
+        return None
+    if len(full_ids) > max_len:
+        full_ids = full_ids[:max_len]
+    prompt_len = min(len(prompt_ids), len(full_ids))
+    labels = [-100] * prompt_len + full_ids[prompt_len:]
+    if all(x == -100 for x in labels):
+        return None
+    return full_ids, labels
+
+
+def _collate(batch: list[tuple[list[int], list[int]]], pad_id: int, torch_mod: Any) -> dict[str, Any]:
+    max_l = max(len(x[0]) for x in batch)
+    # Round up to multiple of 8 for fast ROCm/CUDA GEMMs.
+    max_l = ((max_l + 7) // 8) * 8
+    input_ids, attn_mask, labels = [], [], []
+    for ids, lbs in batch:
+        pad = max_l - len(ids)
+        input_ids.append(ids + [pad_id] * pad)
+        attn_mask.append([1] * len(ids) + [0] * pad)
+        labels.append(lbs + [-100] * pad)
+    return {
+        "input_ids": torch_mod.tensor(input_ids, dtype=torch_mod.long),
+        "attention_mask": torch_mod.tensor(attn_mask, dtype=torch_mod.long),
+        "labels": torch_mod.tensor(labels, dtype=torch_mod.long),
+    }
+
+
+def _load_vlm_or_lm(model_path: str, torch_mod: Any):
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
+
+    cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    archs = getattr(cfg, "architectures", None) or []
+    is_vlm = any("ConditionalGeneration" in x or "VL" in x for x in archs) or hasattr(cfg, "vision_config")
+    cls = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
+    device = "cuda" if torch_mod.cuda.is_available() else "cpu"
+    dtype = torch_mod.bfloat16 if (device == "cuda" and torch_mod.cuda.is_bf16_supported()) else torch_mod.float32
+    print(f"Loading {model_path} via {cls.__name__} (vlm={is_vlm}, device={device}, dtype={dtype})...", flush=True)
+    model = cls.from_pretrained(
+        model_path,
+        dtype=dtype,
+        attn_implementation="sdpa",
+        use_kernels=False,
+        trust_remote_code=True,
+    )
+    if hasattr(model, "set_use_kernels"):
+        model.set_use_kernels(False)
+    model.to(device)
+    for name, p in model.named_parameters():
+        if "visual" in name or "vision" in name:
+            p.requires_grad_(False)
+    model.config.use_cache = False
+    return model, device, dtype
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="LoRA / QLoRA SFT trainer for Clippy Clappy.")
+    ap = argparse.ArgumentParser(description="Native PyTorch + PEFT LoRA SFT trainer for Clippy Clappy.")
     ap.add_argument("--model", required=True, help="HF repo ID or local model directory")
     ap.add_argument("--train-file", type=Path, required=True)
+    ap.add_argument("--extra-train-file", type=Path, action="append", default=[])
     ap.add_argument("--val-file", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=Path("train/out/clappy-sft-lora"))
-    ap.add_argument("--epochs", type=float, default=2.0)
+    ap.add_argument("--epochs", type=float, default=1.0)
+    ap.add_argument("--max-steps", type=int, default=-1, help="Optional optimizer step cap (overrides epochs when > 0)")
     ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--batch-size", type=int, default=2)
-    ap.add_argument("--grad-accum", type=int, default=8)
-    ap.add_argument("--max-seq-len", type=int, default=3072)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--max-seq-len", type=int, default=1536)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=int, default=64)
-    ap.add_argument("--qlora", action="store_true", help="4-bit NF4 base weights (fits 8B-12B in 16-20 GB VRAM)")
+    ap.add_argument("--save-steps", type=int, default=200)
+    ap.add_argument("--eval-steps", type=int, default=100)
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run", action="store_true", help="Validate dataset & config without loading weights")
     a = ap.parse_args()
 
-    n_train = validate_jsonl(a.train_file)
+    train_files = [a.train_file] + [p for p in a.extra_train_file if p and p.is_file()]
+    n_train = sum(validate_jsonl(p) for p in train_files)
     n_val = validate_jsonl(a.val_file) if a.val_file and a.val_file.is_file() else 0
-    print(f"Validated SFT data: train={n_train} ({a.train_file}), val={n_val}")
+    print(f"Validated SFT data: train={n_train} ({[str(p) for p in train_files]}), val={n_val}", flush=True)
     if a.dry_run:
         print("Dry-run OK.")
         return
 
-    try:
-        import torch
-        from datasets import load_dataset
-        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-        from trl import SFTConfig, SFTTrainer
-    except ImportError as e:
-        sys.exit(
-            f"Missing training dependency ({e}). Install with:\n"
-            "  pip install torch transformers peft trl datasets accelerate bitsandbytes"
-        )
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
-    bnb_cfg = None
-    if a.qlora:
-        bnb_cfg = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-        )
+    random.seed(a.seed)
+    torch.manual_seed(a.seed)
 
     tokenizer = AutoTokenizer.from_pretrained(a.model, trust_remote_code=True)
-    if tokenizer.pad_token is None:
+    if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
+    pad_id = int(tokenizer.pad_token_id)
 
-    model = AutoModelForCausalLM.from_pretrained(
-        a.model,
-        quantization_config=bnb_cfg,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        trust_remote_code=True,
-    )
-    if a.qlora:
-        model = prepare_model_for_kbit_training(model)
+    def load_encoded(paths: list[Path], repeat_real: bool = True) -> list[tuple[list[int], list[int]]]:
+        out = []
+        for p in paths:
+            reps = 6 if (repeat_real and "real_sft" in p.name) else 1
+            with p.open("r", encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    msgs = json.loads(line)["messages"]
+                    enc = _encode_example(tokenizer, msgs, a.max_seq_len)
+                    if enc is not None:
+                        for _ in range(reps):
+                            out.append(enc)
+        return out
 
+    t0 = time.perf_counter()
+    train_data = load_encoded(train_files, repeat_real=True)
+    val_data = load_encoded([a.val_file], repeat_real=False) if (a.val_file and a.val_file.is_file()) else []
+    rng = random.Random(a.seed)
+    rng.shuffle(train_data)
+    avg_len = sum(len(x[0]) for x in train_data) / max(len(train_data), 1)
+    print(f"Tokenized train={len(train_data)} (avg {avg_len:.0f} tok), val={len(val_data)} in {time.perf_counter()-t0:.1f}s", flush=True)
+
+    model, device, _ = _load_vlm_or_lm(a.model, torch)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+
+    # Target ONLY language-model linear projections (never visual tower layers).
+    lang_targets = r".*(?:language_model\.)?layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)$"
     lora_cfg = LoraConfig(
         r=a.lora_r,
         lora_alpha=a.lora_alpha,
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        target_modules=lang_targets,
     )
     model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
-    data_files = {"train": str(a.train_file)}
-    if a.val_file and a.val_file.is_file():
-        data_files["validation"] = str(a.val_file)
-    ds = load_dataset("json", data_files=data_files)
+    # Verify zero vision modules were targeted.
+    bad_vis = [n for n, p in model.named_parameters() if p.requires_grad and ("visual" in n or "vision" in n)]
+    assert not bad_vis, f"Vision parameters must not be trainable: {bad_vis[:3]}"
 
-    cfg = SFTConfig(
-        output_dir=str(a.out),
-        num_train_epochs=a.epochs,
-        learning_rate=a.lr,
-        lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
-        per_device_train_batch_size=a.batch_size,
-        gradient_accumulation_steps=a.grad_accum,
-        gradient_checkpointing=True,
-        bf16=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
-        fp16=torch.cuda.is_available() and not torch.cuda.is_bf16_supported(),
-        max_length=a.max_seq_len,
-        logging_steps=10,
-        save_strategy="epoch",
-        eval_strategy="epoch" if "validation" in ds else "no",
-        assistant_only_loss=True,
-        report_to="none",
-    )
+    micro_per_epoch = max(1, math.ceil(len(train_data) / a.batch_size))
+    steps_per_epoch = max(1, math.ceil(micro_per_epoch / a.grad_accum))
+    total_steps = a.max_steps if a.max_steps > 0 else max(1, int(round(steps_per_epoch * a.epochs)))
+    warmup_steps = max(1, int(0.05 * total_steps))
+    print(f"Training plan: total_steps={total_steps}, bs={a.batch_size}, grad_accum={a.grad_accum} (eff_bs={a.batch_size*a.grad_accum}), lr={a.lr}", flush=True)
 
-    trainer = SFTTrainer(
-        model=model,
-        args=cfg,
-        processing_class=tokenizer,
-        train_dataset=ds["train"],
-        eval_dataset=ds.get("validation"),
-    )
-    trainer.train()
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=a.lr, weight_decay=0.01)
+    sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=warmup_steps, num_training_steps=total_steps)
+
+    @torch.no_grad()
+    def run_eval() -> float:
+        if not val_data:
+            return float("nan")
+        model.eval()
+        losses = []
+        subset = val_data[:200]
+        for i in range(0, len(subset), a.batch_size):
+            batch = _collate(subset[i : i + a.batch_size], pad_id, torch)
+            batch = {k: v.to(device) for k, v in batch.items()}
+            out = model(**batch)
+            losses.append(float(out.loss.item()))
+        model.train()
+        return sum(losses) / max(len(losses), 1)
+
     a.out.mkdir(parents=True, exist_ok=True)
-    trainer.model.save_pretrained(str(a.out))
+    model.train()
+    opt.zero_grad(set_to_none=True)
+
+    step = 0
+    idx = 0
+    accum_loss = 0.0
+    tok_count = 0
+    t_log = time.perf_counter()
+    best_val = float("inf")
+
+    while step < total_steps:
+        step_loss = 0.0
+        for _ in range(a.grad_accum):
+            if idx + a.batch_size > len(train_data):
+                rng.shuffle(train_data)
+                idx = 0
+            chunk = train_data[idx : idx + a.batch_size]
+            idx += a.batch_size
+            batch = _collate(chunk, pad_id, torch)
+            tok_count += int(batch["attention_mask"].sum().item())
+            batch = {k: v.to(device) for k, v in batch.items()}
+            out = model(**batch)
+            loss = out.loss / a.grad_accum
+            loss.backward()
+            step_loss += float(loss.item())
+
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+        opt.step()
+        sched.step()
+        opt.zero_grad(set_to_none=True)
+        step += 1
+        accum_loss += step_loss
+
+        if step == 1 or step % 10 == 0 or step == total_steps:
+            dt = max(time.perf_counter() - t_log, 1e-3)
+            denom = 1 if step == 1 else (step % 10 if step % 10 != 0 else 10)
+            avg_l = accum_loss / denom
+            tps = tok_count / dt
+            vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
+            print(
+                f"[SFT {step:4d}/{total_steps}] loss={avg_l:.4f} lr={sched.get_last_lr()[0]:.2e} "
+                f"tok/s={tps:.0f} peak_vram={vram_gb:.2f}GB",
+                flush=True,
+            )
+            accum_loss = 0.0
+            tok_count = 0
+            t_log = time.perf_counter()
+
+        if val_data and a.eval_steps > 0 and (step % a.eval_steps == 0 or step == total_steps):
+            vl = run_eval()
+            print(f"  -> [SFT eval @ step {step}] val_loss={vl:.4f} (best={min(best_val, vl):.4f})", flush=True)
+            if vl < best_val:
+                best_val = vl
+                best_dir = a.out / "best"
+                best_dir.mkdir(parents=True, exist_ok=True)
+                model.save_pretrained(str(best_dir))
+                tokenizer.save_pretrained(str(best_dir))
+
+        if a.save_steps > 0 and step % a.save_steps == 0 and step < total_steps:
+            ckpt = a.out / f"step-{step}"
+            ckpt.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(str(ckpt))
+            tokenizer.save_pretrained(str(ckpt))
+
+    model.save_pretrained(str(a.out))
     tokenizer.save_pretrained(str(a.out))
-    print(f"Saved SFT LoRA adapter to {a.out}")
+    print(f"Saved SFT LoRA adapter to {a.out} (best val_loss={best_val:.4f})", flush=True)
 
 
 if __name__ == "__main__":

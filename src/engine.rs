@@ -2831,15 +2831,22 @@ pub fn run_doctor(cfg: &RunConfig) -> Result<(), String> {
 
     match local_server::find_installed_assets() {
         Some(a) => {
+            let lora_s = a
+                .lora_gguf
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("none");
             println!(
-                "Installed local engine: {} · model={} · mmproj={}",
+                "Installed local engine: {} · model={} · mmproj={} · lora={}",
                 a.server_exe.display(),
                 a.model_name,
                 a.mmproj_gguf
                     .as_ref()
                     .and_then(|p| p.file_name())
                     .and_then(|s| s.to_str())
-                    .unwrap_or("none")
+                    .unwrap_or("none"),
+                lora_s
             );
             println!(
                 "Model placement: needs {} MiB of a card; would start on {}",

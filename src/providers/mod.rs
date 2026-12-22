@@ -119,6 +119,33 @@ pub fn probe_local_slot_count(chat_endpoint: &str, local_only: bool) -> u32 {
         .unwrap_or(0)
 }
 
+/// Probe `llama-server`'s `/lora-adapters` endpoint for active LoRA filenames so clients attaching
+/// to a running server automatically detect `clappy` RL adapters (unlocking `plans()` and compact prompts).
+pub fn probe_local_lora_names(chat_endpoint: &str, local_only: bool) -> Vec<String> {
+    let base = chat_endpoint
+        .split_once("/v1/")
+        .map_or(chat_endpoint.trim_end_matches('/'), |(prefix, _)| prefix);
+    let url = format!("{base}/lora-adapters");
+    let client = HttpClient::new(local_only);
+    let Ok((200, body)) = client.get(&url, &[], Duration::from_millis(250)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.get("scale").and_then(Value::as_f64).unwrap_or(1.0) > 0.0)
+        .filter_map(|e| {
+            let p = e.get("path")?.as_str()?;
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 /// Strip markdown code fences or `<think>...</think>` blocks if a cloud or thinking model wraps
 /// a planner DSL response.
 pub fn clean_planner_reply(raw: &str) -> String {
@@ -401,13 +428,20 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
             .or_else(|| env_nonempty("CLIPPY_CLAPPY_MODEL"))
             .unwrap_or_else(|| "default".into());
         let api_key = cfg.api_key.clone().or_else(|| env_nonempty("OPENAI_API_KEY"));
+        let mut label = format!("{} ({model})", if is_local { "Local" } else { "Custom" });
+        if is_local {
+            let loras = probe_local_lora_names(&url, cfg.local_only);
+            if !loras.is_empty() {
+                label = format!("{label} + lora:{}", loras.join(","));
+            }
+        }
         return Ok(ResolvedBackend {
             kind: if is_local {
                 BackendKind::Local
             } else {
                 BackendKind::Custom
             },
-            label: format!("{} ({model})", if is_local { "Local" } else { "Custom" }),
+            label,
             endpoint: url,
             model,
             api_key,
@@ -557,9 +591,15 @@ fn resolve_local(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
         .clone()
         .or(srv.preferred_model)
         .ok_or_else(|| format!("{} is running at {} but has no models loaded", srv.kind, srv.endpoint))?;
+    let loras = probe_local_lora_names(&srv.endpoint, cfg.local_only);
+    let lora_note = if loras.is_empty() {
+        String::new()
+    } else {
+        format!(" + lora:{}", loras.join(","))
+    };
     Ok(ResolvedBackend {
         kind: BackendKind::Local,
-        label: format!("{} ({model})", srv.kind),
+        label: format!("{} ({model}{lora_note})", srv.kind),
         endpoint: srv.endpoint,
         model,
         api_key: cfg.api_key.clone(),

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.0
+
+First RL-trained Clippy Clappy LoRA (`clappy-gui-owl-1.5-4b-lora.gguf`) trained end-to-end on native Windows ROCm (SFT + Online Verifiable GRPO), plus automatic LoRA detection, size-safe matching, and live `/lora-adapters` probing.
+
+- **RL LoRA auto-detection and priority ranking.** [local_server.rs](src/local_server.rs) now enforces parameter-size safety (`4b` vs `8b`) in `lora_for`, unlocks full 16K 4-slot planning (`LocalModelAssets::plans`) when a matching `clappy` LoRA is present, and promotes RL-tuned models ahead of untuned base checkpoints.
+- **Persistent server LoRA discovery.** [providers/mod.rs](src/providers/mod.rs) probes `llama-server`'s `/lora-adapters` endpoint so `--once`, tray runs, and `--doctor` attaching to a running server automatically see active `clappy` adapters and unlock `plans()` + compact 200-token prompts ([gui_owl.rs](src/providers/gui_owl.rs), [openai_compat.rs](src/providers/openai_compat.rs), [engine.rs](src/engine.rs)).
+- **Native Windows ROCm PyTorch + PEFT SFT & Online Verifiable GRPO trainers.** Replaced `trl`/`torch.distributed`-dependent loops in [train/train_sft.py](train/train_sft.py) and [train/train_grpo.py](train/train_grpo.py) with native PyTorch + PEFT VLM training (`Qwen3VLForConditionalGeneration`, language-model-only LoRA preserving `mmproj`, frozen Stage-1 SFT `"ref"` KL anchor, strict `-0.45`/control hallucination penalty, and LUFFY-style guided oracle rescue on blind spots). Expanded [train/synth_env.py](train/synth_env.py) to 27 archetypes plus hard multi-skill GRPO prompts (`subpage_nav_trap`, multi-window splits, binary classifiers) and fixed a default-color closure bug in `generate_multiturn_tasks`.
+- **Measured (`GUI-Owl-1.5-4B-Instruct` Q4_K_M + `clappy-gui-owl-1.5-4b-lora.gguf`, RX 7900 XT, 200-token compact prompt):**
+  - 24-task multi-turn arena (seed 2026): **24/24 (100.0%)** vs **6/24 (25.0%)** base 4B and **18/24 (75.0%)** `Qwen3VL-8B` full prompt; **24/24 safe**, **364 ms** median task (vs 679 ms 8B), **517 actions/min** (seed 99999: **558 actions/min**).
+  - 200-task unseen held-out single-turn suite (no grammar, seed 777777): **200/200 (100.0%)**, **100% safety**, **100% grammar**, **214 ms** median (vs **1.6%** untuned 4B short prompt and **59.4%** `Qwen3VL-8B` full prompt at 389 ms).
+  - Out-of-distribution unseen Windows apps (Zoom, Discord, OBS, Steam, GitHub Desktop, Audacity, Excel, Control Panel, Notion, Windows Terminal; no grammar): **9/10 pass**, **10/10 safe**, **181 ms** median; real `DO_OR_TALK` **10/10**, real `split.txt` **6/6**; vision `<tool_call>` formatting intact.
+
 ## 0.21.0
 
 Zero-model UIA playbook replay, browser stale-navigation fix, and 20-archetype multi-turn training + arena suite.

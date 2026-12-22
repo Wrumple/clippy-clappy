@@ -445,11 +445,15 @@ impl VisionModelSession for OpenAiCompatSession {
     }
 
     fn plans(&self) -> bool {
-        !self.resolved.is_local || gui_owl::supports_planner(&self.resolved.model)
+        !self.resolved.is_local
+            || gui_owl::supports_planner(&self.resolved.model)
+            || self.uses_short_prompt()
     }
 
     fn uses_short_prompt(&self) -> bool {
-        self.resolved.model.to_ascii_lowercase().contains("clappy")
+        let m = self.resolved.model.to_ascii_lowercase();
+        let l = self.resolved.label.to_ascii_lowercase();
+        m.contains("clappy") || l.contains("clappy") || l.contains("lora:")
     }
 
     fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {

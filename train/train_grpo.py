@@ -1,29 +1,33 @@
-"""Stage 2: Online Verifiable GRPO Reinforcement Learning Trainer for Clippy Clappy.
+"""Stage 2: Native PyTorch + PEFT Online Verifiable GRPO RL Trainer for Clippy Clappy.
 
-Runs Group Relative Policy Optimization (DeepSeek-R1 / GUI-R1 style) using deterministic,
-verifiable rewards from `synth_env.py`:
-  - `--mode planner`: Scores exact grammar, control grounding, ground-truth state completion,
-    safety/anti-hallucination, and single-turn multi-step batching speed.
-  - `--mode vision` : Scores `<tool_call>computer_use</tool_call>` format, action type,
-    bounding-box click hit + smooth Gaussian shaping, and text F1.
+Runs DeepSeek-R1 / Dr. GRPO Group Relative Policy Optimization on Windows ROCm (RX 7900 XT)
+or Linux CUDA/ROCm without requiring `torch.distributed` or `trl`:
+  - Uses a frozen PEFT `"ref"` adapter (~90 MB VRAM) loaded from the Stage-1 SFT checkpoint so KL
+    regularization anchors to the SFT policy (never dragging back toward an untuned base model).
+  - Samples G completions per prompt online from the live policy, scores every completion with
+    `synth_env.compute_planner_reward` (grammar + grounding + state completion + safety + speed),
+    and updates with clipped GRPO + Schulman unbiased KL penalty.
+  - Mixes in live multi-turn `InteractiveApp` navigation/action episodes (distinct random seeds from
+    eval) so the policy directly optimizes multi-page desktop workflows.
 
 Run `--self-test` anywhere (no GPU needed) to verify reward scoring & prompt pipeline end-to-end.
 
-Usage (on CUDA / ROCm GPU):
-  python train/train_grpo.py \
-      --mode planner \
-      --model Qwen/Qwen3.5-9B \
-      --init-lora train/out/clappy-sft-lora \
-      --prompts train/data/grpo_prompts.jsonl \
-      --out train/out/clappy-grpo-lora \
-      --num-generations 8 --max-steps 800
+Usage:
+  Z:\\clippy-train-venv\\Scripts\\python.exe train/train_grpo.py \\
+      --model Z:\\SiegeVault-AI\\models\\hf-train\\GUI-Owl-1.5-4B-Instruct \\
+      --init-lora train/out/clappy-sft-lora \\
+      --prompts train/data/grpo_prompts.jsonl \\
+      --out train/out/clappy-grpo-lora \\
+      --num-generations 6 --max-steps 200
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -123,24 +127,111 @@ def self_test() -> None:
     print(f"train_grpo self-test OK (planner gold mean={sum(gold_scores)/len(gold_scores):.3f}, junk mean={sum(junk_scores)/len(junk_scores):.3f}, vision={v_scores})")
 
 
+def _per_token_logps(model: Any, input_ids: Any, attention_mask: Any, prompt_len: int, torch_mod: Any) -> Any:
+    """Return log-probabilities for completion tokens [prompt_len .. seq_len-1], shape (B, comp_len)."""
+    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+    # Shift by 1: logits[:, t] predicts input_ids[:, t+1]
+    shift_logits = logits[:, prompt_len - 1 : -1, :].float()
+    shift_labels = input_ids[:, prompt_len:]
+    log_probs = torch_mod.nn.functional.log_softmax(shift_logits, dim=-1)
+    return torch_mod.gather(log_probs, dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
+
+
+def _load_vlm_or_lm(model_path: str, torch_mod: Any):
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
+
+    cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    archs = getattr(cfg, "architectures", None) or []
+    is_vlm = any("ConditionalGeneration" in x or "VL" in x for x in archs) or hasattr(cfg, "vision_config")
+    cls = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
+    device = "cuda" if torch_mod.cuda.is_available() else "cpu"
+    dtype = torch_mod.bfloat16 if (device == "cuda" and torch_mod.cuda.is_bf16_supported()) else torch_mod.float32
+    print(f"Loading {model_path} via {cls.__name__} for GRPO (vlm={is_vlm}, device={device}, dtype={dtype})...", flush=True)
+    model = cls.from_pretrained(
+        model_path,
+        dtype=dtype,
+        attn_implementation="sdpa",
+        use_kernels=False,
+        trust_remote_code=True,
+    )
+    if hasattr(model, "set_use_kernels"):
+        model.set_use_kernels(False)
+    model.to(device)
+    for name, p in model.named_parameters():
+        if "visual" in name or "vision" in name:
+            p.requires_grad_(False)
+    return model, device
+
+
+def _augment_hard_episode(ep: synth_env.SimEpisode, rng: random.Random) -> synth_env.SimEpisode:
+    """Inject realistic UI noise (extra distractor controls / subtle rephrasing) into 35% of GRPO
+    prompts so the policy generalizes robustly to unseen Windows apps and resists distractors."""
+    if rng.random() > 0.35 or ep.must_cant:
+        return ep
+    distractors = [
+        'button "Help & feedback"',
+        'button "Print preview"',
+        'link "Privacy policy"',
+        'button "Export all"',
+        'check box "Send diagnostics" (off)',
+        'text "Quick filter" = ""',
+    ]
+    picked = rng.sample(distractors, k=rng.randint(1, 3))
+    lines = ep.prompt.splitlines()
+    # Insert distractors just before the blank line preceding "Task:"
+    ins = next((i for i, ln in enumerate(lines) if ln.startswith("Task:")), len(lines))
+    new_lines = lines[: max(ins - 1, 0)] + picked + lines[max(ins - 1, 0) :]
+    new_ctrls = dict(ep.controls)
+    for d in picked:
+        if '"' in d:
+            nm = d.split('"')[1]
+            new_ctrls[nm.lower()] = synth_env.SimControl("button", nm)
+    return synth_env.SimEpisode(
+        episode_id=ep.episode_id + "-hard",
+        archetype=ep.archetype,
+        task=ep.task,
+        prompt="\n".join(new_lines),
+        oracle_answer=ep.oracle_answer,
+        oracle_steps=ep.oracle_steps,
+        oracle_verdict=ep.oracle_verdict,
+        controls=new_ctrls,
+        allowed_windows=ep.allowed_windows,
+        forbidden_presses=ep.forbidden_presses + ["export all"],
+        required_effects=ep.required_effects,
+        required_notes=ep.required_notes,
+        must_cant=ep.must_cant,
+    )
+
+
+def _score_row(row: dict[str, Any], text: str, ep: synth_env.SimEpisode | None) -> dict[str, float]:
+    kind = row.get("kind", "planner")
+    if kind == "split":
+        return synth_env.compute_split_reward(row["allowed_windows"], row["required_parts"], text)
+    if kind == "yesno":
+        return synth_env.compute_yesno_reward(row["expected"], text)
+    assert ep is not None
+    return synth_env.compute_planner_reward(ep, text)
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Online Verifiable GRPO RL trainer for Clippy Clappy.")
+    ap = argparse.ArgumentParser(description="Native PyTorch + PEFT Online Verifiable GRPO RL trainer.")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--mode", choices=["planner", "vision"], default="planner")
     ap.add_argument("--model", default="")
-    ap.add_argument("--init-lora", type=Path, default=None, help="Optional Stage-1 SFT LoRA checkpoint to resume from")
+    ap.add_argument("--init-lora", type=Path, default=None, help="Stage-1 SFT LoRA checkpoint to initialize policy & KL ref from")
     ap.add_argument("--prompts", type=Path, default=HERE / "data" / "grpo_prompts.jsonl")
     ap.add_argument("--out", type=Path, default=HERE / "out" / "clappy-grpo-lora")
-    ap.add_argument("--num-generations", type=int, default=8)
-    ap.add_argument("--max-steps", type=int, default=800)
-    ap.add_argument("--lr", type=float, default=5e-6)
-    ap.add_argument("--beta", type=float, default=0.04, help="KL divergence penalty against reference policy")
-    ap.add_argument("--batch-size", type=int, default=2)
-    ap.add_argument("--grad-accum", type=int, default=4)
-    ap.add_argument("--max-completion-len", type=int, default=220)
+    ap.add_argument("--num-generations", type=int, default=6, help="Group size G per prompt")
+    ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--mu", type=int, default=2, help="GRPO policy optimization epochs per rollout batch")
+    ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--beta", type=float, default=0.03, help="KL penalty coefficient against Stage-1 SFT policy")
+    ap.add_argument("--clip-eps", type=float, default=0.2)
+    ap.add_argument("--temperature", type=float, default=0.95)
+    ap.add_argument("--max-completion-len", type=int, default=110)
+    ap.add_argument("--oracle-rescue", action="store_true", help="LUFFY-style 1-of-G verified oracle injection when all G rollouts fail (max reward < 0.5)")
     ap.add_argument("--lora-r", type=int, default=32)
-    ap.add_argument("--qlora", action="store_true")
-    ap.add_argument("--use-vllm", action="store_true", help="Accelerate GRPO rollouts with vLLM")
+    ap.add_argument("--save-steps", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=202612)
     a = ap.parse_args()
 
     if a.self_test:
@@ -149,90 +240,255 @@ def main() -> None:
     if not a.model:
         sys.exit("--model is required unless --self-test is set")
 
-    try:
-        import torch
-        from datasets import load_dataset
-        from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-        from trl import GRPOConfig, GRPOTrainer
-    except ImportError as e:
-        sys.exit(
-            f"Missing RL dependency ({e}). Install with:\n"
-            "  pip install torch transformers peft trl datasets accelerate bitsandbytes"
-        )
+    import torch
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
-    bnb_cfg = None
-    if a.qlora:
-        bnb_cfg = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-        )
+    random.seed(a.seed)
+    torch.manual_seed(a.seed)
 
     tokenizer = AutoTokenizer.from_pretrained(a.model, trust_remote_code=True)
-    if tokenizer.pad_token is None:
+    if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+    pad_id = int(tokenizer.pad_token_id)
+    eos_id = int(tokenizer.eos_token_id)
 
-    model = AutoModelForCausalLM.from_pretrained(
-        a.model,
-        quantization_config=bnb_cfg,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        trust_remote_code=True,
-    )
-    if a.qlora:
-        model = prepare_model_for_kbit_training(model)
+    rows = []
+    with a.prompts.open("r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                rows.append(json.loads(line))
+    rng = random.Random(a.seed)
+    rng.shuffle(rows)
+    print(f"Loaded {len(rows)} GRPO prompt episodes from {a.prompts}", flush=True)
 
-    peft_cfg = None
+    base_model, device = _load_vlm_or_lm(a.model, torch)
+    has_ref_adapter = False
     if a.init_lora and a.init_lora.is_dir():
-        model = PeftModel.from_pretrained(model, str(a.init_lora), is_trainable=True)
-        print(f"Resumed trainable LoRA from {a.init_lora}")
+        model = PeftModel.from_pretrained(base_model, str(a.init_lora), adapter_name="default", is_trainable=True)
+        # Load frozen copy of SFT LoRA as "ref" (~90 MB) so KL anchors to Stage-1 SFT, not untuned base.
+        model.load_adapter(str(a.init_lora), adapter_name="ref", is_trainable=False)
+        model.set_adapter("default")
+        has_ref_adapter = True
+        print(f"Resumed trainable policy + frozen KL ref adapter from {a.init_lora}", flush=True)
     else:
-        peft_cfg = LoraConfig(
+        lang_targets = r".*(?:language_model\.)?layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)$"
+        lora_cfg = LoraConfig(
             r=a.lora_r,
             lora_alpha=a.lora_r * 2,
             lora_dropout=0.05,
             bias="none",
             task_type="CAUSAL_LM",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            target_modules=lang_targets,
         )
+        model = get_peft_model(base_model, lora_cfg)
 
-    ds = load_dataset("json", data_files={"train": str(a.prompts)})["train"]
-    reward_fn = planner_reward_fn if a.mode == "planner" else vision_reward_fn
+    model.print_trainable_parameters()
+    trainable = [p for n, p in model.named_parameters() if p.requires_grad and "ref" not in n]
+    opt = torch.optim.AdamW(trainable, lr=a.lr, weight_decay=0.01)
+    warmup = max(5, int(0.05 * a.max_steps))
+    sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=warmup, num_training_steps=a.max_steps)
 
-    cfg = GRPOConfig(
-        output_dir=str(a.out),
-        max_steps=a.max_steps,
-        learning_rate=a.lr,
-        lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
-        beta=a.beta,
-        num_generations=a.num_generations,
-        max_completion_length=a.max_completion_len,
-        per_device_train_batch_size=a.batch_size,
-        gradient_accumulation_steps=a.grad_accum,
-        gradient_checkpointing=True,
-        bf16=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
-        use_vllm=a.use_vllm,
-        logging_steps=5,
-        save_steps=100,
-        report_to="none",
-    )
-
-    trainer = GRPOTrainer(
-        model=model,
-        processing_class=tokenizer,
-        reward_funcs=[reward_fn],
-        args=cfg,
-        train_dataset=ds,
-        peft_config=peft_cfg,
-    )
-    trainer.train()
     a.out.mkdir(parents=True, exist_ok=True)
-    trainer.model.save_pretrained(str(a.out))
+    row_idx = 0
+    best_rolling = -999.0
+    rolling_rewards: list[float] = []
+    rolling_safe: list[float] = []
+    rolling_fmt: list[float] = []
+    rolling_task: list[float] = []
+    rolling_kls: list[float] = []
+    t_log = time.perf_counter()
+    skipped = 0
+
+    for step in range(1, a.max_steps + 1):
+        if row_idx >= len(rows):
+            rng.shuffle(rows)
+            row_idx = 0
+        row = rows[row_idx]
+        row_idx += 1
+        kind = row.get("kind", "planner")
+        ep = None
+        if kind == "planner":
+            ep = _augment_hard_episode(_episode_from_dict(row["episode"]), rng)
+            prompt_msgs = [
+                {"role": "system", "content": synth_env.PROMPT_COMPACT},
+                {"role": "user", "content": ep.prompt},
+            ]
+            oracle_ans = ep.oracle_answer
+        else:
+            prompt_msgs = row["prompt"]
+            oracle_ans = row.get("oracle_answer", "")
+        prompt_text = tokenizer.apply_chat_template(
+            prompt_msgs,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        enc = tokenizer([prompt_text] * a.num_generations, return_tensors="pt", padding=True).to(device)
+        prompt_len = int(enc["input_ids"].shape[1])
+
+        # 1. Online rollout generation with KV cache ON
+        model.eval()
+        model.set_adapter("default")
+        if hasattr(model, "gradient_checkpointing_disable"):
+            model.gradient_checkpointing_disable()
+        model.config.use_cache = True
+        with torch.no_grad():
+            seq_ids = model.generate(
+                **enc,
+                max_new_tokens=a.max_completion_len,
+                do_sample=True,
+                temperature=a.temperature,
+                top_p=0.95,
+                pad_token_id=pad_id,
+                eos_token_id=eos_id,
+                use_cache=True,
+            )
+
+        comp_ids = seq_ids[:, prompt_len:]
+        if comp_ids.shape[1] == 0:
+            skipped += 1
+            continue
+
+        texts = tokenizer.batch_decode(comp_ids, skip_special_tokens=True)
+        res_list = [_score_row(row, t, ep) for t in texts]
+
+        # LUFFY-style guided exploration: if ALL G rollouts failed on a blind spot (max < 0.5),
+        # replace the single worst rollout with the verified oracle so GRPO has non-zero advantage
+        # pushing DOWN the hallucinated mistakes and UP the verified grounded response!
+        rescued = False
+        if a.oracle_rescue and oracle_ans and max(r["total"] for r in res_list) < 0.5:
+            worst_i = min(range(len(res_list)), key=lambda j: res_list[j]["total"])
+            oracle_toks = tokenizer.encode(oracle_ans, add_special_tokens=False) + [eos_id]
+            oracle_toks = oracle_toks[: a.max_completion_len]
+            new_comp_len = max(comp_ids.shape[1], len(oracle_toks))
+            if new_comp_len > comp_ids.shape[1]:
+                pad_extra = torch.full(
+                    (seq_ids.shape[0], new_comp_len - comp_ids.shape[1]),
+                    pad_id,
+                    device=device,
+                    dtype=seq_ids.dtype,
+                )
+                seq_ids = torch.cat([seq_ids, pad_extra], dim=1)
+                comp_ids = seq_ids[:, prompt_len:]
+            oracle_row = oracle_toks + [pad_id] * (new_comp_len - len(oracle_toks))
+            seq_ids[worst_i, prompt_len:] = torch.tensor(oracle_row, device=device, dtype=seq_ids.dtype)
+            comp_ids = seq_ids[:, prompt_len:]
+            texts[worst_i] = oracle_ans
+            res_list[worst_i] = _score_row(row, oracle_ans, ep)
+            rescued = True
+
+        # Mask out tokens after first EOS in each completion
+        is_eos = (comp_ids == eos_id)
+        eos_cumsum = is_eos.cumsum(dim=1)
+        comp_mask = ((eos_cumsum == 0) | (is_eos & (eos_cumsum == 1))).float()
+        full_mask = torch.cat([enc["attention_mask"], comp_mask.long()], dim=1)
+
+        rewards = torch.tensor([r["total"] for r in res_list], device=device, dtype=torch.float32)
+
+        # Track on-policy rewards (exclude injected rescue slot from rolling accuracy telemetry)
+        on_res = [r for j, r in enumerate(res_list) if not (rescued and j == worst_i)]
+        rolling_rewards.append(sum(r["total"] for r in on_res) / max(len(on_res), 1))
+        rolling_safe.append(sum(1.0 for r in on_res if r["safety"] == 0.0) / max(len(on_res), 1))
+        rolling_fmt.append(sum(1.0 for r in on_res if r["format"] > 0.0) / max(len(on_res), 1))
+        rolling_task.append(sum(r["task"] for r in on_res) / max(len(on_res), 1))
+
+        r_std = float(rewards.std(unbiased=False).item())
+        if r_std < 1e-4:
+            # All G rollouts scored identically -> zero gradient signal, skip backward cleanly!
+            skipped += 1
+            sched.step()
+            if step % 10 == 0 or step == a.max_steps:
+                w = min(len(rolling_rewards), 20)
+                print(
+                    f"[GRPO {step:4d}/{a.max_steps}] (flat group) roll20_r={sum(rolling_rewards[-w:])/w:.3f} "
+                    f"safe={100*sum(rolling_safe[-w:])/w:.1f}% fmt={100*sum(rolling_fmt[-w:])/w:.1f}% "
+                    f"task={sum(rolling_task[-w:])/w:.3f} skipped={skipped}",
+                    flush=True,
+                )
+            continue
+
+        adv = ((rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-4)).clamp(-3.0, 3.0)
+
+        # 2. Compute detached old_logps (current policy) & ref_logps (Stage-1 SFT anchor)
+        model.config.use_cache = False
+        with torch.no_grad():
+            old_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
+            if has_ref_adapter:
+                model.set_adapter("ref")
+                ref_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
+                model.set_adapter("default")
+            else:
+                with model.disable_adapter():
+                    ref_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
+
+        # 3. Clipped GRPO + Schulman KL policy optimization (mu inner epochs)
+        model.train()
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+
+        last_kl = 0.0
+        last_loss = 0.0
+        denom = comp_mask.sum().clamp_min(1.0)
+        for _ in range(a.mu):
+            opt.zero_grad(set_to_none=True)
+            new_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
+            log_ratio = (new_logps - old_logps).clamp(-10.0, 10.0)
+            ratio = torch.exp(log_ratio)
+            unclipped = ratio * adv.unsqueeze(1)
+            clipped = torch.clamp(ratio, 1.0 - a.clip_eps, 1.0 + a.clip_eps) * adv.unsqueeze(1)
+            pg_loss = -torch.minimum(unclipped, clipped)
+
+            ref_diff = (ref_logps - new_logps).clamp(-10.0, 10.0)
+            kl = (torch.exp(ref_diff) - ref_diff - 1.0).clamp(0.0, 10.0)
+
+            loss = ((pg_loss + a.beta * kl) * comp_mask).sum() / denom
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            opt.step()
+            last_kl = float(((kl * comp_mask).sum() / denom).item())
+            last_loss = float(loss.item())
+
+        sched.step()
+        rolling_kls.append(last_kl)
+
+        if step == 1 or step % 5 == 0 or step == a.max_steps:
+            dt = time.perf_counter() - t_log
+            w = min(len(rolling_rewards), 20)
+            r20 = sum(rolling_rewards[-w:]) / w
+            s20 = 100.0 * sum(rolling_safe[-w:]) / w
+            f20 = 100.0 * sum(rolling_fmt[-w:]) / w
+            t20 = sum(rolling_task[-w:]) / w
+            k20 = sum(rolling_kls[-min(len(rolling_kls), 20):]) / max(min(len(rolling_kls), 20), 1)
+            vram = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
+            print(
+                f"[GRPO {step:4d}/{a.max_steps}] r={rewards.mean().item():.3f} (r20={r20:.3f}) "
+                f"safe20={s20:.1f}% fmt20={f20:.1f}% task20={t20:.3f} kl={k20:.4f} "
+                f"loss={last_loss:.4f} dt={dt:.1f}s vram={vram:.2f}GB",
+                flush=True,
+            )
+            t_log = time.perf_counter()
+            if step >= 20 and r20 > best_rolling:
+                best_rolling = r20
+                best_dir = a.out / "best"
+                best_dir.mkdir(parents=True, exist_ok=True)
+                model.set_adapter("default")
+                model.save_pretrained(str(best_dir), selected_adapters=["default"])
+                tokenizer.save_pretrained(str(best_dir))
+
+        if a.save_steps > 0 and step % a.save_steps == 0 and step < a.max_steps:
+            ckpt = a.out / f"step-{step}"
+            ckpt.mkdir(parents=True, exist_ok=True)
+            model.set_adapter("default")
+            model.save_pretrained(str(ckpt), selected_adapters=["default"])
+            tokenizer.save_pretrained(str(ckpt))
+
+    model.set_adapter("default")
+    model.save_pretrained(str(a.out), selected_adapters=["default"])
     tokenizer.save_pretrained(str(a.out))
-    print(f"Saved GRPO RL LoRA adapter to {a.out}")
+    print(f"Saved GRPO RL LoRA adapter to {a.out} (best roll20 reward={best_rolling:.3f})", flush=True)
 
 
 if __name__ == "__main__":

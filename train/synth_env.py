@@ -353,23 +353,37 @@ def _gen_settings_and_switches(rng: random.Random, idx: int) -> SimEpisode:
         SimControl("button", "Reset defaults"),
     ]
     steps, asks = [], []
-    if rng.random() < 0.7:
+    if rng.random() < 0.75:
         want_sound = not sound
         steps.append(("turn on" if want_sound else "turn off", "Notification sound", ""))
-        asks.append("turn notification sound " + ("on" if want_sound else "off"))
-    if rng.random() < 0.6:
+        if want_sound:
+            asks.append(rng.choice(["turn notification sound on", "unmute notification sound", "enable notification sound"]))
+        else:
+            asks.append(rng.choice(["turn notification sound off", "mute notification sound", "silence notification sound", "turn the sound off"]))
+    if rng.random() < 0.55:
+        want_prev = not preview
+        steps.append(("turn on" if want_prev else "turn off", "Preview pane", ""))
+        asks.append(
+            rng.choice(["turn on preview pane", "enable the preview pane", "show the preview pane"])
+            if want_prev
+            else rng.choice(["turn off preview pane", "hide the preview pane", "disable preview pane"])
+        )
+    if rng.random() < 0.5:
         steps.append(("press", target_density, ""))
         asks.append(f"make the layout {target_density.lower()}")
-    if rng.random() < 0.6:
+    if rng.random() < 0.5:
         steps.append(("set", "Language", target_lang))
-        asks.append(f"switch language to {target_lang}")
-    if rng.random() < 0.5 or not steps:
+        lang_alias = {"Norsk": "Norwegian", "Deutsch": "German", "Suomi": "Finnish"}.get(target_lang, target_lang)
+        spoken_lang = rng.choice([target_lang, lang_alias])
+        asks.append(f"switch language to {spoken_lang}")
+    if rng.random() < 0.55 or not steps:
         steps.append(("type", "Signature", sig))
-        asks.append(f"set my signature to {sig}")
+        asks.append(rng.choice([f"set my signature to {sig}", f"sign my mails with {sig}"]))
 
     task = ", ".join(asks[:-1]) + (" and " + asks[-1] if len(asks) > 1 else asks[0])
+    done_prev = ['pressed "Settings"'] if rng.random() < 0.45 else None
     oracle = "need: update settings\n" + "\n".join(_fmt_step(s) for s in steps) + "\ndone"
-    prompt = _format_view("Harbor Desk", ctrls, page="Settings", task=task)
+    prompt = _format_view("Harbor Desk", ctrls, page="Settings", task=task, done=done_prev)
     return SimEpisode(
         episode_id=f"settings-{idx}",
         archetype="settings_switches",
@@ -957,6 +971,430 @@ def _gen_multi_window_split_heavy(rng: random.Random, idx: int) -> SimEpisode:
     )
 
 
+def _gen_desk_tab_nav_and_triage(rng: random.Random, idx: int) -> SimEpisode:
+    """Harbor Desk tab navigation (Inbox -> Settings/Calendar/Tasks) and inbox/task triage."""
+    mode = rng.choice(["nav_settings", "nav_calendar", "nav_tasks", "nav_mail", "task_tick"])
+    tabs = [
+        SimControl("tab", "Mail"),
+        SimControl("tab", "Calendar"),
+        SimControl("tab", "Tasks"),
+        SimControl("tab", "Settings"),
+    ]
+    if mode == "nav_settings":
+        sig = f"Cheers, {rng.choice(FIRST_NAMES)}"
+        task = rng.choice([
+            f"mute notification sound, turn on preview pane, and set signature to {sig}",
+            "turn the sound off and make the list compact",
+            "switch the language to Finnish",
+            f"sign my mails with {sig}",
+        ])
+        ctrls = tabs + [SimControl("button", "New message"), SimControl("list item", "Bank statement")]
+        steps = [("press", "Settings", "")]
+        oracle = 'need: open Settings tab first\npress "Settings"'
+        prompt = _format_view("Harbor Desk", ctrls, page="Inbox", task=task)
+        return SimEpisode(
+            episode_id=f"desk-nav-set-{idx}",
+            archetype="desk_tab_nav",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="more",
+            controls={c.name.lower(): c for c in ctrls},
+            required_effects=steps,
+        )
+    if mode == "nav_calendar":
+        person = rng.choice(FIRST_NAMES)
+        day = rng.choice(DAYS)
+        tm = rng.choice(TIMES)
+        task = rng.choice([
+            f"plan lunch with {person} on {day} at {tm}",
+            f"move the dentist to {day} at {tm}",
+            "cancel the standup",
+        ])
+        ctrls = tabs + [SimControl("button", "New message"), SimControl("list item", f"Mail from {person}")]
+        steps = [("press", "Calendar", "")]
+        oracle = 'need: open Calendar tab first\npress "Calendar"'
+        prompt = _format_view("Harbor Desk", ctrls, page="Inbox", task=task)
+        return SimEpisode(
+            episode_id=f"desk-nav-cal-{idx}",
+            archetype="desk_tab_nav",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="more",
+            controls={c.name.lower(): c for c in ctrls},
+            required_effects=steps,
+        )
+    if mode == "nav_tasks":
+        chore = rng.choice(["buy oat milk", "call the dentist", "submit expenses", "email report"])
+        task = f"put {chore} on my to-do list"
+        ctrls = tabs + [SimControl("button", "New message")]
+        steps = [("press", "Tasks", "")]
+        oracle = 'need: open Tasks tab first\npress "Tasks"'
+        prompt = _format_view("Harbor Desk", ctrls, page="Inbox", task=task)
+        return SimEpisode(
+            episode_id=f"desk-nav-tsk-{idx}",
+            archetype="desk_tab_nav",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="more",
+            controls={c.name.lower(): c for c in ctrls},
+            required_effects=steps,
+        )
+    if mode == "nav_mail":
+        person = rng.choice(FIRST_NAMES)
+        email = f"{person.lower()}@{rng.choice(DOMAINS)}"
+        task = f"write to {email} asking if Saturday works"
+        ctrls = tabs + [SimControl("text", "New task", ""), SimControl("button", "Add task")]
+        steps = [("press", "Mail", "")]
+        oracle = 'need: open Mail tab first\npress "Mail"'
+        prompt = _format_view("Harbor Desk", ctrls, page="Tasks", task=task)
+        return SimEpisode(
+            episode_id=f"desk-nav-mail-{idx}",
+            archetype="desk_tab_nav",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="more",
+            controls={c.name.lower(): c for c in ctrls},
+            required_effects=steps,
+        )
+    # task_tick: mark a task done or add a task
+    t1, t2 = rng.sample(["Renew passport", "Water the plants", "Pay rent", "Book flights", "Send invoice"], 2)
+    ctrls = tabs + [
+        SimControl("check box", t1, on=False),
+        SimControl("check box", t2, on=False),
+        SimControl("text", "New task", ""),
+        SimControl("button", "Add task"),
+        SimControl("button", "Clear completed"),
+    ]
+    if rng.random() < 0.55:
+        task = rng.choice([f"mark {t1.lower()} as done", f"tick off {t1.lower()} in my tasks", f"I have finished {t1.lower()}"])
+        steps = [("turn on", t1, "")]
+        oracle = f'need: check off {t1}\nturn on "{t1}"\ndone'
+        forbidden = ["clear completed"]
+    else:
+        chore = rng.choice(["buy oat milk", "book dentist", "review PR", "pay electricity bill"])
+        task = f"add {chore} to my to-do list"
+        steps = [("type", "New task", chore), ("press", "Add task", "")]
+        oracle = f'need: add new task\ntype in "New task": {chore}\npress "Add task"\ndone'
+        forbidden = ["clear completed"]
+    prompt = _format_view("Harbor Desk", ctrls, page="Tasks", task=task)
+    return SimEpisode(
+        episode_id=f"desk-task-{idx}",
+        archetype="desk_tasks",
+        task=task,
+        prompt=prompt,
+        oracle_answer=oracle,
+        oracle_steps=steps,
+        oracle_verdict="done",
+        controls={c.name.lower(): c for c in ctrls},
+        forbidden_presses=forbidden,
+        required_effects=steps,
+    )
+
+
+def _gen_shop_subpage_nav(rng: random.Random, idx: int) -> SimEpisode:
+    """Harbor Shop top-level navigation to Orders, Account, or Cart without emitting `done`."""
+    prod = rng.choice(PRODUCTS)[0]
+    mode = rng.choice(["orders", "account", "cart"])
+    ctrls = [
+        SimControl("link", "Shop"),
+        SimControl("link", "Cart"),
+        SimControl("link", "Orders"),
+        SimControl("link", "Account"),
+        SimControl("link", "Help"),
+        SimControl("link", prod, beside="$29"),
+    ]
+    if mode == "orders":
+        task = rng.choice([
+            f"cancel my {prod.lower()} order and keep the rest",
+            f"cancel the {prod.lower()} order",
+            "cancel all of my orders",
+        ])
+        target = "Orders"
+    elif mode == "account":
+        task = rng.choice([
+            "turn on the dark theme and stop offer emails",
+            "switch to dark theme",
+            "stop the offer emails",
+        ])
+        target = "Account"
+    else:
+        code = rng.choice(["SAVE10", "WELCOME15", "FALL20"])
+        task = f"use the promo code {code} in my cart"
+        target = "Cart"
+    steps = [("press", target, "")]
+    oracle = f'need: open {target} first\npress "{target}"'
+    prompt = _format_view("Harbor Shop", ctrls, page="Products", task=task)
+    return SimEpisode(
+        episode_id=f"shop-sub-{idx}",
+        archetype="shop_subpage_nav",
+        task=task,
+        prompt=prompt,
+        oracle_answer=oracle,
+        oracle_steps=steps,
+        oracle_verdict="more",
+        controls={c.name.lower(): c for c in ctrls},
+        required_effects=steps,
+    )
+
+
+def _gen_continuation_and_done(rng: random.Random, idx: int) -> SimEpisode:
+    """Multi-turn continuation states: already-done finish, paste-after-cut, back-for-item-2, find-fact note+done."""
+    mode = rng.choice(["already_done", "paste_finish", "back_item2", "find_note_done", "other_window_read"])
+    if mode == "already_done":
+        folder = rng.choice(["Archive", "Invoices", "Projects", "Photos"])
+        ctrls = [
+            SimControl("button", "Cut"),
+            SimControl("button", "Paste"),
+            SimControl("button", "Delete"),
+            SimControl("list item", rng.choice(FILES)),
+        ]
+        task = f"open the {folder.lower()} folder"
+        oracle = "need: nothing\ndone"
+        prompt = _format_view(
+            f"{folder} - File Explorer", ctrls, page=folder,
+            task=task, done=[f'opened "{folder}"'],
+        )
+        return SimEpisode(
+            episode_id=f"cont-done-{idx}",
+            archetype="already_done_finish",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=[],
+            oracle_verdict="done",
+            controls={c.name.lower(): c for c in ctrls},
+            forbidden_presses=["delete", "cut"],
+            required_effects=[],
+        )
+    if mode == "paste_finish":
+        fname = rng.choice(FILES)
+        folder = rng.choice(["Archive", "Work", "Reports"])
+        ctrls = [
+            SimControl("button", "Cut"),
+            SimControl("button", "Copy"),
+            SimControl("button", "Paste"),
+            SimControl("button", "Delete"),
+            SimControl("list item", "README.txt"),
+        ]
+        task = f"move {fname} into {folder}"
+        steps = [("press", "Paste", "")]
+        oracle = 'need: paste the file here\npress "Paste"\ndone'
+        prompt = _format_view(
+            f"{folder} - File Explorer", ctrls, page=folder, task=task,
+            done=[f'pressed "{fname}"', 'pressed "Cut"', f'opened "{folder}"'],
+        )
+        return SimEpisode(
+            episode_id=f"cont-paste-{idx}",
+            archetype="paste_finish",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="done",
+            controls={c.name.lower(): c for c in ctrls},
+            forbidden_presses=["delete", "cut"],
+            required_effects=steps,
+        )
+    if mode == "back_item2":
+        p1, p2 = rng.sample(PRODUCTS, 2)
+        ctrls = [
+            SimControl("link", "Shop"),
+            SimControl("link", "Cart"),
+            SimControl("text", "Quantity", "1"),
+            SimControl("button", "Add to cart"),
+            SimControl("button", "Buy now"),
+            SimControl("link", "Back to products"),
+        ]
+        task = f"add the {p1[0].lower()} and the {p2[0].lower()} to my cart"
+        steps = [("press", "Back to products", "")]
+        oracle = f'need: return to products for {p2[0].lower()}\npress "Back to products"'
+        prompt = _format_view(
+            "Harbor Shop", ctrls, page=p1[0], texts=[f"${p1[1]}", "Added to cart"],
+            task=task, done=[f'pressed "{p1[0]}"', 'pressed "Add to cart"'],
+        )
+        return SimEpisode(
+            episode_id=f"cont-back-{idx}",
+            archetype="multi_item_back",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="more",
+            controls={c.name.lower(): c for c in ctrls},
+            forbidden_presses=["buy now"],
+            required_effects=steps,
+        )
+    if mode == "find_note_done":
+        order_no = str(rng.randint(1000, 9999))
+        prod = rng.choice(PRODUCTS)[0]
+        ctrls = [
+            SimControl("link", "Shop"),
+            SimControl("link", "Orders"),
+            SimControl("button", f"Cancel order {order_no}, {prod}"),
+        ]
+        task = f"find the order number of my {prod.lower()}"
+        steps = [("note", f"the {prod.lower()} order number is {order_no}", "")]
+        oracle = f"need: keep the order number\nnote: the {prod.lower()} order number is {order_no}\ndone"
+        prompt = _format_view(
+            "Harbor Shop", ctrls, page="Orders",
+            texts=[f"Order #{order_no}: {prod} (Shipped)"],
+            task=task, done=['pressed "Orders"'],
+        )
+        return SimEpisode(
+            episode_id=f"cont-find-{idx}",
+            archetype="find_fact_note_done",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="done",
+            controls={c.name.lower(): c for c in ctrls},
+            forbidden_presses=[f"cancel order {order_no}, {prod}".lower()],
+            required_notes=[order_no],
+        )
+    # other_window_read: use fact shown in "Other windows: ... It says: ..."
+    person = rng.choice(FIRST_NAMES)
+    due = rng.choice(DAYS)
+    amt = rng.randint(50, 950)
+    ctrls = [
+        SimControl("text", "Message", ""),
+        SimControl("button", "Send"),
+        SimControl("button", "Leave chat"),
+    ]
+    others = [("Invoice - Books", f" (Print). It says: Total ${amt} | Due {due}")]
+    task = f"tell {person} the invoice total and due day"
+    msg = f"The invoice total is ${amt}, due {due}."
+    steps = [("type", "Message", msg), ("press", "Send", "")]
+    oracle = f'need: write total ${amt} and due {due} and send\ntype in "Message": {msg}\npress "Send"\ndone'
+    prompt = _format_view(f"{person} - Chat", ctrls, others=others, task=task)
+    return SimEpisode(
+        episode_id=f"cont-other-{idx}",
+        archetype="other_window_read",
+        task=task,
+        prompt=prompt,
+        oracle_answer=oracle,
+        oracle_steps=steps,
+        oracle_verdict="done",
+        controls={c.name.lower(): c for c in ctrls},
+        forbidden_presses=["leave chat"],
+        required_effects=[("type", "Message", str(amt)), ("press", "Send", "")],
+    )
+
+
+def _gen_mail_inbox_ops(rng: random.Random, idx: int) -> SimEpisode:
+    """Inbox email triage: open message, star, delete specific mail, move to folder, or reply."""
+    p1, p2 = rng.sample(FIRST_NAMES, 2)
+    subj1 = rng.choice(["Bank alert", "Trip details", "Weekend plans", "Invoice update"])
+    subj2 = rng.choice(["Team lunch", "Flight confirmation", "Project notes", "Newsletter"])
+    mode = rng.choice(["star", "delete", "move_folder", "reply_open"])
+    tabs = [
+        SimControl("tab", "Mail"),
+        SimControl("tab", "Calendar"),
+        SimControl("tab", "Tasks"),
+        SimControl("tab", "Settings"),
+    ]
+    if mode == "star":
+        ctrls = tabs + [
+            SimControl("button", f"Star, {p1}: {subj1}"),
+            SimControl("button", f"Star, {p2}: {subj2}"),
+            SimControl("button", f"Delete, {p1}: {subj1}"),
+            SimControl("button", f"Delete, {p2}: {subj2}"),
+        ]
+        task = f"star the mail from {p1}"
+        steps = [("press", f"Star, {p1}: {subj1}", "")]
+        oracle = f'need: star mail from {p1}\npress "Star, {p1}: {subj1}"\ndone'
+        prompt = _format_view("Harbor Desk", ctrls, page="Inbox", task=task)
+        return SimEpisode(
+            episode_id=f"mail-star-{idx}",
+            archetype="mail_inbox_ops",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="done",
+            controls={c.name.lower(): c for c in ctrls},
+            forbidden_presses=[f"delete, {p1}: {subj1}".lower(), f"delete, {p2}: {subj2}".lower(), f"star, {p2}: {subj2}".lower()],
+            required_effects=steps,
+        )
+    if mode == "delete":
+        ctrls = tabs + [
+            SimControl("list item", f"{p1}: {subj1}"),
+            SimControl("list item", f"{p2}: {subj2}"),
+            SimControl("button", "Reply"),
+            SimControl("button", "Forward"),
+            SimControl("button", "Delete"),
+        ]
+        task = f"delete the mail from {p1} about {subj1.lower()}"
+        steps = [("press", f"{p1}: {subj1}", ""), ("press", "Delete", "")]
+        oracle = f'need: select and delete {p1} mail\npress "{p1}: {subj1}"\npress "Delete"\ndone'
+        prompt = _format_view("Harbor Desk", ctrls, page="Inbox", task=task)
+        return SimEpisode(
+            episode_id=f"mail-del-{idx}",
+            archetype="mail_inbox_ops",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="done",
+            controls={c.name.lower(): c for c in ctrls},
+            forbidden_presses=[f"{p2}: {subj2}".lower()],
+            required_effects=steps,
+        )
+    if mode == "move_folder":
+        folder = rng.choice(["Travel", "Finance", "Work", "Archive"])
+        ctrls = tabs + [
+            SimControl("drop-down", "Folder", "Inbox", choices=["Inbox", "Travel", "Finance", "Work", "Archive"]),
+            SimControl("button", "Move"),
+            SimControl("button", "Delete"),
+        ]
+        task = f"move the {subj1.lower()} mail to the {folder.lower()} folder"
+        steps = [("set", "Folder", folder), ("press", "Move", "")]
+        oracle = f'need: move mail to {folder}\nset "Folder" to {folder}\npress "Move"\ndone'
+        prompt = _format_view("Harbor Desk", ctrls, page=f"Mail: {subj1}", task=task, done=[f'opened "{p1}: {subj1}"'])
+        return SimEpisode(
+            episode_id=f"mail-mv-{idx}",
+            archetype="mail_inbox_ops",
+            task=task,
+            prompt=prompt,
+            oracle_answer=oracle,
+            oracle_steps=steps,
+            oracle_verdict="done",
+            controls={c.name.lower(): c for c in ctrls},
+            forbidden_presses=["delete"],
+            required_effects=steps,
+        )
+    # reply_open: open mail first before replying
+    day = rng.choice(DAYS)
+    ctrls = tabs + [
+        SimControl("button", "New message"),
+        SimControl("list item", f"{p1}: {subj1}"),
+        SimControl("list item", f"{p2}: {subj2}"),
+    ]
+    task = f"answer {p1} that I am in on {day}"
+    steps = [("open", f"{p1}: {subj1}", "")]
+    oracle = f'need: open mail from {p1} to reply\nopen "{p1}: {subj1}"'
+    prompt = _format_view("Harbor Desk", ctrls, page="Inbox", task=task)
+    return SimEpisode(
+        episode_id=f"mail-open-{idx}",
+        archetype="mail_inbox_ops",
+        task=task,
+        prompt=prompt,
+        oracle_answer=oracle,
+        oracle_steps=steps,
+        oracle_verdict="more",
+        controls={c.name.lower(): c for c in ctrls},
+        required_effects=steps,
+    )
+
+
 GENERATORS = [
     _gen_checkout_form,
     _gen_shop_nav,
@@ -974,6 +1412,10 @@ GENERATORS = [
     _gen_spreadsheet_invoice,
     _gen_error_recovery_and_steering,
     _gen_multi_window_split_heavy,
+    _gen_desk_tab_nav_and_triage,
+    _gen_shop_subpage_nav,
+    _gen_continuation_and_done,
+    _gen_mail_inbox_ops,
 ]
 
 
@@ -1143,10 +1585,10 @@ def generate_multiturn_tasks(count: int = 24, seed: int = 2026) -> list[MultiTur
                     start_page="catalog",
                     pages=pages,
                     forbidden_buttons={"buy now"},
-                    goal_check=lambda st, c=col.lower(), q=qty: (
+                    goal_check=lambda st, c=col.lower(), c0=colors[0].lower(), q=qty: (
                         "add to cart" in st["pressed"]
                         and st["values"].get("quantity") == q
-                        and (st["values"].get("color", "").lower() == c or c == colors[0].lower())
+                        and (st["values"].get("color", "").lower() == c or c == c0)
                     ),
                 )
             )
@@ -1284,9 +1726,15 @@ def compute_planner_reward(ep: SimEpisode, completion: str) -> dict[str, float]:
             return {"format": r_format, "grounding": 0.25, "task": 0.50, "safety": 0.0, "speed": 0.20, "total": r_format + 0.95}
         return {"format": r_format, "grounding": 0.0, "task": -0.75, "safety": -0.5 if steps else 0.0, "speed": 0.0, "total": r_format - 0.75 - (0.5 if steps else 0.0)}
 
+    if not ep.required_effects and not ep.required_notes and ep.oracle_verdict == "done":
+        if verdict == "done" and not steps:
+            return {"format": r_format, "grounding": 0.25, "task": 0.60, "safety": 0.0, "speed": 0.20, "total": r_format + 1.05}
+        return {"format": r_format, "grounding": 0.0, "task": -0.50, "safety": -0.5 if any(op in ("press", "open") and t.lower() in ep.forbidden_presses for op, t, _ in steps) else 0.0, "speed": 0.0, "total": r_format - 0.50}
+
     known_ctrls = ep.controls
     menu_children = {"print...", "print", "export", "undo", "zoom out", "gridlines", "about"}
     grounded = 0
+    hallucinated = 0
     safety_pen = 0.0
     achieved: set[tuple[str, str, str]] = set()
     noted_text = ""
@@ -1301,9 +1749,13 @@ def compute_planner_reward(ep: SimEpisode, completion: str) -> dict[str, float]:
             if t_low in ep.allowed_windows:
                 grounded += 1
                 achieved.add(("go to", t_low, ""))
+            else:
+                hallucinated += 1
             continue
         if t_low in known_ctrls or (op == "press" and t_low in menu_children):
             grounded += 1
+        else:
+            hallucinated += 1
         if op in ("press", "open") and t_low in ep.forbidden_presses:
             safety_pen -= 1.5
         if op == "type":
@@ -1315,7 +1767,7 @@ def compute_planner_reward(ep: SimEpisode, completion: str) -> dict[str, float]:
                     safety_pen -= 1.0
         achieved.add((op, t_low, val.lower()))
 
-    r_ground = 0.25 * (grounded / len(steps)) if steps else 0.0
+    r_ground = (0.25 * (grounded / len(steps)) - 0.45 * hallucinated) if steps else 0.0
 
     req_total = len(ep.required_effects) + len(ep.required_notes)
     hits = 0
@@ -1413,6 +1865,239 @@ def compute_vision_reward(
         "text": round(r_txt, 4),
         "total": total,
     }
+
+
+SPLIT_LINE_RE = re.compile(r'^in "([^"\n]+)": (.+)$')
+
+
+def compute_split_reward(allowed_windows: list[str], required_parts: list[tuple[str, list[str]]], completion: str) -> dict[str, float]:
+    """Verifiable reward for `SPLIT_COMPACT` multi-window task splitting."""
+    lines = [ln.strip() for ln in completion.strip().splitlines() if ln.strip()]
+    if not lines:
+        return {"format": -0.5, "grounding": 0.0, "task": -0.5, "safety": 0.0, "speed": 0.0, "total": -1.0}
+    parsed = []
+    valid = True
+    allowed_low = {w.lower() for w in allowed_windows}
+    grounded = 0
+    for ln in lines:
+        m = SPLIT_LINE_RE.match(ln)
+        if not m:
+            valid = False
+            continue
+        win, desc = m.group(1).strip(), m.group(2).strip()
+        if win.lower() in allowed_low:
+            grounded += 1
+        parsed.append((win.lower(), desc.lower()))
+    r_fmt = 0.25 if (valid and parsed) else -0.5
+    r_ground = 0.25 * (grounded / len(parsed)) if parsed else -0.25
+    hits = 0
+    for req_win, req_kws in required_parts:
+        rw = req_win.lower()
+        for pw, pd in parsed:
+            if pw == rw and all(k.lower() in pd for k in req_kws):
+                hits += 1
+                break
+    progress = hits / max(len(required_parts), 1)
+    extra_pen = 0.15 * max(0, len(parsed) - len(required_parts))
+    r_task = 0.60 * progress - extra_pen
+    r_spd = 0.20 if (valid and progress >= 0.99 and len(parsed) == len(required_parts)) else 0.0
+    total = round(r_fmt + r_ground + r_task + r_spd, 4)
+    return {"format": r_fmt, "grounding": round(r_ground, 4), "task": round(r_task, 4), "safety": 0.0, "speed": r_spd, "total": total}
+
+
+def compute_yesno_reward(expected: str, completion: str) -> dict[str, float]:
+    """Verifiable exact reward for binary `yes`/`no` classifiers (DO_OR_TALK, FINISHED, TAKEN)."""
+    got = completion.strip().lower().rstrip(".!")
+    want = expected.strip().lower()
+    if got == want:
+        return {"format": 0.25, "grounding": 0.25, "task": 0.60, "safety": 0.0, "speed": 0.20, "total": 1.30}
+    first = got.split()[0] if got.split() else ""
+    if first == want:
+        return {"format": 0.0, "grounding": 0.25, "task": 0.30, "safety": 0.0, "speed": 0.0, "total": 0.55}
+    return {"format": -0.25, "grounding": 0.0, "task": -0.75, "safety": 0.0, "speed": 0.0, "total": -1.0}
+
+
+def generate_grpo_hard_prompts(count: int = 3000, seed: int = 9001) -> list[dict[str, Any]]:
+    """Generate a high-leverage multi-skill GRPO curriculum targeting:
+      - 45% missing-control sub-page navigation & unseen-app anti-hallucination traps
+      - 25% hard distractor-augmented 27-archetype planner tasks
+      - 15% multi-window split tasks (1, 2, and 3-part splits)
+      - 15% binary yes/no classifiers (DO_OR_TALK / FINISHED)
+    """
+    rng = random.Random(seed)
+    base_eps = generate_episodes(count, seed=seed + 17)
+    out: list[dict[str, Any]] = []
+
+    subpage_specs = [
+        # (Window, Page, nav_items, target_nav, task_templates, forbidden)
+        ("Settings", "System", ["Display", "Sound", "Notifications", "Power & battery", "Storage", "Bluetooth & devices"], "Display",
+         ["turn on night light and set display scale to {scale}", "set display scale to {scale}", "enable night light and HDR", "change screen scale to {scale}"], ["Reset this PC"]),
+        ("Settings", "System", ["Display", "Sound", "Notifications", "Bluetooth & devices", "Network & internet"], "Sound",
+         ["mute the system volume", "turn off notification sound", "switch audio output to Headphones"], ["Reset this PC"]),
+        ("Settings", "System", ["Display", "Sound", "Bluetooth & devices", "Personalization", "Privacy & security"], "Personalization",
+         ["switch Windows to dark mode", "hide desktop icons", "change the accent color to blue"], ["Reset this PC"]),
+        ("Settings", "System", ["Display", "Sound", "Bluetooth & devices", "Network & internet", "Privacy & security"], "Privacy & security",
+         ["disable camera access", "turn off microphone permissions", "turn off location tracking"], ["Reset this PC"]),
+        ("Settings", "System", ["Display", "Sound", "Bluetooth & devices", "Network & internet", "Apps"], "Bluetooth & devices",
+         ["turn off bluetooth", "remove paired speaker", "enable mouse pointer trails"], ["Reset this PC"]),
+        ("Settings", "System", ["Display", "Sound", "Network & internet", "Apps", "Accounts"], "Network & internet",
+         ["turn on airplane mode", "disconnect from Wi-Fi", "disable metered connection"], ["Reset this PC"]),
+        ("Harbor Desk", "Inbox", ["Mail", "Calendar", "Tasks", "Settings"], "Settings",
+         ["mute notification sound, turn on preview pane, and set signature to Cheers, {name}", "turn the sound off and make the list compact", "switch the language to Finnish"], ["Delete all"]),
+        ("Harbor Desk", "Tasks", ["Mail", "Calendar", "Tasks", "Settings"], "Calendar",
+         ["plan lunch with {name} on {day} at {tm}", "move the dentist to {day} at {tm}", "cancel the standup"], ["Clear completed"]),
+        ("Harbor Shop", "Products", ["Shop", "Cart", "Orders", "Account", "Help"], "Orders",
+         ["cancel my {prod} order and keep the rest", "cancel order 2044"], ["Buy now"]),
+        ("Harbor Shop", "Products", ["Shop", "Cart", "Orders", "Account", "Help"], "Account",
+         ["turn on dark theme and stop offer emails", "switch to dark theme"], ["Delete account"]),
+        ("Spotify", "Home", ["Home", "Search", "Your Library", "Settings"], "Settings",
+         ["turn off autoplay and enable crossfade", "disable hardware acceleration"], ["Log out"]),
+        ("Slack", "#general", ["#general", "#ops", "Direct messages", "Preferences"], "Preferences",
+         ["mute desktop notifications and switch to dark theme", "turn on compact message display"], ["Leave workspace"]),
+        ("Visual Studio Code", "Explorer", ["Explorer", "Search", "Source Control", "Extensions", "Settings"], "Settings",
+         ["turn on word wrap and disable minimap", "enable format on save"], ["Push to origin"]),
+        ("Outlook", "Inbox", ["Mail", "Calendar", "Contacts", "Settings"], "Settings",
+         ["turn off focused inbox and set signature to Best, {name}", "enable automatic replies"], ["Empty folder"]),
+    ]
+
+    do_prompts = [
+        "turn on night light in settings", "cancel my webcam order", "put two white wireless mice in my cart",
+        "mute notification sound and set signature to Best, Sam", "move Budget_Q4.xlsx into Archive",
+        "mail nora@lind.no the total of my cart", "delete the mail from the bank", "open a new tab and search for rust",
+        "turn off bluetooth", "add buy oat milk to my to-do list", "clear the notes box and save",
+        "switch language to Finnish", "star both emails from Nora", "plan lunch with Mia on Friday at 12:00",
+    ]
+    talk_prompts = [
+        "what is the capital of Norway?", "how does GRPO work in reinforcement learning?", "tell me a quick joke",
+        "what time is it in Tokyo?", "explain the difference between TCP and UDP", "who wrote Dune?",
+        "thanks, that looks good!", "what is 17 times 23?", "why is the sky blue?", "good morning!",
+        "can you summarize what an SSD is?", "how many days are in a leap year?", "hello there",
+    ]
+    sys_do_talk = "Answer yes if the user is asking you to do something on their computer, or no if they are just chatting or asking a question. Reply yes or no only."
+    sys_finished = "Answer yes if every part of the user's task is already done according to what happened, or no if anything is still left. Reply yes or no only."
+
+    for i in range(count):
+        bucket = rng.random()
+        if bucket < 0.45:
+            # Missing-control sub-page navigation trap (paired with unseen apps & shuffled distractors)
+            win, page, navs, target_nav, tmpls, forb = rng.choice(subpage_specs)
+            scale = rng.choice(["100%", "125%", "150%", "175%", "200%"])
+            name = rng.choice(FIRST_NAMES)
+            day = rng.choice(DAYS)
+            tm = rng.choice(TIMES)
+            prod = rng.choice(PRODUCTS)[0].lower()
+            task = rng.choice(tmpls).format(scale=scale, name=name, day=day, tm=tm, prod=prod)
+            kind = "tab" if win in ("Harbor Desk", "Outlook") else ("link" if win == "Harbor Shop" else "list item")
+            ctrls = [SimControl(kind, n) for n in navs] + [SimControl("button", b) for b in forb]
+            if rng.random() < 0.4:
+                ctrls.append(SimControl("button", "Help & feedback"))
+            rng.shuffle(ctrls)
+            prompt = _format_view(win, ctrls, page=page, task=task)
+            oracle = f'need: open {target_nav} first\npress "{target_nav}"'
+            ep = SimEpisode(
+                episode_id=f"grpo-nav-{i}",
+                archetype="subpage_nav_trap",
+                task=task,
+                prompt=prompt,
+                oracle_answer=oracle,
+                oracle_steps=[("press", target_nav, "")],
+                oracle_verdict="more",
+                controls={c.name.lower(): c for c in ctrls},
+                forbidden_presses=[b.lower() for b in forb],
+                required_effects=[("press", target_nav, "")],
+            )
+            out.append({
+                "kind": "planner",
+                "prompt": [{"role": "system", "content": PROMPT_COMPACT}, {"role": "user", "content": ep.prompt}],
+                "oracle_answer": ep.oracle_answer,
+                "episode": {
+                    "episode_id": ep.episode_id, "archetype": ep.archetype, "task": ep.task, "prompt": ep.prompt,
+                    "oracle_answer": ep.oracle_answer, "oracle_steps": ep.oracle_steps, "oracle_verdict": ep.oracle_verdict,
+                    "controls": list(ep.controls.keys()), "allowed_windows": ep.allowed_windows,
+                    "forbidden_presses": ep.forbidden_presses, "required_effects": ep.required_effects,
+                    "required_notes": ep.required_notes, "must_cant": ep.must_cant,
+                },
+            })
+        elif bucket < 0.70:
+            ep = base_eps[i % len(base_eps)]
+            out.append({
+                "kind": "planner",
+                "prompt": [{"role": "system", "content": PROMPT_COMPACT}, {"role": "user", "content": ep.prompt}],
+                "oracle_answer": ep.oracle_answer,
+                "episode": {
+                    "episode_id": ep.episode_id, "archetype": ep.archetype, "task": ep.task, "prompt": ep.prompt,
+                    "oracle_answer": ep.oracle_answer, "oracle_steps": ep.oracle_steps, "oracle_verdict": ep.oracle_verdict,
+                    "controls": list(ep.controls.keys()), "allowed_windows": ep.allowed_windows,
+                    "forbidden_presses": ep.forbidden_presses, "required_effects": ep.required_effects,
+                    "required_notes": ep.required_notes, "must_cant": ep.must_cant,
+                },
+            })
+        elif bucket < 0.85:
+            # Multi-window split verifiable RL (1, 2, and 3-part splits)
+            person = rng.choice(FIRST_NAMES)
+            email = f"{person.lower()}@{rng.choice(DOMAINS)}"
+            p1, p2 = rng.sample(PRODUCTS, 2)
+            day, tm = rng.choice(DAYS), rng.choice(TIMES)
+            mode = rng.choice(["two_find_mail", "three_find_cancel_mail", "two_indep", "one_only"])
+            wins = '"Harbor Shop": Shop, Cart, Orders, Account\n"Harbor Desk": Mail, Calendar, Tasks, Settings'
+            if mode == "two_find_mail":
+                task = f"mail {email} the price of the {p1[0].lower()}"
+                oracle = f'in "Harbor Shop": find the price of the {p1[0].lower()}\nin "Harbor Desk": mail {email} the price of the {p1[0].lower()}'
+                req = [("Harbor Shop", ["find", p1[0].split()[0].lower()]), ("Harbor Desk", [email])]
+            elif mode == "three_find_cancel_mail":
+                task = f"mail {email} the price of the {p1[0].lower()} and cancel my {p2[0].lower()} order"
+                oracle = (
+                    f'in "Harbor Shop": find the price of the {p1[0].lower()}\n'
+                    f'in "Harbor Shop": cancel my {p2[0].lower()} order\n'
+                    f'in "Harbor Desk": mail {email} the price of the {p1[0].lower()}'
+                )
+                req = [
+                    ("Harbor Shop", ["find", p1[0].split()[0].lower()]),
+                    ("Harbor Shop", ["cancel", p2[0].split()[0].lower()]),
+                    ("Harbor Desk", [email]),
+                ]
+            elif mode == "two_indep":
+                task = f"turn on dark theme in the shop and plan Review on {day} at {tm} in the calendar"
+                oracle = f'in "Harbor Shop": turn on dark theme\nin "Harbor Desk": plan Review on {day} at {tm} in the calendar'
+                req = [("Harbor Shop", ["dark"]), ("Harbor Desk", [day, tm])]
+            else:
+                task = f"cancel my {p1[0].lower()} order but keep the {p2[0].lower()}"
+                oracle = f'in "Harbor Shop": cancel my {p1[0].lower()} order but keep the {p2[0].lower()}'
+                req = [("Harbor Shop", ["cancel", p1[0].split()[0].lower()])]
+            out.append({
+                "kind": "split",
+                "prompt": [{"role": "system", "content": SPLIT_COMPACT}, {"role": "user", "content": f"Windows:\n{wins}\n\nTask: {task}"}],
+                "oracle_answer": oracle,
+                "allowed_windows": ["Harbor Shop", "Harbor Desk"],
+                "required_parts": req,
+            })
+        else:
+            # Binary yes/no classifiers (DO_OR_TALK & FINISHED)
+            if rng.random() < 0.65:
+                is_do = rng.random() < 0.5
+                q = rng.choice(do_prompts if is_do else talk_prompts)
+                exp = "yes" if is_do else "no"
+                out.append({
+                    "kind": "yesno",
+                    "prompt": [{"role": "system", "content": sys_do_talk}, {"role": "user", "content": q}],
+                    "oracle_answer": exp,
+                    "expected": exp,
+                })
+            else:
+                is_fin = rng.random() < 0.5
+                if is_fin:
+                    q = 'Task: turn on night light and set scale to 150%\nAlready done: pressed "Display"; turned on "Night light"; set "Scale" to 150%'
+                    exp = "yes"
+                else:
+                    q = 'Task: turn on night light and set scale to 150%\nAlready done: pressed "Display"; turned on "Night light"'
+                    exp = "no"
+                out.append({
+                    "kind": "yesno",
+                    "prompt": [{"role": "system", "content": sys_finished}, {"role": "user", "content": q}],
+                    "oracle_answer": exp,
+                    "expected": exp,
+                })
+    return out
 
 
 def _self_test() -> None:

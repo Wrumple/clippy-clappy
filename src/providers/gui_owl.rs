@@ -811,10 +811,9 @@ impl VisionModelSession for GuiOwlSession {
         } else {
             None
         };
-        // Stronger models (>=8B / MoE) can batch up to 4 actions in one visual turn on multi-step
-        // instructions instead of burning one full frame round-trip per click.
-        let allow_burst = supports_planner(&self.resolved.model)
-            && is_multi_step_instruction(&self.instruction);
+        // Stronger models (>=8B / MoE) or RL-tuned Clappy LoRAs can batch up to 4 actions in one
+        // visual turn on multi-step instructions instead of burning one frame round-trip per click.
+        let allow_burst = self.plans() && is_multi_step_instruction(&self.instruction);
         let mut tried_prefill = self.use_prefill && !allow_burst;
         let build_req = |sess: &GuiOwlSession, prefill: bool| {
             let mut v = json!({
@@ -1129,11 +1128,13 @@ impl VisionModelSession for GuiOwlSession {
     }
 
     fn plans(&self) -> bool {
-        supports_planner(&self.resolved.model)
+        supports_planner(&self.resolved.model) || self.uses_short_prompt()
     }
 
     fn uses_short_prompt(&self) -> bool {
-        self.resolved.model.to_ascii_lowercase().contains("clappy")
+        let m = self.resolved.model.to_ascii_lowercase();
+        let l = self.resolved.label.to_ascii_lowercase();
+        m.contains("clappy") || l.contains("clappy") || l.contains("lora:")
     }
 
     fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {

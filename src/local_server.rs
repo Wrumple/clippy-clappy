@@ -73,7 +73,7 @@ impl LocalModelAssets {
     }
 
     pub fn plans(&self) -> bool {
-        crate::providers::gui_owl::supports_planner(&self.model_name)
+        crate::providers::gui_owl::supports_planner(&self.model_name) || self.is_clappy_tuned()
     }
 
     /// Sparse Mixture-of-Experts models whose hot experts can live in GPU cache (`--moe-cache-fit`).
@@ -331,9 +331,20 @@ fn draft_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
         .cloned()
 }
 
+fn size_tag(words: &[String]) -> Option<&str> {
+    words.iter().map(String::as_str).find(|w| {
+        w.ends_with('b')
+            && w.len() >= 2
+            && w.len() <= 4
+            && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
+    })
+}
+
 /// Matching Clippy Clappy LoRA adapter (`*clappy*lora*.gguf`) for this model.
+/// Refuses cross-size mismatches (e.g. a 4B LoRA will never load onto an 8B model).
 fn lora_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
     let own = stem_words(model);
+    let own_size = size_tag(&own);
     files
         .iter()
         .filter(|p| {
@@ -342,21 +353,27 @@ fn lora_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
         })
         .filter(|p| {
             let w = stem_words(p);
-            w.is_empty() || w.iter().any(|x| own.contains(x))
+            if w.is_empty() {
+                return true;
+            }
+            if let Some(ls) = size_tag(&w)
+                && own_size != Some(ls)
+            {
+                return false;
+            }
+            let shared = w.iter().filter(|x| own.contains(x)).count();
+            shared >= w.len().min(2)
         })
         .max_by_key(|p| stem_words(p).iter().filter(|w| own.contains(w)).count())
         .cloned()
 }
 
 /// Every model of `files`, best first, each with its own picture half, draft model, and LoRA.
+/// Models with an auto-matched Clippy Clappy LoRA rank ahead of untuned base models.
 fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
-    let mut models: Vec<&PathBuf> = files
+    let mut out: Vec<LocalModelAssets> = files
         .iter()
         .filter(|p| !is_auxiliary_gguf(&file_low(p)))
-        .collect();
-    models.sort_by_key(|p| (model_rank(&file_low(p)), file_low(p)));
-    models
-        .into_iter()
         .map(|m| LocalModelAssets {
             server_exe: server_exe.to_path_buf(),
             mmproj_gguf: mmproj_for(m, files),
@@ -365,7 +382,9 @@ fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
             model_name: m.file_stem().and_then(|s| s.to_str()).unwrap_or("local-vlm").to_string(),
             model_gguf: m.clone(),
         })
-        .collect()
+        .collect();
+    out.sort_by_key(|a| (a.lora_gguf.is_none(), model_rank(&file_low(&a.model_gguf)), file_low(&a.model_gguf)));
+    out
 }
 
 /// Locate installed `llama-server.exe` strictly under `%LOCALAPPDATA%\ClippyClappy\llama\`
@@ -1379,6 +1398,26 @@ mod tests {
         assert!(got[0].is_moe() && got[0].has_in_model_mtp() && got[0].is_clappy_tuned());
         assert_eq!(file_low(got[3].draft_gguf.as_deref().unwrap()), "dflash-muse-glimmer-1.5-30b-q4_k_m.gguf");
         assert!(got[3].lora_gguf.is_none(), "non-clappy LoRA is never auto-loaded");
+    }
+
+    #[test]
+    fn clappy_4b_lora_matches_only_4b_unlocks_planner_and_outranks_untuned_8b() {
+        let dir = Path::new(r"C:\m");
+        let files: Vec<PathBuf> = [
+            "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf",
+            "GUI-Owl-1.5-8B-Instruct-Q4_K_M.gguf",
+            "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+            "clappy-gui-owl-1.5-4b-lora.gguf",
+        ]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+        let got = models_of(Path::new("s.exe"), &files);
+        assert_eq!(got[0].model_name, "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M");
+        assert_eq!(file_low(got[0].lora_gguf.as_deref().unwrap()), "clappy-gui-owl-1.5-4b-lora.gguf");
+        assert!(got[0].plans(), "RL-tuned 4B with clappy LoRA must unlock full planner");
+        assert!(got[1].lora_gguf.is_none(), "4B LoRA must never attach to 8B model");
+        assert!(got[2].lora_gguf.is_none(), "4B LoRA must never attach to Qwen3VL-8B");
     }
 
     #[test]
