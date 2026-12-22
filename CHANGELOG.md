@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.19.1
+
+Tasks over two windows: 39 of 42 right (34 before), in half the time.
+
+- **A task is split first, then done part by part.** "mail Nora the total of my cart" is "find the
+  total" in the shop, then "mail Nora the total" in the mail. Each part sees only its own window and
+  its own words, so what is said of one window is no longer done in the other.
+- **What it finds goes into the next part's words,** and what a page said is still known on the next
+  page.
+- **No event without a title, no mail to nobody.** A form it opened itself is not saved or sent while
+  boxes in it are empty, until it has looked at them once more.
+- **Two things for one address go in one mail.**
+- **"Move to folder" finds "Move to",** and a choice named after its drop-down is set in it.
+- **Benchmark:** 92 of 99 right (90 before): 39 of 42 over two windows (34 before), 53 of 57 in one
+  (56 before). At the median a task takes 1.1 s in one window and 3.3 s over two (7.4 s before, on a
+  card that was shared with another model).
+
 ## 0.19.0
 
 One task over several windows.

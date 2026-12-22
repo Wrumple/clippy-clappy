@@ -248,16 +248,15 @@ GUI-Owl-1.5-4B Q4_K_M with the f16 mmproj on llama-server.
 | Pointing at 28 things on three crowded test pages, pictures 960 px wide | 23 of 28 right, 0.4 s each (640 px: 18 of 28) |
 | Model speed there, a 380-token text answered in 200 tokens | 168 tokens/s writing, 1.0 to 1.2 s in all |
 
-**Whole tasks** (`tests/bench/bench.py`, Qwen3-VL-8B Q4_K_M on the desktop's RX 7900 XT, with a 30B
-model at work on the same card for part of the run). 99 tasks, each checked by what the window
+**Whole tasks** (`tests/bench/bench.py`, Qwen3-VL-8B Q4_K_M on the desktop's RX 7900 XT). 99 tasks, each checked by what the window
 ended up holding, not by what the program said:
 
 | | |
 |---|---|
-| In one window (a form, a web shop, a mail and calendar page) | 56 of 57 right |
-| Over two windows, what one says carried to the other | 34 of 42 right |
-| Of those, the last six, written after the work was done | 4 of 6 right |
-| A whole task, thinking included | 1.1 s median in one window, 7.4 s over two |
+| In one window (a form, a web shop, a mail and calendar page) | 53 of 57 right |
+| Over two windows, what one says carried to the other | 39 of 42 right |
+| Of those, the last six, written after the work was done | 6 of 6 right |
+| A whole task, thinking included | 1.1 s median in one window, 3.3 s over two |
 | One question to the model | 0.2 to 0.6 s with the card to itself |
 
 Cloud assistants that work a computer publish other numbers for other tasks, and none of them was
