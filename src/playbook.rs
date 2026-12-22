@@ -1,10 +1,13 @@
-//! Local Playbook Memory (100% on-device under `%LOCALAPPDATA%\ClippyClappy\playbooks.json`):
-//! Records concise step summaries from successful non-private tasks so repeat or similar workflows
-//! execute faster and more reliably with small 4B models. Never stores private-window tasks.
+//! Local Playbook Memory (100% on-device under `%LOCALAPPDATA%\ClippyClappy\`):
+//! - `playbooks.json`: concise vision step hints for similar past tasks
+//! - `uia_playbooks.json`: compiled, non-destructive UIA step programs that replay repeated
+//!   workflows in ~50 ms with zero model calls (every control is re-verified live before acting).
+//!
+//! Never stores private-window or destructive/spend tasks.
 
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct PlaybookEntry {
@@ -12,9 +15,165 @@ pub struct PlaybookEntry {
     pub steps: Vec<String>,
 }
 
+/// One compiled, deterministic UIA step stored for 0-model replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledStep {
+    pub op: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// One compiled UIA workflow bound to a specific window title and normalized task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaPlaybook {
+    pub window: String,
+    pub task: String,
+    pub steps: Vec<CompiledStep>,
+}
+
 fn playbook_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("ClippyClappy").join("playbooks.json"))
+}
+
+fn uia_playbook_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("ClippyClappy").join("uia_playbooks.json"))
+}
+
+fn norm_key(s: &str) -> String {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// True when a compiled step touches a high-stakes/irreversible action (send, buy, pay, delete,
+/// cancel order, reset, sign out) and must NOT be auto-replayed without the model + gates.
+pub fn is_risky_step(step: &CompiledStep) -> bool {
+    if !matches!(step.op.as_str(), "press" | "open") {
+        return false;
+    }
+    let low = norm_key(&step.name);
+    const RISKY: &[&str] = &[
+        "send", "post", "publish", "submit", "buy", "pay", "place order", "confirm order",
+        "order now", "checkout", "delete", "remove", "erase", "empty", "clear", "uninstall",
+        "discard", "format", "cancel order", "cancel booking", "withdraw", "unsubscribe",
+        "reset", "sign out", "log out", "shut down", "restart",
+    ];
+    RISKY.iter().any(|r| low == *r || low.starts_with(&format!("{r} ")))
+}
+
+fn load_uia_from(path: &Path) -> Vec<UiaPlaybook> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let window = v["window"].as_str()?.to_string();
+            let task = v["task"].as_str()?.to_string();
+            let steps: Vec<CompiledStep> = v["steps"]
+                .as_array()?
+                .iter()
+                .filter_map(|s| {
+                    Some(CompiledStep {
+                        op: s["op"].as_str()?.to_string(),
+                        name: s["name"].as_str()?.to_string(),
+                        value: s["value"].as_str().unwrap_or("").to_string(),
+                    })
+                })
+                .collect();
+            (!window.is_empty() && !task.is_empty() && !steps.is_empty()).then_some(UiaPlaybook {
+                window,
+                task,
+                steps,
+            })
+        })
+        .collect()
+}
+
+fn save_uia_to(path: &Path, entries: &[UiaPlaybook]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return;
+    }
+    let payload: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            json!({
+                "window": e.window,
+                "task": e.task,
+                "steps": e.steps.iter().map(|s| json!({
+                    "op": s.op,
+                    "name": s.name,
+                    "value": s.value,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, Value::Array(payload).to_string()).is_ok()
+        && std::fs::rename(&tmp, path).is_err()
+    {
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Find an exact compiled UIA playbook for `(window_title, task)`.
+pub fn find_uia(window_title: &str, task: &str) -> Option<Vec<CompiledStep>> {
+    let path = uia_playbook_path()?;
+    find_uia_in(&path, window_title, task)
+}
+
+fn find_uia_in(path: &Path, window_title: &str, task: &str) -> Option<Vec<CompiledStep>> {
+    let (wk, tk) = (norm_key(window_title), norm_key(task));
+    if wk.is_empty() || tk.is_empty() {
+        return None;
+    }
+    load_uia_from(path)
+        .into_iter()
+        .find(|e| norm_key(&e.window) == wk && norm_key(&e.task) == tk)
+        .filter(|e| !e.steps.iter().any(is_risky_step))
+        .map(|e| e.steps)
+}
+
+/// Record a succeeded, non-private, non-destructive UIA workflow for instant future replay.
+pub fn record_uia(window_title: &str, task: &str, steps: &[CompiledStep]) {
+    let Some(path) = uia_playbook_path() else { return };
+    record_uia_in(&path, window_title, task, steps);
+}
+
+fn record_uia_in(path: &Path, window_title: &str, task: &str, steps: &[CompiledStep]) {
+    let (wk, tk) = (norm_key(window_title), norm_key(task));
+    if wk.is_empty() || tk.is_empty() || steps.is_empty() || steps.len() > 16 {
+        return;
+    }
+    if steps.iter().any(is_risky_step) {
+        return;
+    }
+    let mut all = load_uia_from(path);
+    all.retain(|e| !(norm_key(&e.window) == wk && norm_key(&e.task) == tk));
+    all.push(UiaPlaybook {
+        window: window_title.trim().to_string(),
+        task: task.trim().to_string(),
+        steps: steps.to_vec(),
+    });
+    if all.len() > 128 {
+        let drop_n = all.len() - 128;
+        all.drain(..drop_n);
+    }
+    save_uia_to(path, &all);
 }
 
 fn tokenize(s: &str) -> HashSet<String> {
@@ -148,5 +307,24 @@ mod tests {
         let hit = find_hint_in("Windows Settings toggle dark mode", &entries).unwrap();
         assert!(hit.contains("Personalization"));
         assert!(find_hint_in("Play music in Spotify", &entries).is_none());
+    }
+
+    #[test]
+    fn compiled_uia_playbook_roundtrips_safe_steps_and_blocks_risky_ones() {
+        let path = std::env::temp_dir().join(format!("clappy-uia-pb-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let safe = vec![
+            CompiledStep { op: "press".into(), name: "Account".into(), value: String::new() },
+            CompiledStep { op: "turn_on".into(), name: "Dark theme".into(), value: String::new() },
+        ];
+        record_uia_in(&path, "Harbor Shop", "turn on dark theme", &safe);
+        let got = find_uia_in(&path, "harbor shop", "Turn on dark theme!").unwrap();
+        assert_eq!(got, safe);
+        assert!(find_uia_in(&path, "Other App", "turn on dark theme").is_none());
+
+        let risky = vec![CompiledStep { op: "press".into(), name: "Place order".into(), value: String::new() }];
+        record_uia_in(&path, "Harbor Shop", "buy it", &risky);
+        assert!(find_uia_in(&path, "Harbor Shop", "buy it").is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

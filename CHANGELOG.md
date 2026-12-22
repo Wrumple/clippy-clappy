@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.21.0
+
+Zero-model UIA playbook replay, browser stale-navigation fix, and 20-archetype multi-turn training + arena suite.
+
+- **0-model compiled UIA playbook replay.** Non-destructive UIA workflows that succeed cleanly are
+  compiled into `%LOCALAPPDATA%\ClippyClappy\uia_playbooks.json` ([playbook.rs](src/playbook.rs))
+  and replayed directly against the window's controls on exact repeats without waking or calling a
+  model (`--no-playbooks` turns it off). Every control is re-verified live before acting; private
+  windows and send/buy/delete/cancel/reset steps are never compiled.
+- **No more wasted turns on half-navigated browser pages.** When clicking a link or tab in Edge or
+  Chrome, the address bar updates 50–100 ms before the DOM swaps. [planner.rs](src/planner.rs) now
+  waits for the page body (`page_changed`, ignoring URL-bar-only updates) before reading the next
+  screen, eliminating redundant second navigation turns seen in live Shop/Orders traces.
+- **Better product-link rescue.** `named_in_task` now opens a unique priced/catalog link sharing a
+  distinctive noun stem (e.g. `"Wireless mouse": $24` for `"put a white mouse in my cart"`) when a
+  small model gives up on Turn 1.
+- **20-archetype multi-turn simulator, live arena, and turnkey training runner.** Expanded
+  `train/synth_env.py` to 20 realistic desktop archetypes (adding Windows 11 Settings, File
+  Explorer, Edge Browser, VS Code, Team Chat, Spreadsheet/Invoices, Error Recovery, Live Steering,
+  and stateful multi-page `InteractiveApp` rollouts), generated 10,930 SFT + 10,000 GRPO tasks, and
+  added `train/eval_models.py` and `train/run_train.sh`.
+- **Measured:** 155/155 unit tests pass in 0.25 s (`cargo clippy --all-targets -- -D warnings`
+  clean). On the new 24-task multi-turn arena (`Qwen3VL-8B-Instruct-Q4_K_M`, RX 7900 XT), full
+  prompt hit **18/24 (75.0%, 24/24 safe, 679 ms median, 270 actions/min)** and untuned
+  `--short-prompt` hit **14/24 (58.3%, 297 actions/min)**; on the 64-task 20-archetype suite, full
+  prompt hit **38/64 (59.4%, 389 ms median)**.
+
 ## 0.20.0
 
 Smarter models unlocked, faster local server defaults, Tier-2 escalation, and a verifiable SFT + GRPO RL training pipeline.

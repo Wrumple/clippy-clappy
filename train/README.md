@@ -10,11 +10,13 @@ Train a fast, high-accuracy Clippy Clappy specialist LoRA (for **Qwen3.5-9B**, *
 
 | Script | Job |
 |---|---|
-| `train/synth_env.py` | 8-archetype verifiable Windows desktop simulator + deterministic GRPO reward functions (planner + GUI-R1 vision). |
+| `train/synth_env.py` | 20-archetype verifiable Windows desktop simulator + stateful multi-turn `InteractiveApp` + deterministic GRPO reward functions (planner + GUI-R1 vision). |
 | `train/collect_data.py` | Builds train/val JSONL from `synth_env.py`, real `--record-rl` desktop logs, `bench.py` harvests, frontier teacher RFT (`--distill`), and public HF GUI datasets (`--from-hf`). |
 | `train/train_sft.py` | Stage 1 QLoRA/LoRA SFT (`TRL SFTTrainer`, assistant-only loss, cosine schedule). |
 | `train/train_grpo.py` | Stage 2 online verifiable GRPO RL (`TRL GRPOTrainer`, grammar + grounding + state completion + safety + speed/batching rewards). |
-| `train/export_lora.py` | Converts PEFT LoRA -> GGUF (`convert_lora_to_gguf.py`), installs into `%LOCALAPPDATA%\ClippyClappy\models`, and evaluates any local/cloud endpoint. |
+| `train/eval_models.py` | Multi-turn live rollout benchmark arena comparing endpoints on end-to-end pass rate, safety, median task ms, and actions/min. |
+| `train/export_lora.py` | Converts PEFT LoRA -> GGUF (`convert_lora_to_gguf.py`), installs into `%LOCALAPPDATA%\ClippyClappy\models`, and evaluates single-turn endpoints. |
+| `train/run_train.sh` | Turnkey Linux / WSL2-ROCm / cloud H100 runner executing data generation -> Stage 1 SFT -> Stage 2 GRPO -> self-test in one command. |
 
 ## Step-by-Step Runbook
 
@@ -84,9 +86,18 @@ Clippy Clappy auto-loads `*clappy*lora*.gguf` from `%LOCALAPPDATA%\ClippyClappy\
 ### 4. Measure Before vs. After
 
 ```powershell
-# Fast 64-task held-out simulator benchmark (accuracy, safety, grammar, latency):
+# Fast 24-task multi-turn rollout arena (pass rate, safety, median ms, actions/min):
+python train\eval_models.py --endpoint http://127.0.0.1:8080/v1/chat/completions --model Qwen3VL-8B --count 24
+
+# Fast 64-task held-out single-turn benchmark (accuracy, safety, grammar, latency):
 python train\export_lora.py --eval-endpoint http://127.0.0.1:8080/v1/chat/completions --eval-model Qwen3VL-8B --eval-count 64
 
 # Full 99-task real Windows Edge/WinForms benchmark:
 python tests\bench\bench.py
+```
+
+### Turnkey 1-Command Run (Cloud H100/A100 or Linux/WSL2 ROCm)
+
+```bash
+MODEL=Qwen/Qwen3.5-9B COUNT=15000 GRPO_STEPS=800 QLORA=1 bash train/run_train.sh
 ```

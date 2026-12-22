@@ -666,15 +666,37 @@ fn acts_on_another(button: &Row, view: &View) -> bool {
         })
 }
 
-/// The one link whose every word (two at least) is in the task: "Water bottle" for "two water
-/// bottles, the steel ones".
+/// The one link clearly named by the task: first an exact multi-word match ("Water bottle" for
+/// "two water bottles, the steel ones"), else a unique catalog/priced link (`value.is_some()`)
+/// sharing a distinctive noun stem ("Wireless mouse": $24 for "put a white mouse in my cart").
 fn named_in_task(task: &str, view: &View, visited: &[String]) -> Option<String> {
     let asked = stems(task);
-    let mut hits = view.rows.iter().filter(|r| {
+    let mut exact = view.rows.iter().filter(|r| {
         let own = stems(&r.name);
         r.kind == Kind::Link && own.len() > 1 && own.iter().all(|w| asked.contains(w)) && !visited.contains(&r.name)
     });
-    hits.next().filter(|_| hits.next().is_none()).map(|r| r.name.clone())
+    if let Some(hit) = exact.next().filter(|_| exact.next().is_none()) {
+        return Some(hit.name.clone());
+    }
+    const GENERIC: &[&str] = &[
+        "shop", "cart", "orde", "acco", "help", "home", "back", "mail", "task", "sett", "next",
+        "prev", "more", "view", "edit", "file", "save", "open", "page", "list", "item", "menu",
+        "link", "prod", "cont", "canc", "dele", "send", "sear", "find",
+    ];
+    let distinctive: Vec<&String> = asked
+        .iter()
+        .filter(|w| w.len() >= 4 && !GENERIC.contains(&w.as_str()))
+        .collect();
+    if distinctive.is_empty() {
+        return None;
+    }
+    let mut unique = view.rows.iter().filter(|r| {
+        r.kind == Kind::Link
+            && r.value.is_some()
+            && !visited.contains(&r.name)
+            && stems(&r.name).iter().any(|w| distinctive.contains(&w))
+    });
+    unique.next().filter(|_| unique.next().is_none()).map(|r| r.name.clone())
 }
 
 /// `then` presses a button that is here already and is about the very thing `step` would open
@@ -855,8 +877,143 @@ pub enum End {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub done: Vec<String>,
+    pub executed: Vec<Step>,
     pub end: End,
     pub turns: usize,
+}
+
+impl Step {
+    pub fn to_compiled(&self) -> Option<crate::playbook::CompiledStep> {
+        let (op, val) = match &self.what {
+            Do::Press => ("press", ""),
+            Do::Open => ("open", ""),
+            Do::Turn(true) => ("turn_on", ""),
+            Do::Turn(false) => ("turn_off", ""),
+            Do::Set(v) => ("set", v.as_str()),
+            Do::Type(t) => ("type", t.as_str()),
+            Do::Clear => ("clear", ""),
+            Do::Enter => ("enter", ""),
+            Do::GoTo => ("go_to", ""),
+            Do::Note => return None,
+        };
+        Some(crate::playbook::CompiledStep {
+            op: op.into(),
+            name: self.name.clone(),
+            value: val.into(),
+        })
+    }
+
+    pub fn from_compiled(c: &crate::playbook::CompiledStep) -> Option<Self> {
+        let what = match c.op.as_str() {
+            "press" => Do::Press,
+            "open" => Do::Open,
+            "turn_on" => Do::Turn(true),
+            "turn_off" => Do::Turn(false),
+            "set" => Do::Set(c.value.clone()),
+            "type" => Do::Type(c.value.clone()),
+            "clear" => Do::Clear,
+            "enter" => Do::Enter,
+            "go_to" => Do::GoTo,
+            _ => return None,
+        };
+        Some(Self { what, name: c.name.clone() })
+    }
+}
+
+/// Address bar text boxes in browsers update BEFORE the new page DOM swaps in UIA.
+fn is_url_bar(r: &Row) -> bool {
+    r.kind == Kind::Text
+        && r.value
+            .as_deref()
+            .is_some_and(|v| v.starts_with("http://") || v.starts_with("https://") || v.starts_with("file://"))
+}
+
+/// True when the window has genuinely moved on after a click. When `opened` is true (a link/tab
+/// navigation), ignores URL-bar-only changes so we never send a half-navigated stale page to the
+/// model before the new page's controls appear.
+fn page_changed(before: &View, now: &View, opened: bool) -> bool {
+    if !opened {
+        return now != before;
+    }
+    if now.page != before.page || now.title != before.title || now.texts != before.texts {
+        return true;
+    }
+    let a = now.rows.iter().filter(|r| !is_url_bar(r));
+    let b = before.rows.iter().filter(|r| !is_url_bar(r));
+    !a.eq(b)
+}
+
+/// Replay a compiled, non-destructive UIA playbook directly against `desk` with zero LLM calls.
+/// Returns `Ok(done_lines)` if every step matched and succeeded cleanly, or `Err(why)` on user
+/// takeover/refusal, or `Ok(vec)` empty / partial if the UI changed (caller falls back to planner).
+pub fn replay_compiled(
+    task: &str,
+    compiled: &[crate::playbook::CompiledStep],
+    desk: &mut dyn Desk,
+    on_step: &mut dyn FnMut(&str),
+) -> Result<Option<Vec<String>>, String> {
+    let steps: Vec<Step> = compiled.iter().filter_map(Step::from_compiled).collect();
+    if steps.len() != compiled.len() || steps.is_empty() {
+        return Ok(None);
+    }
+    let Some(mut view) = look_until(desk, task, 1_000, &|v| !v.rows.is_empty()) else {
+        return Ok(None);
+    };
+    let mut done = Vec::new();
+    for (idx, step) in steps.iter().enumerate() {
+        desk.heard()?;
+        if step.what == Do::GoTo {
+            match desk.go_to(&step.name) {
+                Ok(line) => {
+                    on_step(&line);
+                    done.push(line);
+                    let before = view.clone();
+                    let wait = 900 * desk.patience();
+                    if let Some(v) = look_until(desk, task, wait, &|v| page_changed(&before, v, true)) {
+                        view = v;
+                    }
+                    continue;
+                }
+                Err(Miss::Stop(why)) => return Err(why),
+                Err(Miss::NoEffect(_)) => return Ok(None),
+            }
+        }
+        let Some((resolved, row)) = aim(step, &view).map(|(s, r)| (s, r.clone())) else {
+            // UI layout changed or step not present yet: abort replay cleanly (no wrong clicks)
+            // ONLY if nothing has been mutated yet; otherwise let caller hand off gracefully.
+            return Ok(None);
+        };
+        if matches!(resolved.what, Do::Press | Do::Open) && not_asked_for(&row.name, task) {
+            return Ok(None);
+        }
+        if let Do::Turn(on) = resolved.what
+            && row.on == Some(on)
+        {
+            done.push(format!("\"{}\" is {} already", row.name, if on { "on" } else { "off" }));
+            continue;
+        }
+        match desk.act(&resolved, &row) {
+            Ok(line) => {
+                on_step(&line);
+                done.push(line);
+                let opened = matches!(row.kind, Kind::Link | Kind::ListItem | Kind::TreeItem | Kind::Tab);
+                if idx + 1 < steps.len() && (opened || !matches!(resolved.what, Do::Type(_) | Do::Clear)) {
+                    let before = view.clone();
+                    let next_step = &steps[idx + 1];
+                    let wait = 900 * desk.patience();
+                    let Some(v) = look_until(desk, task, wait, &|v| {
+                        page_changed(&before, v, opened) && (next_step.what == Do::GoTo || aim(next_step, v).is_some())
+                    }) else {
+                        return Ok(None);
+                    };
+                    view = v;
+                }
+            }
+            Err(Miss::Stop(why)) => return Err(why),
+            Err(Miss::NoEffect(_)) => return Ok(None),
+        }
+    }
+    Ok(Some(done))
 }
 
 /// Wait up to `ms` for a look that `ready` likes; the last look either way.
@@ -998,7 +1155,7 @@ fn aim<'v>(step: &Step, view: &'v View) -> Option<(Step, &'v Row)> {
 pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut dyn FnMut(&str)) -> Outcome {
     let Some(parts) = parts_of(task, desk, brain) else { return run_part(task, desk, brain, on_step) };
     note!("[plan] parts: {}", parts.iter().map(|(w, t)| format!("{w}: {t}")).collect::<Vec<_>>().join(" / "));
-    let mut all = Outcome { done: Vec::new(), end: End::Done, turns: 1 };
+    let mut all = Outcome { done: Vec::new(), executed: Vec::new(), end: End::Done, turns: 1 };
     let mut at = desk.look(task).map(|v| v.title).unwrap_or_default();
     let several = parts.len() > 1;
     for (window, part) in parts {
@@ -1008,6 +1165,7 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
                 Ok(line) => {
                     on_step(&line);
                     all.done.push(line);
+                    all.executed.push(Step { what: Do::GoTo, name: window.clone() });
                 }
                 Err(Miss::Stop(why)) => return Outcome { end: End::Stopped(why), ..all },
                 Err(Miss::NoEffect(why)) => {
@@ -1023,6 +1181,7 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
         let out = run_part(&part, desk, brain, on_step);
         all.turns += out.turns;
         all.done.extend(out.done);
+        all.executed.extend(out.executed);
         match out.end {
             End::Done => {}
             End::Stopped(why) => return Outcome { end: End::Stopped(why), ..all },
@@ -1093,6 +1252,7 @@ fn parts_of(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain) -> Option<Ve
 fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut dyn FnMut(&str)) -> Outcome {
     let mut task = task.to_string();
     let mut done: Vec<String> = Vec::new();
+    let mut executed: Vec<Step> = Vec::new();
     let mut acted = 0usize;
     let mut asked: Vec<(String, Vec<Step>)> = Vec::new();
     let head = preamble_for(brain.short_prompt());
@@ -1125,7 +1285,7 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
     macro_rules! end {
         ($end:expr) => {{
             done.retain(|d| !d.starts_with('('));
-            return Outcome { done, end: $end, turns };
+            return Outcome { done, executed, end: $end, turns };
         }};
     }
     let Some(mut view) = look_until(desk, &task, 1_500, &|v| v.rows.len() > 1) else {
@@ -1318,6 +1478,7 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
                             gone_to.extend(line.split('"').nth(1).map(str::to_string));
                             on_step(&line);
                             done.push(line);
+                            executed.push(step.clone());
                             acted += 1;
                             stale = true;
                             continue;
@@ -1506,6 +1667,7 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
                 Ok(line) => {
                     on_step(&line);
                     done.push(line);
+                    executed.push(step.clone());
                     acted += 1;
                     // Typing changes nothing else that the next step could trip over.
                     if changes {
@@ -1542,16 +1704,16 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
             }
         }
         let before = view.clone();
-        // Give what was pressed a moment to show; a press that changes nothing costs it once.
-        let wait = if stale { 450 * desk.patience() } else { 0 };
-        match look_until(desk, &task, wait, &|v| *v != before) {
+        // Give what was pressed a moment to show; for page navigations wait for the page body
+        // itself (not just the browser URL bar) so we never feed a half-swapped page to the model.
+        let wait = if stale { 550 * desk.patience() } else { 0 };
+        match look_until(desk, &task, wait, &|v| page_changed(&before, v, opened)) {
             Some(v) => view = v,
             None => end!(End::Cant("the window went away".into())),
         }
         // A page is drawn in pieces: read until it says the same twice.
-        if stale && view != before {
-            // a browser tells of a new page in several goes
-            let still = Duration::from_millis(if opened { 70 } else { 20 });
+        if stale && page_changed(&before, &view, opened) {
+            let still = Duration::from_millis(if opened { 50 } else { 20 });
             let end = Instant::now() + Duration::from_millis(900);
             let mut since = Instant::now();
             while since.elapsed() < still && Instant::now() < end {
@@ -2804,5 +2966,47 @@ mod tests {
         assert!(b.escalated);
         assert!(b.recorded >= 2);
         assert_eq!(d.log.last().map(String::as_str), Some("Press Save"));
+    }
+
+    #[test]
+    fn url_bar_change_alone_does_not_count_as_new_page_and_distinctive_link_matches() {
+        let mut url_row = row(Kind::Text, "Harbor Shop");
+        url_row.value = Some("http://127.0.0.1/#shop".into());
+        let mut mouse = row(Kind::Link, "Wireless mouse");
+        mouse.value = Some("$24".into());
+        let mut cam = row(Kind::Link, "Webcam");
+        cam.value = Some("$48".into());
+        let before = View {
+            title: "Harbor Shop".into(),
+            page: "Products".into(),
+            rows: vec![url_row.clone(), mouse, cam],
+            texts: vec![],
+            others: vec![],
+        };
+        let mut half = before.clone();
+        half.rows[0].value = Some("http://127.0.0.1/#account".into());
+        assert!(!page_changed(&before, &half, true), "URL bar alone is not a rendered page");
+
+        let mut loaded = half.clone();
+        loaded.page = "Account".into();
+        assert!(page_changed(&before, &loaded, true));
+
+        assert_eq!(named_in_task("put a white mouse in my cart", &before, &[]).as_deref(), Some("Wireless mouse"));
+        assert_eq!(named_in_task("book me a flight to Oslo", &before, &[]), None);
+    }
+
+    #[test]
+    fn compiled_uia_playbook_replays_with_zero_model_calls() {
+        let mut d = Fake::new(vec![
+            ("Shop", vec![row(Kind::Link, "Account")]),
+            ("Account", vec![row(Kind::Check, "Dark theme")]),
+        ]);
+        let steps = vec![
+            crate::playbook::CompiledStep { op: "press".into(), name: "Account".into(), value: String::new() },
+            crate::playbook::CompiledStep { op: "turn_on".into(), name: "Dark theme".into(), value: String::new() },
+        ];
+        let done = replay_compiled("turn on dark theme", &steps, &mut d, &mut |_| {}).unwrap().unwrap();
+        assert_eq!(done.len(), 2);
+        assert_eq!(d.log, ["Press Account", "Turn(true) Dark theme"]);
     }
 }

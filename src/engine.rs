@@ -1260,12 +1260,30 @@ pub fn execute_task_events(
     }
 
     // 1d'. The planner: the task worked out over the window's controls, when the model can plan.
-    // It comes after the instant match below for a one-step command, before it for the rest.
+    // Try 0-ms compiled UIA playbook replay first (when enabled) so repeated desktop tasks finish
+    // in ~50 ms without waking or calling any model.
     let look_only = !cfg.hybrid_grounding || !cfg.use_reflexes || is_about_looks(&active_prompt);
     let mut planner_fell_back = false;
     macro_rules! plan_here {
         () => {
             if !look_only {
+                if cfg.use_playbooks
+                    && cfg.windows.is_empty()
+                    && !cfg.dry_run
+                    && let Some(res) = try_replay_uia_playbook(cfg, &active_prompt, monitor_rect, tk, ov, echo_stdout, on_event)
+                {
+                    match res {
+                        Ok(said) => {
+                            ov.set_status(StatusMode::Listening, session.label());
+                            ov.set_caption(&said);
+                            if let Some(sp) = speaker {
+                                sp.speak(&said);
+                            }
+                            return Ok(());
+                        }
+                        Err(why) => return Err(say(why, on_event)),
+                    }
+                }
                 wait_for_model(session, on_event)?;
                 match run_planner(cfg, &active_prompt, session, monitor_rect, tk, ov, steer_rx, echo_stdout, on_event) {
                     Some(Ok(said)) => {
@@ -1995,6 +2013,61 @@ impl planner::Brain for SessionBrain<'_> {
     }
 }
 
+/// Try 0-model compiled UIA playbook replay for a repeated non-destructive task in the
+/// foreground window. Returns `None` if no compiled playbook exists or the UI changed.
+fn try_replay_uia_playbook(
+    cfg: &RunConfig,
+    task: &str,
+    monitor: Rect,
+    tk: &TakeoverHandle,
+    ov: &OverlayHandle,
+    echo_stdout: bool,
+    on_event: &mut dyn FnMut(TaskEvent),
+) -> Option<Result<String, String>> {
+    let fg = ground::resolve_window("foreground", &cfg.extra_private)?;
+    let compiled = playbook::find_uia(&fg.title, task)?;
+    if let Err(why) = capture::ensure_desktop_ready() {
+        return Some(Err(why));
+    }
+    let t0 = Instant::now();
+    let mut steer = || -> Result<Option<String>, String> { Ok(None) };
+    let mut hooks = ReflexHooks { overlay: ov.clone() };
+    let mut hands = |h: planner::Hand| -> Result<(), String> {
+        let act = match h {
+            planner::Hand::Click { x, y, count } => {
+                actions::Action::Click { x, y, button: "left".into(), count, normalized: false }
+            }
+            planner::Hand::Type(text) => actions::Action::Type { text },
+            planner::Hand::Keys(combo) => actions::Action::Keys { combo: combo.into() },
+        };
+        let out = actions::run_batch(&[act], monitor, cfg.speed, tk, &cfg.extra_private, cfg.dry_run, &mut hooks);
+        tk.arm_hands_off();
+        out.stopped.map_or(Ok(()), Err)
+    };
+    let mut desk = planner::WinDesk::new(&[], tk, &cfg.extra_private, false, Some(&mut hands), &mut steer);
+    tk.arm_hands_off();
+    ov.set_status(StatusMode::Acting, "Replaying");
+    let res = planner::replay_compiled(task, &compiled, &mut desk, &mut |line| {
+        ov.set_status(StatusMode::Acting, line);
+        on_event(TaskEvent::Status(sentence(line)));
+    });
+    tk.set_armed(false);
+    match res {
+        Ok(Some(done)) => {
+            let ms = t0.elapsed().as_millis();
+            let said = done.iter().map(|d| sentence(d)).collect::<Vec<_>>().join(". ");
+            let said = if said.is_empty() { "Done".into() } else { said };
+            if echo_stdout {
+                println!("[playbook {ms}ms] {said}");
+            }
+            on_event(TaskEvent::Action { text: said.clone(), ms, tier: "playbook" });
+            Some(Ok(said))
+        }
+        Ok(None) => None,
+        Err(why) => Some(Err(why)),
+    }
+}
+
 /// The task over the window's controls. `None`: not one for it (the model does not plan, the
 /// window says nothing about itself, or nothing in it fits and a picture may show more).
 #[allow(clippy::too_many_arguments)]
@@ -2083,6 +2156,11 @@ fn run_planner(
         recorded: (cfg.record_rl && !cfg.dry_run).then(Vec::new),
     };
     let mut first_ms = None;
+    let start_window = if background {
+        None
+    } else {
+        ground::resolve_window("foreground", &cfg.extra_private).map(|w| w.title)
+    };
     let out = planner::run(task, &mut desk, &mut brain, &mut |line| {
         first_ms.get_or_insert(t0.elapsed().as_millis());
         ov.set_status(StatusMode::Acting, line);
@@ -2090,6 +2168,17 @@ fn run_planner(
     });
     tk.set_armed(false);
     let ms = t0.elapsed().as_millis();
+    if cfg.use_playbooks
+        && !cfg.dry_run
+        && !background
+        && out.end == planner::End::Done
+        && let Some(win_title) = &start_window
+    {
+        let compiled: Vec<playbook::CompiledStep> = out.executed.iter().filter_map(planner::Step::to_compiled).collect();
+        if !compiled.is_empty() && compiled.len() == out.executed.len() {
+            playbook::record_uia(win_title, task, &compiled);
+        }
+    }
     if let Some(turns) = brain.recorded.take() {
         let (outcome_kind, ok) = match &out.end {
             planner::End::Done => ("done", true),

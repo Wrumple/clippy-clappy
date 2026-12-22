@@ -225,8 +225,10 @@ the ones that show it. Drawings stay up for 20 s and marks for 12 s; "clear the 
 them away. Clicks go through them.
 
 A task that worked is kept as a short list of steps in
-`%LOCALAPPDATA%\ClippyClappy\playbooks.json` and offered to the model as a hint next time
-(`--no-playbooks` turns that off). Tasks that showed a private window are never kept.
+`%LOCALAPPDATA%\ClippyClappy\playbooks.json` (and non-destructive UIA workflows are compiled into
+`uia_playbooks.json` so exact repeat tasks replay directly against the window's controls with no
+model call; `--no-playbooks` turns both off). Tasks that showed a private window or pressed a
+destructive/spend button are never compiled.
 
 ## Measured
 
