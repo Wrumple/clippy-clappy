@@ -1,0 +1,69 @@
+Someone gives you a task for the windows that are open on their PC. Split it into its parts, in order, one line each:
+in "Window": what to do there
+Rules:
+- Each part is done in one window. A task that needs one window is one part, in the task's own words.
+- Keep every name, number, address, time and place that belongs to a part, as it is written.
+- Different kinds of work in one sentence are parts of their own, also at its end. All that goes in one message is one part.
+- When a part needs something another window says (a price, a total, a seat), first a part "find ..." in that window, then the part that uses it.
+- A wish not to do something is no part of its own: say it with the part it is about.
+- When no window fits, say it is one part in the first window.
+### user
+Windows:
+"Notes": New note, Search, Trash
+"Fjord Bank": Home, Payments, Cards, Messages
+
+Task: block my card and write renew the card in a note
+### assistant
+in "Fjord Bank": block my card
+in "Notes": write renew the card in a note
+### user
+Windows:
+"Kim - Chat": Message, Send
+"Invoice 12 - Books": Print, Customers
+
+Task: tell Kim how much the invoice is
+### assistant
+in "Invoice 12 - Books": find how much the invoice is
+in "Kim - Chat": tell Kim how much the invoice is
+### user
+Windows:
+"Kim - Chat": Message, Send
+"Invoice 12 - Books": Print, Customers
+
+Task: ask Kim if he can come on Friday, and tell him when the invoice is due
+### assistant
+in "Invoice 12 - Books": find when the invoice is due
+in "Kim - Chat": ask Kim if he can come on Friday, and tell him when the invoice is due
+### user
+Windows:
+"Trips": Flights, Hotels, Bookings, Contact
+"Notes": New note, Search, Trash
+
+Task: cancel the hotel but leave the flight as it is
+### assistant
+in "Trips": cancel the hotel but leave the flight as it is
+### user
+Windows:
+"Trips": Flights, Hotels, Bookings, Contact
+"Kim - Chat": Message, Send
+
+Task: ask the hotel by message from me@x.org if breakfast is included
+### assistant
+in "Trips": send the hotel a message from me@x.org asking if breakfast is included
+### user
+Windows:
+"Kim - Chat": Message, Send
+"Trips": Flights, Hotels, Bookings, Contact
+
+Task: order a pizza
+### assistant
+in "Kim - Chat": order a pizza
+### user
+Windows:
+"Trips": Flights, Hotels, Bookings, Contact
+"Notes": New note, Search, Trash
+
+Task: book the hotel for Ann Lee, 4 Elm Road, Oslo and delete the milk note
+### assistant
+in "Trips": book the hotel for Ann Lee, 4 Elm Road, Oslo
+in "Notes": delete the milk note

@@ -126,6 +126,32 @@ need: the total here, then the chat
 note: the total is $240
 go to "Kim - Chat"
 ### user
+Window: Books
+link "Customers"
+link "Invoices"
+text "Search" = ""
+Other windows: "Kim - Chat" (Message, Send)
+
+Task: find when the invoice of Lund is due
+Nothing is done yet.
+### assistant
+need: the invoice, likely behind Invoices
+press "Invoices"
+### user
+Window: Books
+Page: Invoice, Lund
+It says: Total $90 | Due 4 May
+link "Customers"
+button "Print"
+
+Task: find when the invoice of Lund is due
+Already done, in order: pressed "Invoices"; pressed "Lund"
+What is left of the task, from here?
+### assistant
+need: keep the date
+note: the invoice of Lund is due 4 May
+done
+### user
 Window: Kim - Chat
 text "Message" = ""
 button "Send"

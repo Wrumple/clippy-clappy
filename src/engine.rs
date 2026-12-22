@@ -1919,6 +1919,10 @@ impl planner::Brain for SessionBrain<'_> {
         Some(said.trim() == "yes")
     }
 
+    fn split(&mut self, messages: &[(&str, &str)], grammar: &str) -> Option<String> {
+        self.0.plan(messages, grammar)?.ok()
+    }
+
     fn answer(&mut self, messages: &[(&str, &str)]) -> Result<String, String> {
         self.0.plan(messages, planner::GRAMMAR).unwrap_or_else(|| Err("this model does not plan".into()))
     }

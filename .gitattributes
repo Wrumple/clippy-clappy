@@ -4,3 +4,4 @@
 *.gif binary
 *.ps1 text eol=crlf
 src/planner.txt text eol=lf
+src/split.txt text eol=lf
