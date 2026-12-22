@@ -2,7 +2,10 @@
 //! - Sub-second turns on `gemini-3.8-flash` / `gemini-2.5-flash` with zero WebSocket setup
 //! - Works seamlessly with `--no-voice`, `--once`, and hybrid UIA/OCR grounding.
 
-use crate::providers::{ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession};
+use crate::providers::{
+    ModelTurn, PlanSlot, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession,
+    clean_planner_reply,
+};
 use crate::tools::{
     SYSTEM_PROMPT, ToolCall, extract_fallback_tool_calls, gemini_function_declarations,
 };
@@ -283,6 +286,97 @@ impl VisionModelSession for GeminiHttpSession {
         if !note.trim().is_empty() {
             self.pending_feedback.push(note.to_string());
         }
+    }
+
+    fn plans(&self) -> bool {
+        true
+    }
+
+    fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {
+        self.plan_in(messages, grammar, PlanSlot::Main)
+    }
+
+    fn plan_in(
+        &self,
+        messages: &[(&str, &str)],
+        _grammar: &str,
+        slot: PlanSlot,
+    ) -> Option<Result<String, String>> {
+        let Some(api_key) = self.resolved.api_key.as_deref() else {
+            return Some(Err("GEMINI_API_KEY missing".into()));
+        };
+        let mut sys_parts: Vec<Value> = Vec::new();
+        let mut contents: Vec<Value> = Vec::new();
+        for &(role, text) in messages {
+            if role == "system" {
+                sys_parts.push(json!({"text": text}));
+            } else {
+                let g_role = if role == "assistant" { "model" } else { "user" };
+                contents.push(json!({"role": g_role, "parts": [{"text": text}]}));
+            }
+        }
+        let max_tokens = match slot {
+            PlanSlot::Check => 12,
+            PlanSlot::Split => 180,
+            PlanSlot::Main => 260,
+        };
+        let mut gen_cfg = json!({
+            "temperature": 0.0,
+            "maxOutputTokens": max_tokens,
+            "thinkingConfig": {"thinkingBudget": 0}
+        });
+        let make_body = |gc: &Value| {
+            let mut b = json!({
+                "generationConfig": gc,
+                "contents": contents,
+            });
+            if !sys_parts.is_empty() {
+                b["systemInstruction"] = json!({"parts": sys_parts});
+            }
+            b
+        };
+        let url = format!("{}?key={api_key}", self.resolved.endpoint);
+        let mut resp = match self
+            .client
+            .post_json(&url, &[], &make_body(&gen_cfg).to_string(), Duration::from_secs(30))
+        {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        if resp.0 == 400 && resp.1.contains("thinkingConfig") {
+            if let Some(m) = gen_cfg.as_object_mut() {
+                m.remove("thinkingConfig");
+            }
+            resp = match self
+                .client
+                .post_json(&url, &[], &make_body(&gen_cfg).to_string(), Duration::from_secs(30))
+            {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+        }
+        let (status, raw) = resp;
+        if !(200..300).contains(&status) {
+            return Some(Err(format!(
+                "HTTP {status} from {}: {}",
+                self.resolved.label,
+                raw.chars().take(240).collect::<String>()
+            )));
+        }
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(format!("bad JSON from Gemini: {e}"))),
+        };
+        let text = parsed["candidates"][0]["content"]["parts"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        Some(Ok(clean_planner_reply(&text)))
     }
 }
 

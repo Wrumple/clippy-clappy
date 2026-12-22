@@ -26,6 +26,8 @@ fn assets() -> Option<LocalModelAssets> {
         server_exe,
         model_gguf: model,
         mmproj_gguf: None,
+        draft_gguf: None,
+        lora_gguf: None,
         model_name: "stand-in".into(),
     })
 }

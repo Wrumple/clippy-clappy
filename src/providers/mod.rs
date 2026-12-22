@@ -70,6 +70,77 @@ pub enum UiaPick {
     NeedVision,
 }
 
+/// Dedicated local KV-cache slot for each planner prompt prefix so `planner.txt`, `split.txt`,
+/// and short yes/no checks never evict each other on `llama-server`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanSlot {
+    /// Main UIA step planner (`planner.txt`, ~2.5K tokens -> Slot 1).
+    Main,
+    /// Multi-window task splitter (`split.txt`, ~600 tokens -> Slot 2).
+    Split,
+    /// Short binary / intent classifiers (`FINISHED`, `PART_OF`, `TAKEN`, `DO_OR_TALK` -> Slot 3).
+    Check,
+}
+
+impl PlanSlot {
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Main => 1,
+            Self::Split => 2,
+            Self::Check => 3,
+        }
+    }
+
+    /// Map this logical slot onto a server with `available` slots (`None` when single-slot or
+    /// non-llama.cpp servers like Ollama/LM Studio where `id_slot` should be omitted).
+    pub fn clamp(self, available: u32) -> Option<u32> {
+        if available <= 1 {
+            None
+        } else {
+            Some(self.id().min(available - 1))
+        }
+    }
+}
+
+/// Probe `llama-server`'s `/slots` endpoint once for a local chat URL to learn how many KV slots
+/// are configured (`0` when the server does not expose `/slots`, e.g. Ollama / LM Studio / vLLM).
+pub fn probe_local_slot_count(chat_endpoint: &str, local_only: bool) -> u32 {
+    let base = chat_endpoint
+        .split_once("/v1/")
+        .map_or(chat_endpoint.trim_end_matches('/'), |(prefix, _)| prefix);
+    let url = format!("{base}/slots");
+    let client = HttpClient::new(local_only);
+    let Ok((200, body)) = client.get(&url, &[], Duration::from_millis(250)) else {
+        return 0;
+    };
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.as_array().map(|a| a.len() as u32))
+        .unwrap_or(0)
+}
+
+/// Strip markdown code fences or `<think>...</think>` blocks if a cloud or thinking model wraps
+/// a planner DSL response.
+pub fn clean_planner_reply(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    while let Some(start) = s.find("<think>") {
+        if let Some(end) = s[start..].find("</think>") {
+            let cut = start + end + "</think>".len();
+            s.replace_range(start..cut, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        let after_lang = rest.split_once('\n').map_or(rest, |(_, body)| body);
+        let body = after_lang.strip_suffix("```").unwrap_or(after_lang);
+        return body.trim().to_string();
+    }
+    s.to_string()
+}
+
 pub trait VisionModelSession {
     fn label(&self) -> &str;
     fn step(
@@ -97,8 +168,25 @@ pub trait VisionModelSession {
         None
     }
 
+    /// Like [`Self::plan`], routed to a dedicated KV-cache slot (`Main`, `Split`, `Check`) so
+    /// different prompt prefixes stay warm simultaneously.
+    fn plan_in(
+        &self,
+        messages: &[(&str, &str)],
+        grammar: &str,
+        _slot: PlanSlot,
+    ) -> Option<Result<String, String>> {
+        self.plan(messages, grammar)
+    }
+
     /// Whether [`Self::plan`] answers.
     fn plans(&self) -> bool {
+        false
+    }
+
+    /// Whether this model was fine-tuned on Clippy Clappy's DSL and can skip the long few-shot
+    /// preamble for faster prefill.
+    fn uses_short_prompt(&self) -> bool {
         false
     }
 
@@ -182,8 +270,14 @@ fn pick_best_vision_model(models: &[String]) -> Option<String> {
     if models.is_empty() {
         return None;
     }
-    // Prefer dedicated 2026 GUI computer-use models first, then strong multimodal backbones.
+    // Prefer fine-tuned Clippy Clappy models, modern MoE VLMs, and dedicated GUI models first.
     const VISION_HINTS: &[&str] = &[
+        "clappy",
+        "qwen4",
+        "qwen3.5",
+        "qwen3.8",
+        "gemma4",
+        "gemma-4",
         "gui-owl",
         "fara1.5",
         "fara-1.5",
@@ -191,12 +285,10 @@ fn pick_best_vision_model(models: &[String]) -> Option<String> {
         "mai-ui",
         "holo2",
         "ui-tars",
+        "muse-glimmer",
         "opencua",
-        "qwen3.5",
         "qwen3-vl",
         "qwen2.5-vl",
-        "gemma4",
-        "gemma-4",
         "gemma3",
         "gemma-3",
         "vl",
@@ -475,6 +567,29 @@ fn resolve_local(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
     })
 }
 
+/// Resolve optional Tier-2 escalation backend (`--escalate-backend` / `--escalate-endpoint`),
+/// strictly enforcing `--local-only` so non-loopback escalation is refused when local-only is set.
+pub fn resolve_escalation_backend(cfg: &RunConfig) -> Result<Option<ResolvedBackend>, String> {
+    if cfg.escalate_backend.is_none()
+        && cfg.escalate_endpoint.is_none()
+        && cfg.escalate_model.is_none()
+    {
+        return Ok(None);
+    }
+    let mut sub = cfg.clone();
+    sub.backend = cfg.escalate_backend.unwrap_or_else(|| {
+        if cfg.escalate_endpoint.is_some() {
+            BackendKind::Custom
+        } else {
+            BackendKind::Auto
+        }
+    });
+    sub.endpoint = cfg.escalate_endpoint.clone();
+    sub.model = cfg.escalate_model.clone();
+    sub.api_key = cfg.escalate_api_key.clone();
+    resolve_backend(&sub).map(Some)
+}
+
 /// Instantiate a stateful HTTP vision+tool session.
 pub fn open_http_session(
     resolved: &ResolvedBackend,
@@ -559,5 +674,38 @@ mod tests {
             pick_best_vision_model(&models).as_deref(),
             Some("GUI-Owl-1.5-8B-Instruct-Q4_K_M")
         );
+    }
+
+    #[test]
+    fn clean_planner_reply_strips_think_and_fences() {
+        let raw = "<think>let me check</think>\n```text\nneed: save\npress \"Save\"\ndone\n```";
+        assert_eq!(clean_planner_reply(raw), "need: save\npress \"Save\"\ndone");
+        assert_eq!(PlanSlot::Main.clamp(4), Some(1));
+        assert_eq!(PlanSlot::Split.clamp(4), Some(2));
+        assert_eq!(PlanSlot::Check.clamp(4), Some(3));
+        assert_eq!(PlanSlot::Check.clamp(2), Some(1));
+        assert_eq!(PlanSlot::Main.clamp(1), None);
+        assert_eq!(PlanSlot::Main.clamp(0), None);
+    }
+
+    #[test]
+    fn escalation_respects_local_only() {
+        let cfg = RunConfig {
+            local_only: true,
+            escalate_backend: Some(BackendKind::Anthropic),
+            escalate_api_key: Some("sk-ant".into()),
+            ..RunConfig::default()
+        };
+        assert!(resolve_escalation_backend(&cfg).unwrap_err().contains("--local-only"));
+
+        let ok_cfg = RunConfig {
+            local_only: true,
+            escalate_endpoint: Some("http://127.0.0.1:8081".into()),
+            escalate_model: Some("Qwen4-35B-A3B".into()),
+            ..RunConfig::default()
+        };
+        let r = resolve_escalation_backend(&ok_cfg).unwrap().unwrap();
+        assert!(r.is_local);
+        assert_eq!(r.model, "Qwen4-35B-A3B");
     }
 }

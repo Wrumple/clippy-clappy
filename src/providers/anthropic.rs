@@ -3,7 +3,10 @@
 //! - Native `tool_use` / `tool_result`
 //! - Ephemeral prompt caching on system prompt & tools for faster repeat turns.
 
-use crate::providers::{ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession};
+use crate::providers::{
+    ModelTurn, PlanSlot, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession,
+    clean_planner_reply,
+};
 use crate::tools::{SYSTEM_PROMPT, ToolCall, anthropic_tools, extract_fallback_tool_calls};
 use crate::transport::HttpClient;
 use base64::Engine;
@@ -265,6 +268,93 @@ impl VisionModelSession for AnthropicSession {
         if !note.trim().is_empty() {
             self.pending_feedback.push(note.to_string());
         }
+    }
+
+    fn plans(&self) -> bool {
+        true
+    }
+
+    fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {
+        self.plan_in(messages, grammar, PlanSlot::Main)
+    }
+
+    fn plan_in(
+        &self,
+        messages: &[(&str, &str)],
+        _grammar: &str,
+        slot: PlanSlot,
+    ) -> Option<Result<String, String>> {
+        let Some(api_key) = self.resolved.api_key.as_deref() else {
+            return Some(Err("ANTHROPIC_API_KEY missing".into()));
+        };
+        let mut system_blocks: Vec<Value> = Vec::new();
+        let mut chat_msgs: Vec<Value> = Vec::new();
+        for &(role, text) in messages {
+            if role == "system" {
+                system_blocks.push(json!({
+                    "type": "text",
+                    "text": text,
+                    "cache_control": {"type": "ephemeral"}
+                }));
+            } else {
+                chat_msgs.push(json!({
+                    "role": role,
+                    "content": [{"type": "text", "text": text}]
+                }));
+            }
+        }
+        // Cache the worked few-shot prefix (everything before the final user query) on repeat turns.
+        let cache_idx = chat_msgs.len().saturating_sub(2);
+        if chat_msgs.len() >= 3
+            && let Some(prev) = chat_msgs.get_mut(cache_idx)
+            && let Some(arr) = prev["content"].as_array_mut()
+            && let Some(block) = arr.last_mut()
+        {
+            block["cache_control"] = json!({"type": "ephemeral"});
+        }
+        let max_tokens = match slot {
+            PlanSlot::Check => 12,
+            PlanSlot::Split => 180,
+            PlanSlot::Main => 260,
+        };
+        let body = json!({
+            "model": self.resolved.model,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "system": system_blocks,
+            "messages": chat_msgs,
+        });
+        let headers = [
+            ("x-api-key", api_key),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        let res = self.client.post_json(
+            &self.resolved.endpoint,
+            &headers,
+            &body.to_string(),
+            Duration::from_secs(30),
+        );
+        Some(res.and_then(|(status, raw)| {
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "HTTP {status} from {}: {}",
+                    self.resolved.label,
+                    raw.chars().take(240).collect::<String>()
+                ));
+            }
+            let parsed: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("bad JSON from Anthropic: {e}"))?;
+            let text = parsed["content"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            Ok(clean_planner_reply(&text))
+        }))
     }
 }
 

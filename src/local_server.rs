@@ -58,19 +58,123 @@ pub struct LocalModelAssets {
     pub server_exe: PathBuf,
     pub model_gguf: PathBuf,
     pub mmproj_gguf: Option<PathBuf>,
+    /// Optional matching speculative draft / DFlash GGUF sitting beside the model.
+    pub draft_gguf: Option<PathBuf>,
+    /// Optional Clippy Clappy GGUF LoRA adapter (`--lora` or auto-matched `*clappy*lora*.gguf`).
+    pub lora_gguf: Option<PathBuf>,
     pub model_name: String,
 }
 
 impl LocalModelAssets {
-    /// Tokens the server keeps, for both of its places. The planner's question is a long one:
-    /// the instructions with their examples and up to 90 controls.
+    /// Tokens the server keeps. Planner models share a 16K unified pool across 4 dedicated slots
+    /// (vision, planner, splitter, yes/no checks) so none evicts another's KV prefix.
     pub fn ctx_size(&self) -> u32 {
-        if self.plans() { 12_288 } else { 4_096 }
+        if self.plans() { 16_384 } else { 4_096 }
     }
 
-    fn plans(&self) -> bool {
-        crate::providers::gui_owl::is_qwen3_vl(&self.model_name)
+    pub fn plans(&self) -> bool {
+        crate::providers::gui_owl::supports_planner(&self.model_name)
     }
+
+    /// Sparse Mixture-of-Experts models whose hot experts can live in GPU cache (`--moe-cache-fit`).
+    pub fn is_moe(&self) -> bool {
+        let low = self.model_name.to_ascii_lowercase();
+        let plain = low.replace(['-', '_', '.'], "");
+        plain.contains("a3b")
+            || plain.contains("a4b")
+            || plain.contains("a7b")
+            || plain.contains("a22b")
+            || plain.contains("35b")
+            || plain.contains("30b")
+            || plain.contains("26b")
+            || low.contains("moe")
+    }
+
+    /// Models shipping an in-GGUF Multi-Token Prediction (`nextn`) block for zero-extra-file drafting.
+    pub fn has_in_model_mtp(&self) -> bool {
+        let plain = self.model_name.to_ascii_lowercase().replace(['-', '_', '.'], "");
+        plain.contains("qwen4") || plain.contains("qwen38")
+    }
+
+    /// Whether a Clippy Clappy specialist LoRA or fine-tuned checkpoint is active.
+    pub fn is_clappy_tuned(&self) -> bool {
+        self.lora_gguf.is_some()
+            || self.model_name.to_ascii_lowercase().contains("clappy")
+    }
+}
+
+/// Optional flags supported by the installed `llama-server.exe` (probed once from `--help`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerCaps {
+    pub kv_unified: bool,
+    pub cache_reuse: bool,
+    pub reasoning_budget: bool,
+    pub load_mode: bool,
+    pub spec_type: bool,
+    pub moe_cache_fit: bool,
+    pub lora: bool,
+}
+
+impl ServerCaps {
+    pub fn parse(help_text: &str) -> Self {
+        Self {
+            kv_unified: help_text.contains("--kv-unified"),
+            cache_reuse: help_text.contains("--cache-reuse"),
+            reasoning_budget: help_text.contains("--reasoning-budget"),
+            load_mode: help_text.contains("--load-mode"),
+            spec_type: help_text.contains("--spec-type"),
+            moe_cache_fit: help_text.contains("--moe-cache-fit"),
+            lora: help_text.contains("--lora "),
+        }
+    }
+}
+
+/// Probe `llama-server --help` once per executable path to detect optional acceleration flags
+/// cleanly across both upstream `ggml-org/llama.cpp` releases and custom Vulkan/MoE builds.
+pub fn server_caps(server_exe: &Path) -> ServerCaps {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ServerCaps>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock()
+        && let Some(&caps) = g.get(server_exe)
+    {
+        return caps;
+    }
+    let caps = Command::new(server_exe)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            ServerCaps::parse(&text)
+        })
+        .unwrap_or_default();
+    if let Ok(mut g) = cache.lock() {
+        g.insert(server_exe.to_path_buf(), caps);
+    }
+    caps
+}
+
+/// Integrated GPUs share system RAM with the CPU and should not disable host-visible vidmem
+/// or push oversized compute buffers.
+fn is_integrated_gpu(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("880m")
+        || low.contains("890m")
+        || low.contains("780m")
+        || low.contains("760m")
+        || low.contains("680m")
+        || low.contains("radeon graphics")
+        || low.contains("radeon(tm) graphics")
+        || low.contains("vega")
+        || low.contains("intel(r) uhd")
+        || low.contains("intel(r) iris")
+        || low.contains("basic render")
 }
 
 fn app_data_root() -> Option<PathBuf> {
@@ -115,66 +219,140 @@ fn file_low(p: &Path) -> String {
     p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
-/// Which model is used first: one that also plans (Qwen3-VL-8B: steps over a window's controls,
-/// and points as well as GUI-Owl), then the ones made for screens, smallest quant that is good.
+/// Which model is used first: fine-tuned Clippy Clappy models, then modern MoE/planner VLMs
+/// (Qwen4, Qwen3.5/3.8, Gemma 4, GUI-Owl-1.5 8B/32B, Qwen3-VL 8B), then compact screen models.
 fn model_rank(name: &str) -> (u8, u8) {
     let plain = name.replace(['-', '_', '.'], "");
-    let fam = if plain.contains("qwen3vl8b") {
+    let fam = if name.contains("clappy") {
         0
-    } else if name.contains("gui-owl-1.5") {
+    } else if plain.contains("qwen4") {
         1
-    } else if name.contains("fara1.5") || name.contains("fara-1.5") {
+    } else if plain.contains("qwen35") || plain.contains("qwen38") {
         2
-    } else if name.contains("mai-ui") {
+    } else if plain.contains("gemma4") {
         3
-    } else if name.contains("holo2") {
+    } else if name.contains("gui-owl-1.5") && (plain.contains("32b") || plain.contains("8b")) {
         4
-    } else if plain.contains("qwen3") {
+    } else if plain.contains("qwen3vl8b") || plain.contains("qwen3vl") {
         5
-    } else {
+    } else if name.contains("muse-glimmer") || name.contains("ui-tars") || name.contains("dust-research") {
+        6
+    } else if name.contains("gui-owl-1.5") {
+        7
+    } else if name.contains("fara1.5") || name.contains("fara-1.5") {
+        8
+    } else if name.contains("mai-ui") {
         9
+    } else if name.contains("holo2") {
+        10
+    } else if plain.contains("qwen3") {
+        11
+    } else {
+        15
     };
     let quant = if name.contains("i1-q4_k_m") {
         0
-    } else if name.contains("q4_k_m") {
+    } else if name.contains("ud-q4_k_xl") || name.contains("q4_k_m") {
         1
-    } else if name.contains("q5_k_m") {
+    } else if name.contains("iq4_xs") || name.contains("iq4_nl") {
         2
+    } else if name.contains("q5_k_m") {
+        3
+    } else if name.contains("q4_k_s") {
+        4
     } else {
         5
     };
     (fam, quant)
 }
 
+/// Files that sit alongside a model GGUF and must not be launched as standalone models.
+fn is_auxiliary_gguf(low: &str) -> bool {
+    if low.contains("mmproj")
+        || low.contains("imatrix")
+        || low.contains("dflash")
+        || low.contains("-draft")
+        || low.starts_with("draft-")
+        || low.contains("lora")
+        || low.contains("engram")
+        || low.contains("_vae")
+        || low.contains("-vae")
+    {
+        return true;
+    }
+    // Multi-part split GGUFs: only shard 00001 is passed to `-m`.
+    if let Some((_, rest)) = low.split_once("-000")
+        && let Some((num, _)) = rest.split_once("-of-")
+        && num.len() == 2
+        && num.chars().all(|c| c.is_ascii_digit())
+        && num != "01"
+    {
+        return true;
+    }
+    false
+}
+
+fn stem_words(p: &Path) -> Vec<String> {
+    file_low(p)
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| {
+            !w.is_empty()
+                && !["gguf", "mmproj", "instruct", "dflash", "draft", "lora", "clappy"].contains(w)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// The picture half that belongs to `model`: the one in its folder that shares the most of its
 /// name, the full f16 one where two do (crisper pointing).
 fn mmproj_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
-    let words = |p: &Path| -> Vec<String> {
-        file_low(p)
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| !w.is_empty() && !["gguf", "mmproj", "instruct"].contains(w))
-            .map(str::to_string)
-            .collect()
-    };
-    let own = words(model);
+    let own = stem_words(model);
     files
         .iter()
         .filter(|p| p.parent() == model.parent() && file_low(p).contains("mmproj"))
         .max_by_key(|p| {
-            let shared = words(p).iter().filter(|w| own.contains(w)).count();
+            let shared = stem_words(p).iter().filter(|w| own.contains(w)).count();
             (shared, file_low(p).contains("f16"), std::cmp::Reverse(file_low(p)))
         })
         .cloned()
 }
 
-/// Every model of `files`, best first, each with its own picture half.
-fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
-    let mut models: Vec<&PathBuf> = files
+/// Matching speculative draft / DFlash GGUF in the same folder (`dflash-*.gguf`, `draft-*.gguf`).
+fn draft_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+    let own = stem_words(model);
+    files
         .iter()
         .filter(|p| {
             let n = file_low(p);
-            !n.contains("mmproj") && !n.contains("imatrix")
+            p.parent() == model.parent() && (n.contains("dflash") || n.starts_with("draft-") || n.contains("-draft"))
         })
+        .filter(|p| stem_words(p).iter().filter(|w| own.contains(w)).count() >= 2)
+        .max_by_key(|p| stem_words(p).iter().filter(|w| own.contains(w)).count())
+        .cloned()
+}
+
+/// Matching Clippy Clappy LoRA adapter (`*clappy*lora*.gguf`) for this model.
+fn lora_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+    let own = stem_words(model);
+    files
+        .iter()
+        .filter(|p| {
+            let n = file_low(p);
+            n.contains("lora") && n.contains("clappy")
+        })
+        .filter(|p| {
+            let w = stem_words(p);
+            w.is_empty() || w.iter().any(|x| own.contains(x))
+        })
+        .max_by_key(|p| stem_words(p).iter().filter(|w| own.contains(w)).count())
+        .cloned()
+}
+
+/// Every model of `files`, best first, each with its own picture half, draft model, and LoRA.
+fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
+    let mut models: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| !is_auxiliary_gguf(&file_low(p)))
         .collect();
     models.sort_by_key(|p| (model_rank(&file_low(p)), file_low(p)));
     models
@@ -182,6 +360,8 @@ fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
         .map(|m| LocalModelAssets {
             server_exe: server_exe.to_path_buf(),
             mmproj_gguf: mmproj_for(m, files),
+            draft_gguf: draft_for(m, files),
+            lora_gguf: lora_for(m, files),
             model_name: m.file_stem().and_then(|s| s.to_str()).unwrap_or("local-vlm").to_string(),
             model_gguf: m.clone(),
         })
@@ -206,7 +386,20 @@ pub fn installed_models() -> Vec<LocalModelAssets> {
         if p.is_dir() {
             files.extend(ggufs_in(&p));
         } else if p.is_file() {
-            files.extend(p.parent().map(ggufs_in).unwrap_or_default().into_iter().filter(|f| *f == p || file_low(f).contains("mmproj")));
+            files.extend(
+                p.parent()
+                    .map(ggufs_in)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|f| {
+                        let n = file_low(f);
+                        *f == p
+                            || n.contains("mmproj")
+                            || n.contains("dflash")
+                            || n.starts_with("draft-")
+                            || (n.contains("lora") && n.contains("clappy"))
+                    }),
+            );
         }
     }
     models_of(&server_exe, &files)
@@ -718,8 +911,33 @@ impl ManagedLlamaServer {
         ctx_size: u32,
         bind_job: bool,
     ) -> Result<Self, String> {
-        let placement = placement_now(assets);
+        let caps = server_caps(&assets.server_exe);
+        let mut placement = placement_now(assets);
+        let mut use_moe_fit = false;
+        // For sparse MoE models on custom llama.cpp builds with `--moe-cache-fit`, keep hot
+        // experts on the GPU rather than falling all the way back to CPU when VRAM is tight.
+        if matches!(placement, Placement::Cpu { .. }) && caps.moe_cache_fit && assets.is_moe() {
+            let want = std::env::var(DEVICE_ENV).ok();
+            let cpu_asked = want
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|w| w.eq_ignore_ascii_case("cpu") || w.eq_ignore_ascii_case("none"));
+            if !cpu_asked {
+                let devices = list_devices(&assets.server_exe);
+                let min_vram = (need_mib(assets) * 55 / 100).max(6_144);
+                if let Placement::Card(d) =
+                    choose_placement(&devices, display_adapter().as_deref(), want.as_deref(), min_vram)
+                {
+                    placement = Placement::Card(d);
+                    use_moe_fit = true;
+                }
+            }
+        }
         let on_card = matches!(placement, Placement::Card(_));
+        let discrete_card = match &placement {
+            Placement::Card(d) => !is_integrated_gpu(&d.name),
+            Placement::Cpu { .. } => false,
+        };
         let mut cmd = Command::new(&assets.server_exe);
         let threads = (std::thread::available_parallelism()
             .map(|n| n.get())
@@ -727,6 +945,19 @@ impl ManagedLlamaServer {
             / 2)
             .clamp(4, 10);
         let batch_threads = (threads + 2).min(12);
+
+        // Dedicated slots prevent KV-cache thrashing: Slot 0 = vision, Slot 1 = planner.txt,
+        // Slot 2 = split.txt, Slot 3 = yes/no checks & UIA router.
+        let (parallel, effective_ctx) = if assets.plans() {
+            if caps.kv_unified {
+                (4u32, ctx_size.max(16_384))
+            } else {
+                (3u32, ctx_size.max(12_288))
+            }
+        } else {
+            (2u32, ctx_size)
+        };
+        let (batch, ubatch) = if discrete_card { ("4096", "1024") } else { ("2048", "512") };
 
         // One card by name, never llama.cpp's default of every card it sees: a model split over
         // two cards ends when either goes (a second card another program switches off).
@@ -741,11 +972,11 @@ impl ManagedLlamaServer {
             .arg("--port")
             .arg(port.to_string())
             .arg("--ctx-size")
-            .arg(ctx_size.to_string())
+            .arg(effective_ctx.to_string())
             .arg("--batch-size")
-            .arg("2048")
+            .arg(batch)
             .arg("--ubatch-size")
-            .arg("512")
+            .arg(ubatch)
             .arg("-fa")
             .arg("on")
             .arg("-ctk")
@@ -759,12 +990,77 @@ impl ManagedLlamaServer {
             .arg("-tb")
             .arg(batch_threads.to_string())
             .arg("--parallel")
-            .arg("2")
+            .arg(parallel.to_string())
             .arg("--no-ui")
             // the first command is the warm-up: llama.cpp's own empty run costs 1.6 s of a start
             .arg("--no-warmup")
             .arg("--alias")
             .arg(&assets.model_name);
+
+        if caps.kv_unified && assets.plans() {
+            cmd.arg("--kv-unified");
+        }
+        if caps.cache_reuse {
+            cmd.arg("--cache-reuse").arg("256");
+        }
+        if caps.reasoning_budget {
+            // Instantaneous action output: never burn hundreds of <think> tokens on clicks/plans.
+            cmd.arg("--reasoning-budget").arg("0");
+        }
+        if on_card && caps.load_mode {
+            cmd.arg("-lm").arg("none");
+        }
+        if use_moe_fit {
+            cmd.arg("--moe-cache-fit");
+        }
+
+        // Speculative decoding (DFlash/draft GGUF or in-model MTP) when card headroom allows.
+        let spec_env = std::env::var("CLIPPY_CLAPPY_SPEC").ok();
+        let spec_disabled = spec_env.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("none") || s == "0");
+        if on_card && caps.spec_type && !spec_disabled {
+            let free_mib = match &placement {
+                Placement::Card(d) => d.free_mib,
+                Placement::Cpu { .. } => 0,
+            };
+            let mut wired_spec = false;
+            if let Some(draft) = &assets.draft_gguf {
+                let draft_mib = std::fs::metadata(draft).map(|m| m.len()).unwrap_or(0).div_ceil(1024 * 1024);
+                if free_mib >= need_mib(assets) + draft_mib + 512 {
+                    let n = file_low(draft);
+                    let kind = if n.contains("dflash2") {
+                        "draft-dflash2"
+                    } else if n.contains("dflash") {
+                        "draft-dflash"
+                    } else {
+                        "draft-simple"
+                    };
+                    cmd.arg("--spec-type")
+                        .arg(kind)
+                        .arg("--spec-draft-model")
+                        .arg(draft);
+                    wired_spec = true;
+                }
+            }
+            if !wired_spec && !use_moe_fit && assets.has_in_model_mtp() {
+                cmd.arg("--spec-type")
+                    .arg("draft-mtp")
+                    .arg("--spec-draft-n-max")
+                    .arg("2")
+                    .arg("--spec-draft-n-ubatch")
+                    .arg("64");
+                wired_spec = true;
+            }
+            if !wired_spec && spec_env.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ngram")) {
+                cmd.arg("--spec-type").arg("ngram-cache");
+            }
+        }
+
+        if let Some(lora) = &assets.lora_gguf
+            && caps.lora
+            && lora.is_file()
+        {
+            cmd.arg("--lora").arg(lora);
+        }
 
         if let Some(mm) = &assets.mmproj_gguf {
             cmd.arg("--mmproj")
@@ -772,6 +1068,22 @@ impl ManagedLlamaServer {
                 .arg(if on_card { "--mmproj-offload" } else { "--no-mmproj-offload" })
                 .arg("--image-max-tokens")
                 .arg("512");
+        }
+
+        // Measured +15-27% Vulkan throughput on AMD/discrete GPUs; caller env vars still win.
+        if on_card {
+            for (k, v) in [
+                ("GGML_VK_ALLOW_GRAPHICS_QUEUE", "1"),
+                ("GGML_VK_FORCE_STREAM_K", "1"),
+                ("GGML_VK_ASYNC_USE_TRANSFER_QUEUE", "1"),
+            ] {
+                if std::env::var_os(k).is_none() {
+                    cmd.env(k, v);
+                }
+            }
+            if discrete_card && std::env::var_os("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM").is_none() {
+                cmd.env("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", "1");
+            }
         }
 
         // Write server stderr to a log file so startup failures are diagnosable without flashing windows.
@@ -925,7 +1237,14 @@ mod tests {
         let sized = |name: &str, mib: u64| {
             let p = dir.join(name);
             std::fs::File::create(&p).unwrap().set_len(mib << 20).unwrap();
-            LocalModelAssets { server_exe: "s".into(), model_gguf: p, mmproj_gguf: None, model_name: name.into() }
+            LocalModelAssets {
+                server_exe: "s".into(),
+                model_gguf: p,
+                mmproj_gguf: None,
+                draft_gguf: None,
+                lora_gguf: None,
+                model_name: name.into(),
+            }
         };
         let both = [sized("big", 9), sized("small", 2)];
         let pick = |free: u64| {
@@ -1023,5 +1342,51 @@ mod tests {
     fn the_server_is_above_normal_on_a_card_and_normal_on_the_cpu() {
         assert_eq!(server_creation_flags(true), CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
         assert_eq!(server_creation_flags(false), CREATE_NO_WINDOW);
+    }
+
+    #[test]
+    fn modern_moe_models_draft_and_clappy_loras_are_ranked_and_matched() {
+        let dir = Path::new(r"C:\m");
+        let files: Vec<PathBuf> = [
+            "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf",
+            "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+            "GUI-Owl-1.5-8B-Instruct-Q4_K_M.gguf",
+            "Qwen4-35B-A3B-UD-IQ4_XS.gguf",
+            "mmproj-Qwen4-35B-A3B-BF16.gguf",
+            "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "clappy-qwen4-35b-lora.gguf",
+            "random-uncensored-lora.gguf",
+            "DeepSeek-00002-of-00006.gguf",
+        ]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+        let got = models_of(Path::new("s.exe"), &files);
+        let names: Vec<&str> = got.iter().map(|m| m.model_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Qwen4-35B-A3B-UD-IQ4_XS",
+                "GUI-Owl-1.5-8B-Instruct-Q4_K_M",
+                "Qwen3VL-8B-Instruct-Q4_K_M",
+                "Muse-Glimmer-1.5-30B-UD-Q4_K_XL",
+                "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M",
+            ]
+        );
+        assert_eq!(file_low(got[0].lora_gguf.as_deref().unwrap()), "clappy-qwen4-35b-lora.gguf");
+        assert!(got[0].is_moe() && got[0].has_in_model_mtp() && got[0].is_clappy_tuned());
+        assert_eq!(file_low(got[3].draft_gguf.as_deref().unwrap()), "dflash-muse-glimmer-1.5-30b-q4_k_m.gguf");
+        assert!(got[3].lora_gguf.is_none(), "non-clappy LoRA is never auto-loaded");
+    }
+
+    #[test]
+    fn server_caps_and_integrated_gpu_detection() {
+        let caps = ServerCaps::parse("--kv-unified --cache-reuse N --reasoning-budget N --load-mode M --spec-type S --moe-cache-fit --lora F");
+        assert!(caps.kv_unified && caps.cache_reuse && caps.reasoning_budget && caps.load_mode && caps.spec_type && caps.moe_cache_fit && caps.lora);
+        assert_eq!(ServerCaps::parse("plain build"), ServerCaps::default());
+        assert!(is_integrated_gpu("AMD Radeon(TM) 880M Graphics"));
+        assert!(!is_integrated_gpu("AMD Radeon RX 7900 XT"));
     }
 }

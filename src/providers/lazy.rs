@@ -10,7 +10,7 @@ use crate::engine;
 use crate::ground::UiElement;
 use crate::local_server::{self, ManagedLlamaServer};
 use crate::providers::{
-    self, ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
+    self, ModelTurn, PlanSlot, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
 };
 use std::thread::JoinHandle;
 
@@ -155,8 +155,29 @@ impl VisionModelSession for LazySession {
         self.inner.as_ref()?.plan(messages, grammar)
     }
 
+    fn plan_in(
+        &self,
+        messages: &[(&str, &str)],
+        grammar: &str,
+        slot: PlanSlot,
+    ) -> Option<Result<String, String>> {
+        self.inner.as_ref()?.plan_in(messages, grammar, slot)
+    }
+
     fn plans(&self) -> bool {
         self.inner.as_ref().is_some_and(|s| s.plans())
+    }
+
+    fn uses_short_prompt(&self) -> bool {
+        self.cfg.short_prompt
+            || self.cfg.lora.is_some()
+            || self.inner.as_ref().is_some_and(|s| s.uses_short_prompt())
+    }
+
+    fn warmup_cache(&self) {
+        if let Some(s) = &self.inner {
+            s.warmup_cache();
+        }
     }
 
     fn push_feedback(&mut self, note: &str) {

@@ -5,7 +5,10 @@
 //! and any custom `--endpoint`. Automatically falls back to non-SSE JSON or prompt-based JSON
 //! tool extraction for local VLMs without native function-calling templates.
 
-use crate::providers::{ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession};
+use crate::providers::{
+    ModelTurn, PlanSlot, ResolvedBackend, ToolResultMsg, TurnFrame, VisionModelSession,
+    clean_planner_reply, gui_owl, probe_local_slot_count,
+};
 use crate::tools::{
     LOCAL_FALLBACK_HINT, SYSTEM_PROMPT, ToolCall, extract_fallback_tool_calls, openai_tools,
 };
@@ -23,6 +26,7 @@ pub struct OpenAiCompatSession {
     messages: Vec<Value>,
     send_tools_param: bool,
     pending_feedback: Vec<String>,
+    slot_count: std::sync::OnceLock<u32>,
 }
 
 impl OpenAiCompatSession {
@@ -38,7 +42,17 @@ impl OpenAiCompatSession {
             messages: vec![json!({"role": "system", "content": sys})],
             send_tools_param: true,
             pending_feedback: Vec::new(),
+            slot_count: std::sync::OnceLock::new(),
         }
+    }
+
+    fn slot_count(&self) -> u32 {
+        if !self.resolved.is_local {
+            return 0;
+        }
+        *self
+            .slot_count
+            .get_or_init(|| probe_local_slot_count(&self.resolved.endpoint, true))
     }
 
     /// Close any trailing unanswered `assistant(tool_calls)` before starting a fresh user task
@@ -427,6 +441,179 @@ impl VisionModelSession for OpenAiCompatSession {
     fn push_feedback(&mut self, note: &str) {
         if !note.trim().is_empty() {
             self.pending_feedback.push(note.to_string());
+        }
+    }
+
+    fn plans(&self) -> bool {
+        !self.resolved.is_local || gui_owl::supports_planner(&self.resolved.model)
+    }
+
+    fn uses_short_prompt(&self) -> bool {
+        self.resolved.model.to_ascii_lowercase().contains("clappy")
+    }
+
+    fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {
+        self.plan_in(messages, grammar, PlanSlot::Main)
+    }
+
+    fn plan_in(
+        &self,
+        messages: &[(&str, &str)],
+        grammar: &str,
+        slot: PlanSlot,
+    ) -> Option<Result<String, String>> {
+        if !self.plans() {
+            return None;
+        }
+        let msgs: Vec<Value> = messages
+            .iter()
+            .map(|(role, text)| json!({"role": role, "content": text}))
+            .collect();
+        let max_tokens = match slot {
+            PlanSlot::Check => 12,
+            PlanSlot::Split => 180,
+            PlanSlot::Main => 260,
+        };
+        let mut body = json!({
+            "model": self.resolved.model,
+            "messages": msgs,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "stream": false,
+        });
+        if self.resolved.is_local {
+            body["grammar"] = json!(grammar);
+            body["cache_prompt"] = json!(true);
+            if let Some(id) = slot.clamp(self.slot_count()) {
+                body["id_slot"] = json!(id);
+            }
+            if gui_owl::is_thinking_family(&self.resolved.model) {
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                body["reasoning_budget"] = json!(0);
+            }
+        }
+        let mut headers: Vec<(&str, String)> = Vec::new();
+        if let Some(key) = &self.resolved.api_key {
+            headers.push(("Authorization", format!("Bearer {key}")));
+        }
+        if self.resolved.endpoint.contains("openrouter.ai") {
+            headers.push(("HTTP-Referer", "https://github.com/Wrumple/clippy-clappy".into()));
+            headers.push(("X-Title", "Clippy Clappy".into()));
+        }
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let timeout = if self.resolved.is_local {
+            Duration::from_secs(45)
+        } else {
+            Duration::from_secs(30)
+        };
+        let res = self
+            .client
+            .post_json(&self.resolved.endpoint, &hdr_refs, &body.to_string(), timeout);
+        Some(res.and_then(|(status, raw)| {
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "HTTP {status} from {}: {}",
+                    self.resolved.label,
+                    raw.chars().take(240).collect::<String>()
+                ));
+            }
+            let parsed: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("bad JSON from model: {e}"))?;
+            let content = parsed["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("");
+            Ok(clean_planner_reply(content))
+        }))
+    }
+
+    fn warmup_cache(&self) {
+        if !self.resolved.is_local || !self.plans() {
+            return;
+        }
+        let mut msgs: Vec<Value> = crate::planner::preamble_for(self.uses_short_prompt())
+            .into_iter()
+            .map(|(r, t)| json!({"role": r, "content": t}))
+            .collect();
+        msgs.push(json!({"role": "user", "content": "ok"}));
+        let mut body = json!({
+            "model": self.resolved.model,
+            "messages": msgs,
+            "temperature": 0.0,
+            "max_tokens": 1,
+            "cache_prompt": true,
+            "stream": false,
+        });
+        if let Some(id) = PlanSlot::Main.clamp(self.slot_count()) {
+            body["id_slot"] = json!(id);
+        }
+        if gui_owl::is_thinking_family(&self.resolved.model) {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            body["reasoning_budget"] = json!(0);
+        }
+        let _ = self.client.post_json(
+            &self.resolved.endpoint,
+            &[],
+            &body.to_string(),
+            Duration::from_secs(20),
+        );
+    }
+
+    fn yes(&self, jpeg: &[u8], question: &str) -> Option<f32> {
+        if !self.resolved.is_local {
+            return None;
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        let mut body = json!({
+            "model": self.resolved.model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}},
+                    {"type": "text", "text": question}
+                ]
+            }],
+            "temperature": 0.0,
+            "max_tokens": 1,
+            "logprobs": true,
+            "top_logprobs": 12,
+            "cache_prompt": true,
+            "id_slot": 0,
+            "stream": false,
+        });
+        if gui_owl::is_thinking_family(&self.resolved.model) {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            body["reasoning_budget"] = json!(0);
+        }
+        let (status, raw) = self
+            .client
+            .post_json(&self.resolved.endpoint, &[], &body.to_string(), Duration::from_secs(20))
+            .ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        let parsed: Value = serde_json::from_str(&raw).ok()?;
+        let choice = &parsed["choices"][0];
+        let (mut yes, mut no) = (0.0f64, 0.0f64);
+        for t in choice["logprobs"]["content"][0]["top_logprobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let p = t["logprob"].as_f64().unwrap_or(-99.0).exp();
+            match t["token"].as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                "yes" => yes += p,
+                "no" => no += p,
+                _ => {}
+            }
+        }
+        if yes + no > 0.0 {
+            return Some((yes / (yes + no)) as f32);
+        }
+        let said = choice["message"]["content"].as_str()?.trim().to_ascii_lowercase();
+        if said.starts_with("yes") {
+            Some(1.0)
+        } else {
+            said.starts_with("no").then_some(0.0)
         }
     }
 }

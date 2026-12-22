@@ -17,7 +17,7 @@ use crate::overlay::{ClappyOverlay, OverlayHandle, Shape, StatusMode, verify_liv
 use crate::planner;
 use crate::playbook;
 use crate::providers::{
-    self, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
+    self, PlanSlot, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
     lazy::LazySession,
 };
 use crate::reflex::{self, Intent};
@@ -73,8 +73,11 @@ pub fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Opti
             && cfg.endpoint.is_none()
             && !resolved.is_local
             && cfg.auto_server
-            && let Some(assets) = local_server::find_installed_assets()
+            && let Some(mut assets) = local_server::find_installed_assets()
         {
+            if let Some(lora) = &cfg.lora {
+                assets.lora_gguf = Some(lora.clone());
+            }
             return boot_managed_server(assets, cfg.model.as_deref());
         }
         return Ok((resolved, None));
@@ -83,8 +86,11 @@ pub fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Opti
     if cfg.auto_server
         && matches!(cfg.backend, BackendKind::Auto | BackendKind::Local)
         && cfg.endpoint.is_none()
-        && let Some(assets) = local_server::find_installed_assets()
+        && let Some(mut assets) = local_server::find_installed_assets()
     {
+        if let Some(lora) = &cfg.lora {
+            assets.lora_gguf = Some(lora.clone());
+        }
         return boot_managed_server(assets, cfg.model.as_deref());
     }
 
@@ -96,9 +102,16 @@ fn boot_managed_server(
     override_model: Option<&str>,
 ) -> Result<(ResolvedBackend, Option<ManagedLlamaServer>), String> {
     let t0 = Instant::now();
+    let lora_note = assets
+        .lora_gguf
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|n| format!(" + lora:{n}"))
+        .unwrap_or_default();
     eprintln!(
-        "[server] starting local Vulkan llama-server ({}) on 127.0.0.1:{DEFAULT_LOCAL_PORT}...",
-        assets.model_name
+        "[server] starting local Vulkan llama-server ({}{}) on 127.0.0.1:{DEFAULT_LOCAL_PORT}...",
+        assets.model_name, lora_note
     );
     let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, assets.ctx_size())?;
     let model = override_model
@@ -111,7 +124,7 @@ fn boot_managed_server(
     );
     let resolved = ResolvedBackend {
         kind: BackendKind::Local,
-        label: format!("llama.cpp ({model})"),
+        label: format!("llama.cpp ({model}{lora_note})"),
         endpoint: srv.endpoint.clone(),
         model,
         api_key: None,
@@ -120,9 +133,13 @@ fn boot_managed_server(
     Ok((resolved, Some(srv)))
 }
 
-/// Start a persistent local Vulkan `llama-server` daemon (`--server-start`).
-pub fn start_local_server_detached() -> Result<(), String> {
-    let assets = local_server::find_installed_assets();
+/// Start a persistent local Vulkan `llama-server` daemon (`--server-start`) and pre-warm its
+/// KV slots so the first task answers instantaneously.
+pub fn start_local_server_detached(lora: Option<&std::path::Path>) -> Result<(), String> {
+    let mut assets = local_server::find_installed_assets();
+    if let (Some(a), Some(l)) = (assets.as_mut(), lora) {
+        a.lora_gguf = Some(l.to_path_buf());
+    }
     if local_server::health_ok(DEFAULT_LOCAL_PORT) {
         // A server put on the CPU because the card was full moves to the card once the model
         // fits there, and only while it is answering nobody.
@@ -143,6 +160,8 @@ pub fn start_local_server_detached() -> Result<(), String> {
     // the server outlives this program: it must not hold the pipes this program was given
     local_server::keep_std_handles_from_children();
     let srv = ManagedLlamaServer::start_detached(&assets, DEFAULT_LOCAL_PORT, assets.ctx_size())?;
+    let endpoint = srv.endpoint.clone();
+    let model = srv.model_name.clone();
     println!(
         "Started local llama-server ({}) on http://127.0.0.1:{} in {} ms on {}",
         srv.model_name,
@@ -151,6 +170,19 @@ pub fn start_local_server_detached() -> Result<(), String> {
         srv.placement.words()
     );
     srv.detach();
+    // Pre-warm Slot 0 (vision) + Slot 1 (planner.txt) right after boot so the first command hits
+    // a hot KV cache instead of paying cold prefill.
+    let resolved = ResolvedBackend {
+        kind: BackendKind::Local,
+        label: format!("llama.cpp ({model})"),
+        endpoint,
+        model,
+        api_key: None,
+        is_local: true,
+    };
+    if let Ok(sess) = providers::open_http_session(&resolved, true) {
+        sess.warmup_cache();
+    }
     Ok(())
 }
 
@@ -1230,6 +1262,7 @@ pub fn execute_task_events(
     // 1d'. The planner: the task worked out over the window's controls, when the model can plan.
     // It comes after the instant match below for a one-step command, before it for the rest.
     let look_only = !cfg.hybrid_grounding || !cfg.use_reflexes || is_about_looks(&active_prompt);
+    let mut planner_fell_back = false;
     macro_rules! plan_here {
         () => {
             if !look_only {
@@ -1246,7 +1279,9 @@ pub fn execute_task_events(
                     Some(Err(why)) => return Err(say(why, on_event)),
                     // It only might have been a task: never one to click about for.
                     None if guessed => return Err(say("Can't do that here".into(), on_event)),
-                    None => {}
+                    None => {
+                        planner_fell_back = true;
+                    }
                 }
             }
         };
@@ -1446,7 +1481,9 @@ pub fn execute_task_events(
     let mut pending_user: Option<&str> = Some(&active_prompt);
     let mut pending_results: Vec<ToolResultMsg> = Vec::new();
     let mut need_frame = true;
-    let mut use_som_this_turn = false;
+    // When the UIA planner fell through (sparse/unlabeled window) and the task is not purely
+    // visual, start Turn 1 with numbered SoM badges so the vision model locks on immediately.
+    let mut use_som_this_turn = planner_fell_back && cfg.hybrid_grounding && !is_about_looks(&active_prompt);
     let mut last_action_sig = String::new();
     let mut last_raw_sig = String::new();
     let mut last_step_ok = false;
@@ -1907,24 +1944,54 @@ fn is_about_looks(task: &str) -> bool {
     LOOK.iter().any(|w| low.contains(w))
 }
 
-struct SessionBrain<'a>(&'a mut dyn VisionModelSession);
+struct SessionBrain<'a> {
+    primary: &'a mut dyn VisionModelSession,
+    escalate: Option<Box<dyn VisionModelSession>>,
+    short_prompt: bool,
+    recorded: Option<Vec<rl::PlannerTurnRecord>>,
+}
 
 impl planner::Brain for SessionBrain<'_> {
     fn can_say(&self) -> bool {
         true
     }
 
+    fn short_prompt(&self) -> bool {
+        self.short_prompt
+    }
+
     fn says_yes(&mut self, messages: &[(&str, &str)]) -> Option<bool> {
-        let said = self.0.plan(messages, r#"root ::= "yes" | "no""#)?.ok()?;
-        Some(said.trim() == "yes")
+        let said = self
+            .primary
+            .plan_in(messages, r#"root ::= "yes" | "no""#, PlanSlot::Check)?
+            .ok()?;
+        Some(said.trim().eq_ignore_ascii_case("yes"))
     }
 
     fn split(&mut self, messages: &[(&str, &str)], grammar: &str) -> Option<String> {
-        self.0.plan(messages, grammar)?.ok()
+        self.primary.plan_in(messages, grammar, PlanSlot::Split)?.ok()
     }
 
     fn answer(&mut self, messages: &[(&str, &str)]) -> Result<String, String> {
-        self.0.plan(messages, planner::GRAMMAR).unwrap_or_else(|| Err("this model does not plan".into()))
+        self.primary
+            .plan_in(messages, planner::GRAMMAR, PlanSlot::Main)
+            .unwrap_or_else(|| Err("this model does not plan".into()))
+    }
+
+    fn escalate(&mut self, messages: &[(&str, &str)]) -> Option<Result<String, String>> {
+        let esc = self.escalate.as_ref()?;
+        esc.plan_in(messages, planner::GRAMMAR, PlanSlot::Main)
+    }
+
+    fn on_turn(&mut self, kind: &str, prompt: &str, answer: &str, latency_ms: u128) {
+        if let Some(log) = &mut self.recorded {
+            log.push(rl::PlannerTurnRecord {
+                kind: kind.to_string(),
+                prompt: prompt.to_string(),
+                answer: answer.to_string(),
+                latency_ms,
+            });
+        }
     }
 }
 
@@ -1992,14 +2059,45 @@ fn run_planner(
         tk.arm_hands_off();
     }
     ov.set_status(StatusMode::Acting, "Working");
+    let escalate_sess = match providers::resolve_escalation_backend(cfg) {
+        Ok(Some(resolved)) => match providers::open_http_session(&resolved, cfg.local_only) {
+            Ok(s) if s.plans() => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("[escalate] skipped: {e}");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("[escalate] blocked: {e}");
+            None
+        }
+    };
+    let short_prompt = cfg.short_prompt || session.uses_short_prompt();
+    let model_label = session.label().to_string();
+    let mut brain = SessionBrain {
+        primary: session,
+        escalate: escalate_sess,
+        short_prompt,
+        recorded: (cfg.record_rl && !cfg.dry_run).then(Vec::new),
+    };
     let mut first_ms = None;
-    let out = planner::run(task, &mut desk, &mut SessionBrain(session), &mut |line| {
+    let out = planner::run(task, &mut desk, &mut brain, &mut |line| {
         first_ms.get_or_insert(t0.elapsed().as_millis());
         ov.set_status(StatusMode::Acting, line);
         on_event(TaskEvent::Status(sentence(line)));
     });
     tk.set_armed(false);
     let ms = t0.elapsed().as_millis();
+    if let Some(turns) = brain.recorded.take() {
+        let (outcome_kind, ok) = match &out.end {
+            planner::End::Done => ("done", true),
+            planner::End::Cant(_) => ("cant", false),
+            planner::End::Stopped(_) => ("stopped", false),
+        };
+        rl::record_planner_episode(task, &model_label, &turns, &out.done, outcome_kind, ok, ms, false);
+    }
     eprintln!("[plan] {} steps, {} questions, first step {} ms, all {ms} ms", out.done.len(), out.turns, first_ms.unwrap_or(0));
     let said = out.done.iter().map(|d| sentence(d)).collect::<Vec<_>>().join(". ");
     match out.end {
@@ -2035,7 +2133,7 @@ fn run_in_window(cfg: &RunConfig, prompt: &str) -> Result<(), String> {
     let mut session = crate::providers::lazy::LazySession::new(cfg.clone());
     session.ensure()?;
     if !session.plans() {
-        return Err("--window needs a model that plans (Qwen3-VL-8B)".into());
+        return Err("--window needs a model that plans (e.g. Qwen4-35B-A3B, Qwen3.5, GUI-Owl-1.5-8B, Qwen3-VL-8B, or a cloud model)".into());
     }
     let takeover = TakeoverWatch::start()?;
     let ov = OverlayHandle::disabled();

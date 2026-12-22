@@ -16,9 +16,14 @@ USAGE:
 
 MODEL & NETWORK OPTIONS:
   --backend <kind>     auto | local | openai | openrouter | anthropic | gemini | custom
-  --model <name>       Model ID (e.g. Qwen3VL-8B-Instruct, GUI-Owl-1.5-4B-Instruct, Fara1.5-9B, MAI-UI-8B, Holo2-8B, gpt-5.4-mini, claude-sonnet-4-6)
+  --model <name>       Model ID (e.g. Qwen4-35B-A3B, Qwen3.5-35B-A3B, GUI-Owl-1.5-8B, Gemma-4-26B, Qwen3VL-8B-Instruct, claude-sonnet-4-6)
   --endpoint <url>     Custom OpenAI-compatible URL (e.g. http://127.0.0.1:8080)
   --api-key <key>      Override API key (prefer env vars: OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY)
+  --lora <path>        GGUF LoRA adapter to load on the local llama-server (auto-detected if named *clappy*lora*.gguf)
+  --short-prompt       Use compact planner prompt (auto-on for trained clappy LoRA/models)
+  --escalate-backend <kind>  Tier-2 backend for stuck/hard turns (local | openai | openrouter | anthropic | gemini | custom)
+  --escalate-model <name>    Model ID for Tier-2 escalation
+  --escalate-endpoint <url>  Endpoint URL for Tier-2 escalation (loopback-only when --local-only is set)
   --local-only         Hard firewall: refuse ALL non-loopback network traffic at the socket layer
 
 SPEED & VISION OPTIONS:
@@ -121,6 +126,21 @@ fn main() -> ExitCode {
             "--model" | "-m" => next(&mut i, a).map(|v| cfg.model = Some(v)),
             "--endpoint" | "-e" => next(&mut i, a).map(|v| cfg.endpoint = Some(v)),
             "--api-key" => next(&mut i, a).map(|v| cfg.api_key = Some(v)),
+            "--lora" => next(&mut i, a).map(|v| cfg.lora = Some(PathBuf::from(v))),
+            "--short-prompt" => {
+                cfg.short_prompt = true;
+                Ok(())
+            }
+            "--escalate-backend" => next(&mut i, a).and_then(|v| {
+                cfg.escalate_backend = Some(
+                    BackendKind::parse(&v)
+                        .ok_or_else(|| format!("unknown --escalate-backend {v:?}"))?,
+                );
+                Ok(())
+            }),
+            "--escalate-model" => next(&mut i, a).map(|v| cfg.escalate_model = Some(v)),
+            "--escalate-endpoint" => next(&mut i, a).map(|v| cfg.escalate_endpoint = Some(v)),
+            "--escalate-api-key" => next(&mut i, a).map(|v| cfg.escalate_api_key = Some(v)),
             "--local-only" => {
                 cfg.local_only = true;
                 Ok(())
@@ -286,7 +306,7 @@ fn main() -> ExitCode {
     } else if server_stop {
         engine::stop_local_server()
     } else if server_start {
-        engine::start_local_server_detached()
+        engine::start_local_server_detached(cfg.lora.as_deref())
     } else if let Some(dir) = read_hands {
         engine::run_read_hands(&cfg, &dir)
     } else if doctor {

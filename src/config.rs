@@ -1,5 +1,6 @@
 //! Core configuration, speed tiers, and model routing for Clippy Clappy.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Execution pacing tier.
@@ -110,6 +111,15 @@ pub struct RunConfig {
     pub speak_replies: bool,
     /// Record non-private verified trajectories for offline RL / fine-tuning under `%LOCALAPPDATA%\ClippyClappy\rl-trajectories`.
     pub record_rl: bool,
+    /// Optional explicit GGUF LoRA adapter passed to local `llama-server --lora`.
+    pub lora: Option<PathBuf>,
+    /// Use compact ~240-token planner prompt (for fine-tuned/LoRA or frontier models, cutting prefill latency).
+    pub short_prompt: bool,
+    /// Optional Tier-2 escalation backend for hard/stuck planner or vision turns (still respects `--local-only`).
+    pub escalate_backend: Option<BackendKind>,
+    pub escalate_model: Option<String>,
+    pub escalate_endpoint: Option<String>,
+    pub escalate_api_key: Option<String>,
     /// Extra process names to mask black as private.
     pub extra_private: Vec<String>,
     /// Maximum turns per task in fast-loop mode.
@@ -148,7 +158,22 @@ impl Default for RunConfig {
             use_playbooks: true,
             use_voice: false,
             speak_replies: false,
-            record_rl: false,
+            record_rl: std::env::var("CLIPPY_CLAPPY_RECORD_RL")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")),
+            lora: std::env::var_os("CLIPPY_CLAPPY_LORA").map(PathBuf::from),
+            short_prompt: false,
+            escalate_backend: std::env::var("CLIPPY_CLAPPY_ESCALATE_BACKEND")
+                .ok()
+                .and_then(|v| BackendKind::parse(&v)),
+            escalate_model: std::env::var("CLIPPY_CLAPPY_ESCALATE_MODEL")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+            escalate_endpoint: std::env::var("CLIPPY_CLAPPY_ESCALATE_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+            escalate_api_key: std::env::var("CLIPPY_CLAPPY_ESCALATE_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
             extra_private: Vec::new(),
             max_steps: 24,
             once: false,

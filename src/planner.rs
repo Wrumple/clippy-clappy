@@ -9,7 +9,7 @@
 
 use crate::controls::{self, Control, Kind, Read, Snapshot, normalize_name};
 use crate::ground;
-use crate::providers::VisionModelSession;
+use crate::providers::{PlanSlot, VisionModelSession};
 use crate::takeover::TakeoverHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,13 @@ fn debug() -> bool {
 
 /// The instructions and the worked examples: read by the benchmark (`tests/bench`) too.
 const PROMPT: &str = include_str!("planner.txt");
+
+/// Compact ~200-token system prompt for fine-tuned Clippy Clappy LoRAs or `--short-prompt`,
+/// skipping the ~2,500-token few-shot preamble for ~8x faster cold prefill.
+const PROMPT_COMPACT: &str = "\
+You work Windows apps from their listed controls. Write \"need: <what is left>\" on line 1, then steps one per line:\n\
+press \"Name\" | open \"Name\" | turn on \"Name\" | turn off \"Name\" | set \"Name\" to Value | type in \"Name\": text | clear \"Name\" | enter in \"Name\" | note: words | go to \"Window\" | done | cant\n\
+Rules: batch every step sure on this page; stop after opening an unseen page; use exact listed names; look behind tabs/menus/Account/Orders/Settings when missing; never invent names, emails, addresses or numbers; press Send/Order/Buy/Delete only when asked; note cross-window facts before leaving; end with done when finished.";
 
 /// What an answer may look like. Any name is allowed: held to the names in the list, a model
 /// that wants "Undo" before its menu is open presses whatever else is there.
@@ -69,13 +76,22 @@ const DO_OR_TALK: &[(&str, &str)] = &[
 pub fn wants_doing(text: &str, session: &dyn VisionModelSession) -> bool {
     let mut messages = DO_OR_TALK.to_vec();
     messages.push(("user", text));
-    let said = session.plan(&messages, r#"root ::= "do" | "talk""#);
+    let said = session.plan_in(&messages, r#"root ::= "do" | "talk""#, PlanSlot::Check);
     matches!(said, Some(Ok(a)) if a.trim() == "do")
 }
 
 /// (role, text) messages that come before every question.
 pub fn preamble() -> Vec<(&'static str, &'static str)> {
-    examples(PROMPT)
+    preamble_for(false)
+}
+
+/// Full few-shot preamble for base models, or compact single-system prompt for fine-tuned models.
+pub fn preamble_for(short: bool) -> Vec<(&'static str, &'static str)> {
+    if short {
+        vec![("system", PROMPT_COMPACT)]
+    } else {
+        examples(PROMPT)
+    }
 }
 
 fn examples(text: &'static str) -> Vec<(&'static str, &'static str)> {
@@ -504,7 +520,7 @@ pub trait Desk {
     }
     /// Called between two looks while waiting for the window to change.
     fn pause(&mut self) {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -523,6 +539,16 @@ pub trait Brain {
     fn says_yes(&mut self, _messages: &[(&str, &str)]) -> Option<bool> {
         None
     }
+    /// Whether this brain was fine-tuned on the DSL and should use the compact system prompt.
+    fn short_prompt(&self) -> bool {
+        false
+    }
+    /// Optional Tier-2 escalation brain invoked only when the primary model loops or gives up.
+    fn escalate(&mut self, _messages: &[(&str, &str)]) -> Option<Result<String, String>> {
+        None
+    }
+    /// Optional trajectory hook called after each model turn (`plan` / `split` / `escalate`) for RL logging.
+    fn on_turn(&mut self, _kind: &str, _prompt: &str, _answer: &str, _latency_ms: u128) {}
 }
 
 /// Is a task whose steps are listed finished? Asked before anything more is looked for: a page
@@ -1033,7 +1059,9 @@ fn parts_of(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain) -> Option<Ve
     let title = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
     let titles: Vec<String> = windows.iter().map(|(t, _)| format!("\"{}\"", title(t))).collect();
     let grammar = format!("root ::= part (\"\\n\" part)*\npart ::= \"in \\\"\" ({}) \"\\\": \" [^\\n]+", titles.join(" | "));
+    let t_split = Instant::now();
     let said = brain.split(&messages, &grammar)?;
+    brain.on_turn("split", &q, &said, t_split.elapsed().as_millis());
     let mut parts: Vec<(String, String)> = Vec::new();
     for line in said.lines() {
         let Some((window, part)) = line.strip_prefix("in \"").and_then(|l| l.split_once("\": ")) else { continue };
@@ -1067,8 +1095,9 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
     let mut done: Vec<String> = Vec::new();
     let mut acted = 0usize;
     let mut asked: Vec<(String, Vec<Step>)> = Vec::new();
-    let head = preamble();
+    let head = preamble_for(brain.short_prompt());
     let mut turns = 0;
+    let mut escalated_once = false;
     // Told in each window, and with how many steps done, to look behind a page or menu before giving up.
     let mut pushed_on: Vec<(String, usize)> = Vec::new();
     // Windows gone to.
@@ -1129,12 +1158,33 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
         let t = Instant::now();
         let answer = match brain.answer(&messages) {
             Ok(a) => {
-                note!("[plan] {} controls, thought {} ms: {}", view.rows.len(), t.elapsed().as_millis(), a.replace('\n', " / "));
+                let ms = t.elapsed().as_millis();
+                note!("[plan] {} controls, thought {} ms: {}", view.rows.len(), ms, a.replace('\n', " / "));
+                brain.on_turn("plan", &q, &a, ms);
                 a
             }
             Err(why) => end!(End::Stopped(why)),
         };
-        let (need, mut steps, verdict) = parse(&answer);
+        let (mut need, mut steps, mut verdict) = parse(&answer);
+        // Tier-2 escalation: if the fast local model loops or gives up after already looking
+        // further, ask the stronger escalation model once before ending the task.
+        let stuck_loop = !steps.is_empty() && asked.contains(&(view.text(), steps.clone()));
+        let stuck_cant = steps.is_empty()
+            && verdict == Verdict::Cant
+            && !may_push(&pushed_on, &view.title, acted);
+        if (stuck_loop || stuck_cant) && !escalated_once {
+            let te = Instant::now();
+            if let Some(Ok(better)) = brain.escalate(&messages) {
+                escalated_once = true;
+                let ems = te.elapsed().as_millis();
+                note!("[plan] escalated ({ems} ms): {}", better.replace('\n', " / "));
+                brain.on_turn("escalate", &q, &better, ems);
+                let parsed = parse(&better);
+                need = parsed.0;
+                steps = parsed.1;
+                verdict = parsed.2;
+            }
+        }
         // "cant", with the very thing the task names in sight: it is opened to see.
         if steps.is_empty() && verdict == Verdict::Cant && !opened_named && let Some(name) = named_in_task(&task, &view, &visited) {
             opened_named = true;
@@ -1500,8 +1550,8 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
         }
         // A page is drawn in pieces: read until it says the same twice.
         if stale && view != before {
-            // a browser tells of a new page in several goes, a tenth of a second apart
-            let still = Duration::from_millis(if opened { 120 } else { 30 });
+            // a browser tells of a new page in several goes
+            let still = Duration::from_millis(if opened { 70 } else { 20 });
             let end = Instant::now() + Duration::from_millis(900);
             let mut since = Instant::now();
             while since.elapsed() < still && Instant::now() < end {
@@ -2721,5 +2771,38 @@ mod tests {
             let (_, steps, end) = parse(c[1].1);
             assert!(!steps.is_empty() || end != Verdict::More, "{}", c[1].1);
         }
+    }
+
+    #[test]
+    fn escalation_rescues_stuck_loop_and_short_prompt_is_compact() {
+        assert_eq!(preamble_for(true).len(), 1);
+        assert!(
+            preamble_for(true)[0].1.len() * 4
+                < preamble_for(false).iter().map(|(_, t)| t.len()).sum::<usize>()
+        );
+
+        struct StuckBrain {
+            escalated: bool,
+            recorded: usize,
+        }
+        impl Brain for StuckBrain {
+            fn answer(&mut self, _: &[(&str, &str)]) -> Result<String, String> {
+                Ok("need: orders\npress \"Wrong\"".into())
+            }
+            fn escalate(&mut self, _: &[(&str, &str)]) -> Option<Result<String, String>> {
+                self.escalated = true;
+                Some(Ok("need: save\npress \"Save\"\ndone".into()))
+            }
+            fn on_turn(&mut self, _: &str, _: &str, _: &str, _: u128) {
+                self.recorded += 1;
+            }
+        }
+        let mut d = Fake::new(vec![("App", vec![row(Kind::Button, "Wrong"), row(Kind::Button, "Save")])]);
+        let mut b = StuckBrain { escalated: false, recorded: 0 };
+        let out = run("save it", &mut d, &mut b, &mut |_| {});
+        assert_eq!(out.end, End::Done);
+        assert!(b.escalated);
+        assert!(b.recorded >= 2);
+        assert_eq!(d.log.last().map(String::as_str), Some("Press Save"));
     }
 }

@@ -9,7 +9,8 @@
 #[cfg(test)]
 use crate::actions::Action;
 use crate::providers::{
-    ModelTurn, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
+    ModelTurn, PlanSlot, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
+    clean_planner_reply, probe_local_slot_count,
 };
 use crate::tools::ToolCall;
 use crate::transport::HttpClient;
@@ -71,21 +72,85 @@ pub fn parse_uia_pick(raw: &str, len: usize) -> UiaPick {
     UiaPick::NeedVision
 }
 
-/// Qwen3-VL, the family GUI-Owl-1.5 was trained from: it takes the same instructions and points
-/// in the same 0 to 1000.
+/// Qwen3-VL, Qwen3.5, Qwen3.8, and Qwen4 vision-language models share the 0..1000 coordinate
+/// space and `<tool_call>` action format GUI-Owl-1.5 was trained on.
 pub fn is_qwen3_vl(model: &str) -> bool {
     let m = model.to_ascii_lowercase().replace(['-', '_', '.', ' '], "");
     m.contains("qwen3vl")
+        || m.contains("qwen35")
+        || m.contains("qwen38")
+        || m.contains("qwen4")
 }
 
 /// Models that get GUI-Owl's own instructions.
 pub fn speaks_owl(model: &str) -> bool {
-    is_gui_owl_model(model) || is_qwen3_vl(model)
+    is_gui_owl_model(model) || is_qwen3_vl(model) || model.to_ascii_lowercase().contains("clappy")
 }
 
 pub fn is_gui_owl_model(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     m.contains("gui-owl") || m.contains("gui_owl") || m.contains("guiowl")
+}
+
+/// Models strong enough to plan multi-step tasks over a window's controls ([`crate::planner`]).
+/// Excludes tiny 2B/4B grounding-only checkpoints unless fine-tuned for Clippy Clappy.
+pub fn supports_planner(model: &str) -> bool {
+    let low = model.to_ascii_lowercase();
+    let plain = low.replace(['-', '_', '.', ' '], "");
+    if low.contains("clappy") {
+        return true;
+    }
+    let tiny = plain.contains("2b")
+        || plain.contains("3b")
+        || plain.contains("4b")
+        || plain.contains("e2b")
+        || plain.contains("e4b");
+    if is_gui_owl_model(&low) {
+        return !tiny;
+    }
+    if plain.contains("qwen4")
+        || plain.contains("qwen35")
+        || plain.contains("qwen38")
+        || plain.contains("gemma4")
+        || low.contains("muse-glimmer")
+        || low.contains("dust-research")
+        || low.contains("inkling")
+        || low.contains("deepseek")
+        || low.contains("kimi")
+        || low.contains("minimax")
+        || low.contains("claude")
+        || low.contains("gpt-")
+        || low.contains("gemini")
+    {
+        return !tiny || plain.contains("a3b") || plain.contains("a4b");
+    }
+    if plain.contains("qwen3vl") {
+        return !tiny;
+    }
+    if low.contains("ui-tars") || low.contains("fara") || low.contains("mai-ui") || low.contains("holo2") {
+        return !tiny;
+    }
+    false
+}
+
+/// Models with native reasoning/thinking tags where thinking must be suppressed for sub-second
+/// desktop actions.
+pub fn is_thinking_family(model: &str) -> bool {
+    let low = model.to_ascii_lowercase();
+    let plain = low.replace(['-', '_', '.', ' '], "");
+    plain.contains("qwen4")
+        || plain.contains("qwen35")
+        || plain.contains("qwen38")
+        || plain.contains("gemma4")
+        || low.contains("thinking")
+        || low.contains("deepseek")
+        || low.contains("nemotron")
+        || low.contains("dust")
+}
+
+fn is_multi_step_instruction(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains(" and ") || low.contains(" then ") || low.contains(", ")
 }
 
 /// Normalize X11 / macOS / GUI-Owl key names to Clippy Clappy's Win32 key combo vocabulary.
@@ -432,6 +497,8 @@ pub struct GuiOwlSession {
     pending_feedback: Vec<String>,
     /// Use assistant prefill on local llama-server to cut output tokens by ~55% (auto-disables on 400).
     use_prefill: bool,
+    /// Number of slots exposed by local `llama-server /slots` (0 if unsupported/remote).
+    slot_count: std::sync::OnceLock<u32>,
 }
 
 impl GuiOwlSession {
@@ -445,7 +512,17 @@ impl GuiOwlSession {
             chat_history: Vec::new(),
             pending_feedback: Vec::new(),
             use_prefill,
+            slot_count: std::sync::OnceLock::new(),
         }
+    }
+
+    fn slot_count(&self) -> u32 {
+        if !self.resolved.is_local {
+            return 0;
+        }
+        *self
+            .slot_count
+            .get_or_init(|| probe_local_slot_count(&self.resolved.endpoint, true))
     }
 
     fn auth_headers(&self) -> Vec<(&'static str, String)> {
@@ -456,28 +533,56 @@ impl GuiOwlSession {
         headers
     }
 
-    /// Pre-warm `llama-server`'s dual KV slots: Slot 0 (visual GUI-Owl) and Slot 1 (text-only UIA router).
+    /// Pre-warm `llama-server`'s dedicated KV slots: Slot 0 (visual GUI-Owl), Slot 1 (main
+    /// UIA planner preamble when supported), and Slot 3 (short checks / UIA router).
     pub fn warmup(&self) {
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        for sys in [GUI_OWL_SYSTEM_PROMPT, UIA_ROUTER_SYSTEM_PROMPT] {
-            let body = json!({
+        let slots = self.slot_count();
+        let send = |messages: Vec<Value>, slot: Option<u32>| {
+            let mut body = json!({
                 "model": self.resolved.model,
-                "messages": [
-                    {"role": "system", "content": sys},
-                    {"role": "user", "content": "ok"}
-                ],
+                "messages": messages,
                 "temperature": 0.0,
                 "max_tokens": 1,
                 "cache_prompt": true,
             });
+            if let Some(id) = slot {
+                body["id_slot"] = json!(id);
+            }
+            if is_thinking_family(&self.resolved.model) {
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                body["reasoning_budget"] = json!(0);
+            }
             let _ = self.client.post_json(
                 &self.resolved.endpoint,
                 &hdr_refs,
                 &body.to_string(),
                 Duration::from_secs(20),
             );
+        };
+        send(
+            vec![
+                json!({"role": "system", "content": GUI_OWL_SYSTEM_PROMPT}),
+                json!({"role": "user", "content": "ok"}),
+            ],
+            (slots > 1).then_some(0),
+        );
+        if self.plans() {
+            let mut msgs: Vec<Value> = crate::planner::preamble_for(self.uses_short_prompt())
+                .into_iter()
+                .map(|(r, t)| json!({"role": r, "content": t}))
+                .collect();
+            msgs.push(json!({"role": "user", "content": "ok"}));
+            send(msgs, PlanSlot::Main.clamp(slots));
         }
+        send(
+            vec![
+                json!({"role": "system", "content": UIA_ROUTER_SYSTEM_PROMPT}),
+                json!({"role": "user", "content": "ok"}),
+            ],
+            PlanSlot::Check.clamp(slots),
+        );
     }
 
     /// Single-pass text-only UIA element router (~250-400 ms on Radeon 880M, zero vision tokens).
@@ -498,7 +603,7 @@ impl GuiOwlSession {
             let short_name: String = el.name.chars().take(36).collect();
             user.push_str(&format!("\n{}: {} [{}]", idx + 1, short_name, el.kind));
         }
-        let body = json!({
+        let mut body = json!({
             "model": self.resolved.model,
             "messages": [
                 {"role": "system", "content": UIA_ROUTER_SYSTEM_PROMPT},
@@ -508,6 +613,13 @@ impl GuiOwlSession {
             "max_tokens": 16,
             "cache_prompt": true,
         });
+        if let Some(id) = PlanSlot::Check.clamp(self.slot_count()) {
+            body["id_slot"] = json!(id);
+        }
+        if is_thinking_family(&self.resolved.model) {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            body["reasoning_budget"] = json!(0);
+        }
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let t0 = Instant::now();
@@ -537,7 +649,7 @@ impl GuiOwlSession {
         action_hint: &str,
     ) -> Option<(i32, i32, u128)> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(crop_jpeg);
-        let body = json!({
+        let mut body = json!({
             "model": self.resolved.model,
             "messages": [
                 {"role": "system", "content": GUI_OWL_SYSTEM_PROMPT},
@@ -550,7 +662,12 @@ impl GuiOwlSession {
             "max_tokens": 64,
             "stop": ["</tool_call>"],
             "cache_prompt": true,
+            "id_slot": 0,
         });
+        if is_thinking_family(&self.resolved.model) {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            body["reasoning_budget"] = json!(0);
+        }
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let t0 = Instant::now();
@@ -599,14 +716,23 @@ impl GuiOwlSession {
 
     /// Constant-latency single-frame KV-cached message builder:
     /// Keeps the 150-token system prompt permanently pinned in Slot 0 (`cache_n = 150`) and sends
-    /// ONLY the current screenshot + compact 1-line history so Step 5 is as fast as Step 1 (~2 s).
-    fn build_messages(&self, cur_b64: &str, grounding_hint: Option<&str>, prefill: bool) -> Vec<Value> {
+    /// ONLY the current screenshot + compact 1-line history so Step 5 is as fast as Step 1.
+    fn build_messages(
+        &self,
+        cur_b64: &str,
+        grounding_hint: Option<&str>,
+        prefill: bool,
+        allow_burst: bool,
+    ) -> Vec<Value> {
         let mut messages = vec![json!({
             "role": "system",
             "content": GUI_OWL_SYSTEM_PROMPT,
         })];
 
         let mut tail = format!("Instruction: {}", self.instruction);
+        if allow_burst {
+            tail.push_str("\nYou may output 1-4 consecutive <tool_call> blocks in one turn when confident.");
+        }
         if !self.history.is_empty() {
             let recent: Vec<String> = self
                 .history
@@ -679,23 +805,37 @@ impl VisionModelSession for GuiOwlSession {
             return Err("GUI-Owl requires a screen frame for every visual turn".into());
         };
         let cur_b64 = base64::engine::general_purpose::STANDARD.encode(&f.jpeg);
-        // Only attach UIA/OCR list when recovering from a stuck/no-op step so normal turns stay ultra-short & fast!
-        let extra_hint = if !self.pending_feedback.is_empty() {
+        // Attach UIA/OCR list when recovering OR when the engine explicitly provided a SoM/hybrid map.
+        let extra_hint = if !self.pending_feedback.is_empty() || f.grounding_text.is_some() {
             f.grounding_text.as_deref()
         } else {
             None
         };
-        let mut tried_prefill = self.use_prefill;
-        let first_body = json!({
-            "model": self.resolved.model,
-            "messages": self.build_messages(&cur_b64, extra_hint, tried_prefill),
-            "temperature": 0.0,
-            "max_tokens": if tried_prefill { 48 } else { 72 },
-            "stop": ["</tool_call>"],
-            "stream": true,
-            "cache_prompt": true,
-        })
-        .to_string();
+        // Stronger models (>=8B / MoE) can batch up to 4 actions in one visual turn on multi-step
+        // instructions instead of burning one full frame round-trip per click.
+        let allow_burst = supports_planner(&self.resolved.model)
+            && is_multi_step_instruction(&self.instruction);
+        let mut tried_prefill = self.use_prefill && !allow_burst;
+        let build_req = |sess: &GuiOwlSession, prefill: bool| {
+            let mut v = json!({
+                "model": sess.resolved.model,
+                "messages": sess.build_messages(&cur_b64, extra_hint, prefill, allow_burst),
+                "temperature": 0.0,
+                "max_tokens": if allow_burst { 180 } else if prefill { 48 } else { 72 },
+                "stream": true,
+                "cache_prompt": true,
+                "id_slot": 0,
+            });
+            if !allow_burst {
+                v["stop"] = json!(["</tool_call>"]);
+            }
+            if is_thinking_family(&sess.resolved.model) {
+                v["chat_template_kwargs"] = json!({"enable_thinking": false});
+                v["reasoning_budget"] = json!(0);
+            }
+            v.to_string()
+        };
+        let first_body = build_req(self, tried_prefill);
 
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -731,16 +871,7 @@ impl VisionModelSession for GuiOwlSession {
             self.use_prefill = false;
             tried_prefill = false;
             text.clear();
-            let retry_body = json!({
-                "model": self.resolved.model,
-                "messages": self.build_messages(&cur_b64, extra_hint, false),
-                "temperature": 0.0,
-                "max_tokens": 72,
-                "stop": ["</tool_call>"],
-                "stream": true,
-                "cache_prompt": true,
-            })
-            .to_string();
+            let retry_body = build_req(self, false);
             let mut on_data = |payload: &str| {
                 if let Ok(v) = serde_json::from_str::<Value>(payload)
                     && let Some(s) = v["choices"][0]["delta"]["content"].as_str()
@@ -998,29 +1129,52 @@ impl VisionModelSession for GuiOwlSession {
     }
 
     fn plans(&self) -> bool {
-        // A server that holds an answer to a grammar, and a model that follows several steps:
-        // GUI-Owl-1.5-4B got 32 of 60 practice tasks right this way, Qwen3-VL-8B 52.
-        self.resolved.is_local && is_qwen3_vl(&self.resolved.model)
+        supports_planner(&self.resolved.model)
+    }
+
+    fn uses_short_prompt(&self) -> bool {
+        self.resolved.model.to_ascii_lowercase().contains("clappy")
     }
 
     fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {
+        self.plan_in(messages, grammar, PlanSlot::Main)
+    }
+
+    fn plan_in(
+        &self,
+        messages: &[(&str, &str)],
+        grammar: &str,
+        slot: PlanSlot,
+    ) -> Option<Result<String, String>> {
         if !self.plans() {
             return None;
         }
         let messages: Vec<Value> =
             messages.iter().map(|(role, text)| json!({"role": role, "content": text})).collect();
-        let body = json!({
+        let max_tokens = match slot {
+            PlanSlot::Check => 8,
+            PlanSlot::Split => 160,
+            PlanSlot::Main => 220,
+        };
+        let mut body = json!({
             "model": self.resolved.model,
             "messages": messages,
             "temperature": 0.0,
-            "max_tokens": 220,
-            "grammar": grammar,
-            "cache_prompt": true,
-            // the pictures have the other place: neither pushes the other's instructions out
-            "id_slot": 1,
+            "max_tokens": max_tokens,
             "stream": false,
         });
-        Some(self.short_answer(&body).map(|(text, _)| text))
+        if self.resolved.is_local {
+            body["grammar"] = json!(grammar);
+            body["cache_prompt"] = json!(true);
+            if let Some(id) = slot.clamp(self.slot_count()) {
+                body["id_slot"] = json!(id);
+            }
+            if is_thinking_family(&self.resolved.model) {
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                body["reasoning_budget"] = json!(0);
+            }
+        }
+        Some(self.short_answer(&body).map(|(text, _)| clean_planner_reply(&text)))
     }
 
     fn yes(&self, jpeg: &[u8], question: &str) -> Option<f32> {
@@ -1243,11 +1397,17 @@ mod tests {
         sess.push_feedback("Prior successful steps: 1. Click Settings");
         sess.reset_task();
         sess.instruction = "Open Bluetooth".into();
-        let msgs = sess.build_messages("AAAA", None, true);
+        let msgs = sess.build_messages("AAAA", None, true, false);
         let serialized = serde_json::to_string(&msgs).unwrap();
         assert!(serialized.contains("Prior successful steps: 1. Click Settings"));
         assert_eq!(msgs.last().unwrap()["content"].as_str(), Some(OWL_PREFILL_PREFIX));
         assert!(sess.requires_frame());
+        assert!(!supports_planner("GUI-Owl-1.5-4B-Instruct"));
+        assert!(supports_planner("GUI-Owl-1.5-8B-Instruct"));
+        assert!(supports_planner("Qwen4-35B-A3B-UD-IQ4_XS"));
+        assert!(supports_planner("Qwen3.5-35B-A3B-IQ4_XS"));
+        assert!(supports_planner("Gemma-4-26B-A4B-Q4_K_M"));
+        assert!(supports_planner("clappy-4b-lora"));
     }
 
     #[test]

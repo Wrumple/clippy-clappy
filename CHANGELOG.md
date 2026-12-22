@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.20.0
+
+Smarter models unlocked, faster local server defaults, Tier-2 escalation, and a verifiable SFT + GRPO RL training pipeline.
+
+- **Any strong model can plan now.** Multi-step UIA planning (`src/planner.rs`) is unlocked for
+  sparse MoE and modern VLMs (**Qwen4-35B-A3B**, **Qwen3.5-35B-A3B/27B/9B**, **Gemma 4 26B/31B/12B**,
+  **GUI-Owl-1.5-8B/32B**, **Muse-Glimmer-1.5**, and custom fine-tuned `clappy-*` checkpoints) as
+  well as every cloud backend (OpenAI, OpenRouter, Anthropic with ephemeral prompt caching, and
+  Gemini with `thinkingBudget: 0`).
+- **Faster local `llama-server` with zero KV-slot thrashing.** Probes server capabilities once at
+  boot (`ServerCaps`) and enables 4 dedicated KV slots with `--kv-unified` (vision, planner,
+  splitter, yes/no checks, clamped safely on external 1–3 slot servers), `--cache-reuse 256`,
+  `--reasoning-budget 0`, `-lm none`, discrete-GPU Vulkan throughput env flags, automatic
+  in-model MTP / `dflash` speculative decoding, `--moe-cache-fit` on tight VRAM, and `--server-start`
+  slot pre-warming.
+- **LoRA adapters & compact prompt mode.** `--lora <path>` (or auto-matched `*clappy*lora*.gguf`)
+  loads a trained GGUF LoRA on `llama-server` and switches the planner to `--short-prompt`
+  (~200 tokens instead of ~2,500).
+- **Tier-2 escalation & multi-action vision bursts.** `--escalate-backend` / `--escalate-model` /
+  `--escalate-endpoint` (still blocked off-loopback under `--local-only`) steps in only when the
+  primary model loops or gives up. Capable vision models can batch up to 4 `<tool_call>` actions in
+  one turn on multi-step visual tasks, and planner fallbacks start Turn 1 with Set-of-Mark badges.
+- **Full RL logging + `train/` SFT & GRPO pipeline.** `--record-rl` (or `CLIPPY_CLAPPY_RECORD_RL=1`)
+  now records complete non-private planner + splitter episodes to `planner_episodes.jsonl`. Added
+  `train/` (`synth_env.py`, `collect_data.py`, `train_sft.py`, `train_grpo.py`, `export_lora.py`,
+  `train/README.md`) for verifiable synthetic + real-log + teacher-RFT dataset generation, QLoRA
+  SFT, online verifiable GRPO RL, and GGUF LoRA export.
+- **Measured:** 152 unit tests pass in 0.21 s (`cargo clippy --all-targets -- -D warnings` clean).
+  On 32 held-out `synth_env.py` tasks against `Qwen3VL-8B-Instruct-Q4_K_M` (RX 7900 XT), full prompt
+  scored 18/32 (56.2%, median 754 ms, p90 1,620 ms) and untuned `--short-prompt` scored 10/32
+  (31.2%, median 675 ms, p90 1,272 ms). Five live Edge shop tasks passed in 1.3–2.9 s and recorded
+  16 verified real turns into `planner_episodes.jsonl` -> `train/data/real_sft.jsonl`.
+
 ## 0.19.1
 
 Tasks over two windows: 39 of 42 right (34 before), in half the time.

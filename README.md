@@ -104,14 +104,19 @@ aloud. `--dry-run` shows what it would do and sends no clicks or keys.
 
 ## The local model
 
-It runs on llama.cpp and ships and downloads no model. Two are known to work well:
+It runs on llama.cpp and ships and downloads no model. Multi-step planning works with any local
+model 8B or larger (plus every cloud backend), ranked automatically when more than one is on disk:
 
-- **Qwen3-VL-8B-Instruct** does everything here, tasks of several steps included. It needs 8 GB
-  of free card memory.
+- **Sparse MoE VLMs** (**Qwen4-35B-A3B**, **Qwen3.5-35B-A3B**, **Gemma 4 26B-A4B**) give the best
+  local accuracy and fast 3B-4B active-parameter decode on 20-24 GB cards (with automatic
+  in-model MTP / `dflash` speculative decoding and `--moe-cache-fit` when supported by your
+  `llama-server` build).
+- **Qwen3-VL-8B-Instruct**, **GUI-Owl-1.5-8B-Instruct**, or **Qwen3.5-9B** fit in 8 GB of free card
+  memory and do everything here, multi-step tasks included.
 - **GUI-Owl-1.5-4B-Instruct**, trained to operate a screen, sees and points but does not plan. It
-  needs 4.2 GB, and is used when the 8B has no room.
+  needs 4.2 GB, and is used when a larger model has no room.
 
-With both in place the one that fits is picked at each start. You put these in
+With more than one in place the best one that fits is picked at each start. You put these in
 `%LOCALAPPDATA%\ClippyClappy`:
 
 | What | Where | Size | From |
@@ -133,14 +138,18 @@ clippy-clappy --doctor
 ```
 
 Model files another program already keeps need no second copy: put their paths in
-`models\elsewhere.txt`, one a line.
+`models\elsewhere.txt`, one a line. A trained Clippy Clappy LoRA adapter (`*clappy*lora*.gguf` in
+`models\`, or passed with `--lora <path>`) is loaded automatically and switches the planner to its
+compact system prompt (`--short-prompt`). See [train/README.md](train/README.md) for the verifiable
+SFT + GRPO RL training pipeline.
 
-The models and llama.cpp have their own licenses; read them on their pages. Other GGUF vision
-models in `models\` work too (after these two it prefers Fara 1.5, MAI-UI and Holo2, in that
-order), without the planning.
+The models and llama.cpp have their own licenses; read them on their pages. Planner models use 4
+dedicated KV slots (vision, planner, splitter, checks) with `--kv-unified`, `--cache-reuse 256`,
+`--reasoning-budget 0`, and Vulkan throughput env flags when supported by your `llama-server`.
 
 The server is started hidden when a task first needs it, with the whole model on the graphics
-card. Until then the program is ready at once and the model uses no memory. `--server-start` starts it ahead of time and leaves it running.
+card. Until then the program is ready at once and the model uses no memory. `--server-start` starts
+it ahead of time, pre-warms its KV slots, and leaves it running.
 
 It goes on one card or the CPU, never split and never spilled into shared memory: the card the
 screen is on when the model fits in the memory no program is using (its files plus 1 GiB, 2 GiB
@@ -159,11 +168,14 @@ clippy-clappy --backend anthropic --model claude-sonnet-4-6
 
 # any OpenAI-compatible server
 clippy-clappy --backend custom --endpoint http://127.0.0.1:8080 --model my-model
+
+# fast local model with Tier-2 escalation only on stuck/hard turns
+clippy-clappy --escalate-backend anthropic --escalate-model claude-sonnet-4-6
 ```
 
 `--backend` takes `auto`, `local`, `openai`, `openrouter`, `anthropic`, `gemini` or `custom`.
-With a cloud model, pictures of your screen go to that provider. `--local-only` refuses every
-cloud backend.
+Every cloud backend also runs the fast UIA planner. With a cloud model, pictures of your screen go
+to that provider. `--local-only` refuses every cloud backend (including `--escalate-*`).
 
 </details>
 
