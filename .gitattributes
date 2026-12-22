@@ -3,3 +3,4 @@
 *.jpg binary
 *.gif binary
 *.ps1 text eol=crlf
+src/planner.txt text eol=lf

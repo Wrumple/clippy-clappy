@@ -24,6 +24,7 @@ hand, on a PC you are not typing on. The README lists them.
 |---|---|
 | `src/main.rs` | The command line |
 | `src/engine.rs` | A task from sentence to done: reflexes first, then the model loop |
+| `src/planner.rs`, `src/planner.txt` | A task worked out over the window's controls: the loop, its rules, what the model is told |
 | `src/reflex.rs`, `src/apps.rs`, `src/wincmd.rs`, `src/controls.rs`, `src/files.rs` | What is settled with no model: open, window controls by name, file search |
 | `src/camera.rs` | The camera view and its games |
 | `src/providers` | One module per kind of model server |

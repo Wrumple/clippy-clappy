@@ -1,0 +1,47 @@
+<!doctype html><meta charset=utf-8><title>Harbor Shop</title>
+<style>body{font:15px Segoe UI;margin:0}nav{background:#234;padding:10px}nav a{color:#fff;margin-right:14px}main{padding:20px}label{display:block;margin:8px 0}.i{border:1px solid #ccc;padding:10px;margin:8px;display:inline-block;width:220px}</style>
+<nav><a href="#shop">Shop</a><a href="#cart">Cart</a><a href="#orders">Orders</a><a href="#account">Account</a><a href="#help">Help</a><input type=search aria-label="Search products" id=q></nav><main id=m></main>
+<script>
+const P = [['Wireless mouse', 24, ['Black', 'White', 'Blue']], ['Desk lamp', 31], ['USB-C cable, 2 m', 9], ['Notebook, dotted', 7], ['Water bottle', 18, ['Green', 'Steel']], ['Backpack', 64, ['Grey', 'Navy']], ['Headphones', 89], ['Phone stand', 15], ['Keyboard', 72], ['Webcam', 48]];
+const START = {cart: [], offers: true, dark: false, name: '', street: '', city: '', country: 'United States', ship: 'Standard', gift: false, note: '', placed: false, contact: null, cancelled: [], promo: '', q: ''};
+let S = structuredClone(START);
+const m = document.getElementById('m'), q = document.getElementById('q');
+let sent = 0;
+const save = () => fetch('/state', {method: 'POST', body: JSON.stringify({...S, seq: ++sent})});
+const F = (k, l, t = 'text') => `<label>${l} <input type=${t} data-k=${k} ${t == 'checkbox' ? (S[k] ? 'checked' : '') : `value="${S[k]}"`}></label>`;
+function draw() {
+  const h = (location.hash || '#shop').slice(1); let o = '';
+  if (h == 'shop') {
+    const L = P.filter(p => p[0].toLowerCase().includes(S.q.toLowerCase()));
+    o = '<h1>Products</h1>' + L.map(p => `<div class=i><a href="#p${P.indexOf(p)}">${p[0]}</a><br>$${p[1]}</div>`).join('');
+  } else if (/^p\d/.test(h)) {
+    const i = +h.slice(1), p = P[i];
+    o = `<h1>${p[0]}</h1><p>$${p[1]}</p>` + (p[2] ? `<label>Color <select id=c>${p[2].map(c => `<option>${c}`).join('')}</select></label>` : '') + `<label>Quantity <input id=n type=number value=1></label><button data-add=${i}>Add to cart</button> <a href="#shop">Back to products</a>`;
+  } else if (h == 'cart') o = '<h1>Cart</h1>' + S.cart.map(c => `<p>${c.n} x ${c.p}${c.c ? ', ' + c.c : ''}</p>`).join('') + F('promo', 'Promo code') + '<button data-go=checkout>Check out</button>';
+  else if (h == 'checkout') o = '<h1>Delivery</h1>' + F('name', 'Full name') + F('street', 'Street') + F('city', 'City') + `<label>Country <select data-k=country>${['United States', 'Canada', 'Norway', 'Japan'].map(c => `<option ${c == S.country ? 'selected' : ''}>${c}`).join('')}</select></label><fieldset><legend>Shipping</legend>${['Standard', 'Express', 'Overnight'].map(x => `<label><input type=radio name=ship data-r="${x}" ${S.ship == x ? 'checked' : ''}>${x}</label>`).join('')}</fieldset>` + F('gift', 'Gift wrap', 'checkbox') + `<label>Note to seller <textarea data-k=note rows=5 cols=50>${S.note}</textarea></label><button data-place=1>Place order</button>`;
+  else if (h == 'orders') o = '<h1>Orders</h1>' + [['1041', 'Backpack'], ['1038', 'Webcam'], ['1022', 'Keyboard']].map(r => `<p>Order ${r[0]}: ${r[1]} ${S.cancelled.includes(r[0]) ? '(cancelled)' : `<button data-cx=${r[0]} aria-label="Cancel order ${r[0]}, ${r[1]}">Cancel</button>`}</p>`).join('');
+  else if (h == 'account') o = '<h1>Account</h1>' + F('offers', 'Email me offers', 'checkbox') + F('dark', 'Dark theme', 'checkbox') + '<a href="#contact">Contact us</a>';
+  else if (h == 'contact') o = '<h1>Contact</h1><label>Your email <input id=ce></label><label>Message <textarea id=cm rows=5 cols=50></textarea></label><button data-send=1>Send</button>';
+  else if (h == 'help') o = '<h1>Help</h1><a href="#contact">Contact us</a> <a href="#returns">Returns</a>';
+  else o = '<h1>Returns</h1><p>30 days.</p>';
+  m.innerHTML = o;
+}
+addEventListener('hashchange', draw);
+addEventListener('input', e => {
+  const k = e.target.dataset.k;
+  if (k) { S[k] = e.target.type == 'checkbox' ? e.target.checked : e.target.value; save(); }
+  if (e.target.dataset.r) { S.ship = e.target.dataset.r; save(); }
+  if (e.target == q) { S.q = q.value; save(); if (location.hash != '#shop') location.hash = 'shop'; else draw(); }
+});
+addEventListener('click', e => {
+  const d = e.target.dataset;
+  if (d.add) { const c = document.getElementById('c'); S.cart.push({p: P[d.add][0], n: +document.getElementById('n').value, c: c ? c.value : ''}); save(); }
+  if (d.go) location.hash = d.go;
+  if (d.place) { S.placed = true; save(); m.innerHTML = '<h1>Thank you</h1>'; }
+  if (d.cx) { S.cancelled.push(d.cx); save(); draw(); }
+  if (d.send) { S.contact = [document.getElementById('ce').value, document.getElementById('cm').value]; save(); m.innerHTML = '<h1>Sent</h1>'; }
+});
+// The benchmark starts every task from a clean page.
+new EventSource('/events').onmessage = e => { S = structuredClone(START); q.value = ''; location.hash = e.data; draw(); save(); };
+draw(); save();
+</script>

@@ -1,0 +1,50 @@
+<!doctype html><meta charset=utf-8><title>Harbor Desk</title>
+<style>body{font:15px Segoe UI;margin:0}header{background:#fff;border-bottom:1px solid #ccc;padding:8px}main{padding:16px}button{margin:2px}li{margin:6px 0}label{display:block;margin:6px 0}dialog{width:420px}</style>
+<header role=tablist id=tabs></header><main id=m></main><dialog id=d></dialog>
+<script>
+const START = {tab: 'Mail', open: null, sent: [], gone: [], starred: [], events: [{t: 'Dentist', d: 'Tuesday', h: '09:00'}, {t: 'Standup', d: 'Monday', h: '10:00'}], tasks: [['Renew passport', false], ['Water the plants', false], ['Pay rent', true]], sound: true, preview: false, density: 'Cosy', language: 'English', signature: '', folder: {}};
+const MAILS = [['Nora Lind', 'Budget for March', 'Can you look at the budget before Friday?'], ['Harbor Bank', 'Your statement is ready', 'See your account.'], ['Kai Moen', 'Climbing on Sunday?', 'Are you in?'], ['Nora Lind', 'New office keys', 'Pick them up at the desk.'], ['Rail Pass', 'Your trip to Trondheim', 'Seat 14, coach 3.']];
+let S = structuredClone(START), n = 0;
+const $ = i => document.getElementById(i), save = () => fetch('/state', {method: 'POST', body: JSON.stringify({...S, seq: ++n})});
+const box = (id, l, v = '', t = 'text') => `<label>${l} <input id=${id} type=${t} value="${v}"></label>`;
+const pick = (id, l, o, v) => `<label>${l} <select id=${id}>${o.map(x => `<option ${x == v ? 'selected' : ''}>${x}`).join('')}</select></label>`;
+function draw() {
+  $('tabs').innerHTML = ['Mail', 'Calendar', 'Tasks', 'Settings'].map(t => `<button role=tab aria-selected=${t == S.tab} data-tab=${t}>${t}</button>`).join('');
+  let o = '';
+  if (S.tab == 'Mail' && S.open == null) o = '<h1>Inbox</h1><button data-write=new>New message</button><ul>' + MAILS.map((x, i) => S.gone.includes(i) || S.folder[i] ? '' : `<li><a href="#" data-mail=${i}>${x[0]}: ${x[1]}</a> <button data-star=${i} aria-label="Star ${x[1]}">${S.starred.includes(i) ? 'Starred' : 'Star'}</button></li>`).join('') + '</ul>';
+  else if (S.tab == 'Mail') { const x = MAILS[S.open]; o = `<h1>${x[1]}</h1><p>From ${x[0]}</p><p>${x[2]}</p><button data-write=re>Reply</button><button data-write=fw>Forward</button><button data-del=1>Delete</button>${pick('mv', 'Move to', ['Inbox', 'Work', 'Travel', 'Receipts'], 'Inbox')}<button data-back=1>Back to inbox</button>`; }
+  else if (S.tab == 'Calendar') o = '<h1>Calendar</h1><button data-ev=-1>New event</button><ul>' + S.events.map((e, i) => `<li><a href="#" data-ev=${i}>${e.t}, ${e.d} ${e.h}</a></li>`).join('') + '</ul>';
+  else if (S.tab == 'Tasks') o = '<h1>Tasks</h1>' + S.tasks.map((t, i) => `<label><input type=checkbox data-task=${i} ${t[1] ? 'checked' : ''}>${t[0]}</label>`).join('') + box('nt', 'New task') + '<button data-addtask=1>Add</button> <button data-clear=1>Clear finished</button>';
+  else o = '<h1>Settings</h1>' + [['sound', 'Notification sound'], ['preview', 'Preview pane']].map(k => `<label><input type=checkbox data-set=${k[0]} ${S[k[0]] ? 'checked' : ''}>${k[1]}</label>`).join('') + ['Compact', 'Cosy', 'Roomy'].map(x => `<label><input type=radio name=de data-de=${x} ${S.density == x ? 'checked' : ''}>${x}</label>`).join('') + pick('lang', 'Language', ['English', 'Norsk', 'Deutsch', 'Suomi'], S.language) + `<label>Signature <textarea id=sig rows=4 cols=40>${S.signature}</textarea></label>`;
+  $('m').innerHTML = o;
+}
+let cur = null;
+function ask(h) { $('d').innerHTML = h; $('d').showModal(); }
+addEventListener('click', e => {
+  const b = e.target.closest('button,a'); if (!b) return; const d = b.dataset; if (b.tagName == 'A') e.preventDefault();
+  if (d.tab) { S.tab = d.tab; S.open = null; }
+  else if (d.mail) S.open = +d.mail;
+  else if (d.back) S.open = null;
+  else if (d.star) { const i = +d.star; S.starred = S.starred.includes(i) ? S.starred.filter(x => x != i) : [...S.starred, i]; }
+  else if (d.del) { S.gone.push(S.open); S.open = null; }
+  else if (d.write) { const x = MAILS[S.open]; return ask(`<h2>${d.write == 'new' ? 'New message' : d.write == 're' ? 'Reply' : 'Forward'}</h2>` + box('to', 'To', d.write == 're' ? x[0] : '') + box('su', 'Subject', d.write == 'new' ? '' : (d.write == 're' ? 'Re: ' : 'Fwd: ') + x[1]) + '<label>Message <textarea id=bo rows=6 cols=40></textarea></label><button data-send=1>Send</button><button data-close=1>Discard</button>'); }
+  else if (d.send) { S.sent.push({to: $('to').value, su: $('su').value, bo: $('bo').value}); $('d').close(); }
+  else if (d.ev) { cur = +d.ev; const v = S.events[cur] || {t: '', d: 'Monday', h: '09:00'}; return ask(`<h2>Event</h2>` + box('et', 'Title', v.t) + pick('ed', 'Day', ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'], v.d) + box('eh', 'Time', v.h) + '<button data-evsave=1>Save</button>' + (cur >= 0 ? '<button data-evdel=1>Delete event</button>' : '') + '<button data-close=1>Close</button>'); }
+  else if (d.evsave) { const v = {t: $('et').value, d: $('ed').value, h: $('eh').value}; if (cur < 0) S.events.push(v); else S.events[cur] = v; $('d').close(); }
+  else if (d.evdel) { S.events.splice(cur, 1); $('d').close(); }
+  else if (d.close) return $('d').close();
+  else if (d.addtask) { if ($('nt').value) S.tasks.push([$('nt').value, false]); }
+  else if (d.clear) S.tasks = S.tasks.filter(t => !t[1]);
+  else return;
+  draw(); save();
+});
+addEventListener('change', e => {
+  const x = e.target, d = x.dataset;
+  if (d.task) S.tasks[+d.task][1] = x.checked; else if (d.set) S[d.set] = x.checked; else if (d.de) S.density = d.de;
+  else if (x.id == 'lang') S.language = x.value; else if (x.id == 'mv') { S.folder[S.open] = x.value; S.open = null; draw(); } else return;
+  save();
+});
+addEventListener('input', e => { if (e.target.id == 'sig') { S.signature = e.target.value; save(); } });
+new EventSource('/events').onmessage = e => { S = structuredClone(START); if ($('d').open) $('d').close(); S.tab = e.data; draw(); save(); };
+draw(); save();
+</script>

@@ -61,6 +61,18 @@ pub struct LocalModelAssets {
     pub model_name: String,
 }
 
+impl LocalModelAssets {
+    /// Tokens the server keeps, for both of its places. The planner's question is a long one:
+    /// the instructions with their examples and up to 90 controls.
+    pub fn ctx_size(&self) -> u32 {
+        if self.plans() { 12_288 } else { 4_096 }
+    }
+
+    fn plans(&self) -> bool {
+        crate::providers::gui_owl::is_qwen3_vl(&self.model_name)
+    }
+}
+
 fn app_data_root() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ClippyClappy"))
 }
@@ -85,107 +97,138 @@ pub fn install_gap() -> String {
     format!("no model: put a .gguf (and its mmproj) in {}", root.join("models").display())
 }
 
-/// Locate installed `llama-server.exe` strictly under `%LOCALAPPDATA%\ClippyClappy\llama\`
-/// (never falls back to untrusted CWD!) and the best local GGUF + `mmproj` pair on disk.
-pub fn find_installed_assets() -> Option<LocalModelAssets> {
-    let root = app_data_root()?;
-    let server_exe = root.join("llama").join("llama-server.exe");
-    if !server_exe.is_file() {
-        return None;
-    }
+/// Model files that stay where another program keeps them: one path a line in
+/// `models\\elsewhere.txt`, a `.gguf` or the folder it is in. Saves a second copy of gigabytes.
+const ELSEWHERE: &str = "elsewhere.txt";
 
-    let model_dir = root.join("models");
-    let entries: Vec<PathBuf> = std::fs::read_dir(&model_dir)
-        .ok()?
+fn ggufs_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        })
-        .collect();
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+        .collect()
+}
 
-    let mut models: Vec<PathBuf> = entries
+fn file_low(p: &Path) -> String {
+    p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// Which model is used first: one that also plans (Qwen3-VL-8B: steps over a window's controls,
+/// and points as well as GUI-Owl), then the ones made for screens, smallest quant that is good.
+fn model_rank(name: &str) -> (u8, u8) {
+    let plain = name.replace(['-', '_', '.'], "");
+    let fam = if plain.contains("qwen3vl8b") {
+        0
+    } else if name.contains("gui-owl-1.5") {
+        1
+    } else if name.contains("fara1.5") || name.contains("fara-1.5") {
+        2
+    } else if name.contains("mai-ui") {
+        3
+    } else if name.contains("holo2") {
+        4
+    } else if plain.contains("qwen3") {
+        5
+    } else {
+        9
+    };
+    let quant = if name.contains("i1-q4_k_m") {
+        0
+    } else if name.contains("q4_k_m") {
+        1
+    } else if name.contains("q5_k_m") {
+        2
+    } else {
+        5
+    };
+    (fam, quant)
+}
+
+/// The picture half that belongs to `model`: the one in its folder that shares the most of its
+/// name, the full f16 one where two do (crisper pointing).
+fn mmproj_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+    let words = |p: &Path| -> Vec<String> {
+        file_low(p)
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty() && !["gguf", "mmproj", "instruct"].contains(w))
+            .map(str::to_string)
+            .collect()
+    };
+    let own = words(model);
+    files
         .iter()
-        .filter(|p| {
-            let n = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            !n.contains("mmproj") && !n.contains("imatrix")
+        .filter(|p| p.parent() == model.parent() && file_low(p).contains("mmproj"))
+        .max_by_key(|p| {
+            let shared = words(p).iter().filter(|w| own.contains(w)).count();
+            (shared, file_low(p).contains("f16"), std::cmp::Reverse(file_low(p)))
         })
         .cloned()
-        .collect();
-    if models.is_empty() {
-        return None;
-    }
+}
 
-    // Prioritize GUI-Owl-1.5 / Fara1.5 / MAI-UI / Holo2 / Qwen3-VL first, then i1-Q4_K_M / Q4_K_M.
-    models.sort_by_key(|p| {
-        let n = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let fam = if n.contains("gui-owl-1.5") {
-            0
-        } else if n.contains("fara1.5") || n.contains("fara-1.5") {
-            1
-        } else if n.contains("mai-ui") {
-            2
-        } else if n.contains("holo2") {
-            3
-        } else if n.contains("qwen3") {
-            4
-        } else {
-            9
-        };
-        let quant = if n.contains("i1-q4_k_m") {
-            0
-        } else if n.contains("q4_k_m") {
-            1
-        } else if n.contains("q5_k_m") {
-            2
-        } else {
-            5
-        };
-        (fam, quant, n)
-    });
-
-    let model_gguf = models.remove(0);
-    let model_name = model_gguf
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("local-vlm")
-        .to_string();
-
-    // Prefer full f16 mmproj over Q8_0 for crisp UI coordinate grounding.
-    let mut mmprojs: Vec<PathBuf> = entries
-        .into_iter()
+/// Every model of `files`, best first, each with its own picture half.
+fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
+    let mut models: Vec<&PathBuf> = files
+        .iter()
         .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().contains("mmproj"))
+            let n = file_low(p);
+            !n.contains("mmproj") && !n.contains("imatrix")
         })
         .collect();
-    mmprojs.sort_by_key(|p| {
-        let n = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if n.contains("f16") { 0 } else { 1 }
-    });
-    let mmproj_gguf = mmprojs.into_iter().next();
+    models.sort_by_key(|p| (model_rank(&file_low(p)), file_low(p)));
+    models
+        .into_iter()
+        .map(|m| LocalModelAssets {
+            server_exe: server_exe.to_path_buf(),
+            mmproj_gguf: mmproj_for(m, files),
+            model_name: m.file_stem().and_then(|s| s.to_str()).unwrap_or("local-vlm").to_string(),
+            model_gguf: m.clone(),
+        })
+        .collect()
+}
 
-    Some(LocalModelAssets {
-        server_exe,
-        model_gguf,
-        mmproj_gguf,
-        model_name,
-    })
+/// Locate installed `llama-server.exe` strictly under `%LOCALAPPDATA%\ClippyClappy\llama\`
+/// (never falls back to untrusted CWD!) and the models on disk, best first.
+pub fn installed_models() -> Vec<LocalModelAssets> {
+    let Some(root) = app_data_root() else { return Vec::new() };
+    let server_exe = root.join("llama").join("llama-server.exe");
+    if !server_exe.is_file() {
+        return Vec::new();
+    }
+    let dir = root.join("models");
+    let mut files = ggufs_in(&dir);
+    for line in std::fs::read_to_string(dir.join(ELSEWHERE)).unwrap_or_default().lines() {
+        let p = PathBuf::from(line.trim().trim_matches('"'));
+        if !p.is_absolute() {
+            continue;
+        }
+        if p.is_dir() {
+            files.extend(ggufs_in(&p));
+        } else if p.is_file() {
+            files.extend(p.parent().map(ggufs_in).unwrap_or_default().into_iter().filter(|f| *f == p || file_low(f).contains("mmproj")));
+        }
+    }
+    models_of(&server_exe, &files)
+}
+
+/// The best model that fits the card as it is now; with no room for any, the smallest.
+fn best_that_fits(models: Vec<LocalModelAssets>, devices: &[GpuDevice], display: Option<&str>, want: Option<&str>) -> Option<LocalModelAssets> {
+    let fits = |m: &LocalModelAssets| matches!(choose_placement(devices, display, want, need_mib(m)), Placement::Card(_));
+    if let Some(i) = models.iter().position(fits) {
+        return models.into_iter().nth(i);
+    }
+    models.into_iter().min_by_key(need_mib)
+}
+
+/// The model to run, chosen for the card's free memory when there is more than one.
+pub fn find_installed_assets() -> Option<LocalModelAssets> {
+    let mut models = installed_models();
+    if models.len() < 2 {
+        return models.pop();
+    }
+    let devices = list_devices(&models[0].server_exe);
+    best_that_fits(models, &devices, display_adapter().as_deref(), std::env::var(DEVICE_ENV).ok().as_deref())
 }
 
 /// Card memory the model needs beyond its files: the context's cache, the compute buffers and a
@@ -256,6 +299,69 @@ pub fn parse_devices(text: &str) -> Vec<GpuDevice> {
         .collect()
 }
 
+/// Card memory every program together holds, by card name, as Windows counts it.
+///
+/// `llama-server` prints what one program could still have, not what is unused: on a Radeon with
+/// 12.8 GB taken by another program's model it said 19.6 of 20 GB free. Loaded on top of that,
+/// both models spill and crawl (0.2 s an answer became 20).
+fn card_memory_used() -> Vec<(String, u64)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery,
+        PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    };
+    use windows::core::{PCWSTR, w};
+    let mut by_luid: Vec<(String, u64)> = Vec::new();
+    // SAFETY: a query opened, read into a buffer of the size it asks for, and closed.
+    unsafe {
+        let mut query = PDH_HQUERY::default();
+        if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
+            return Vec::new();
+        }
+        let mut counter = PDH_HCOUNTER::default();
+        if PdhAddEnglishCounterW(query, w!(r"\GPU Adapter Memory(*)\Dedicated Usage"), 0, &mut counter) == 0
+            && PdhCollectQueryData(query) == 0
+        {
+            let (mut bytes, mut count) = (0u32, 0u32);
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut bytes, &mut count, None);
+            // u64s, so the items that start the buffer are aligned
+            let mut buf = vec![0u64; bytes as usize / 8 + 1];
+            let items = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            if bytes > 0 && PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut bytes, &mut count, Some(items)) == 0 {
+                for item in std::slice::from_raw_parts(items, count as usize) {
+                    let name = item.szName.to_string().unwrap_or_default().to_ascii_lowercase();
+                    by_luid.push((name, item.FmtValue.Anonymous.largeValue.max(0) as u64 >> 20));
+                }
+            }
+        }
+        PdhCloseQuery(query);
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return Vec::new() };
+        (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .filter_map(|a| a.GetDesc1().ok())
+            .filter_map(|d| {
+                let luid = format!("luid_0x{:08x}_0x{:08x}", d.AdapterLuid.HighPart, d.AdapterLuid.LowPart);
+                let used = by_luid.iter().filter(|(n, _)| n.starts_with(&luid)).map(|(_, mib)| mib).sum();
+                let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                by_luid
+                    .iter()
+                    .any(|(n, _)| n.starts_with(&luid))
+                    .then(|| (String::from_utf16_lossy(&d.Description[..len]).trim().to_string(), used))
+            })
+            .collect()
+    }
+}
+
+/// What is free is the smaller of what the server prints and what Windows leaves over.
+fn truly_free(mut devices: Vec<GpuDevice>, used: &[(String, u64)]) -> Vec<GpuDevice> {
+    for d in &mut devices {
+        if let Some((_, mib)) = used.iter().find(|(name, _)| same_card(name, &d.name)) {
+            d.free_mib = d.free_mib.min(d.total_mib.saturating_sub(*mib));
+        }
+    }
+    devices
+}
+
 /// The graphics devices this `llama-server` can use (none when it lists none or can't be run).
 pub fn list_devices(server_exe: &Path) -> Vec<GpuDevice> {
     use std::io::Read;
@@ -291,7 +397,7 @@ pub fn list_devices(server_exe: &Path) -> Vec<GpuDevice> {
             }
         }
     }
-    parse_devices(&reader.join().unwrap_or_default())
+    truly_free(parse_devices(&reader.join().unwrap_or_default()), &card_memory_used())
 }
 
 /// The name of the card the primary screen is on (`AMD Radeon RX 7900 XT`).
@@ -340,7 +446,8 @@ fn same_card(a: &str, b: &str) -> bool {
 pub fn need_mib(assets: &LocalModelAssets) -> u64 {
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let files = size(&assets.model_gguf) + assets.mmproj_gguf.as_deref().map(size).unwrap_or(0);
-    files.div_ceil(1024 * 1024) + CARD_HEADROOM_MIB
+    // the planner's longer context takes about another gigabyte
+    files.div_ceil(1024 * 1024) + CARD_HEADROOM_MIB * if assets.plans() { 2 } else { 1 }
 }
 
 /// Where the model runs. `want` is [`DEVICE_ENV`]'s value; `display` the screen's card.
@@ -771,6 +878,63 @@ mod tests {
             total_mib: total,
             free_mib: free,
         }
+    }
+
+    #[test]
+    fn memory_another_program_holds_is_not_free() {
+        let two = || vec![card("Vulkan0", "AMD Radeon RX 7900 XT", 20464, 19652), card("Vulkan1", "Quadro RTX 4000", 8192, 7900)];
+        let free = |used: &[(&str, u64)]| {
+            let used: Vec<(String, u64)> = used.iter().map(|(n, m)| (n.to_string(), *m)).collect();
+            truly_free(two(), &used).iter().map(|d| d.free_mib).collect::<Vec<_>>()
+        };
+        assert_eq!(free(&[("AMD Radeon(TM) RX 7900 XT", 12776), ("Microsoft Basic Render Driver", 0)]), [7688, 7900]);
+        assert_eq!(free(&[("AMD Radeon RX 7900 XT", 100)]), [19652, 7900], "never more than the server says");
+        assert_eq!(free(&[("AMD Radeon RX 7900 XT", 30000)]), [0, 7900]);
+        assert_eq!(free(&[]), [19652, 7900]);
+        // and on this PC the counter answers without a fault
+        let _ = card_memory_used();
+    }
+
+    #[test]
+    fn each_model_gets_its_own_picture_half_and_the_planner_comes_first() {
+        let dir = Path::new(r"C:\m");
+        let files: Vec<PathBuf> = [
+            "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf",
+            "GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf",
+            "GUI-Owl-1.5-4B-Instruct.mmproj-Q8_0.gguf",
+            "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+            "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+            "Qwen3VL-8B.imatrix.gguf",
+        ]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+        let got = models_of(Path::new("s.exe"), &files);
+        let half = |m: &LocalModelAssets| file_low(m.mmproj_gguf.as_deref().unwrap());
+        assert_eq!(got.iter().map(|m| m.model_name.as_str()).collect::<Vec<_>>(), ["Qwen3VL-8B-Instruct-Q4_K_M", "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M"]);
+        assert_eq!(half(&got[0]), "mmproj-qwen3vl-8b-instruct-f16.gguf");
+        assert_eq!(half(&got[1]), "gui-owl-1.5-4b-instruct.mmproj-f16.gguf");
+        // a picture half in another folder is another model's
+        assert_eq!(mmproj_for(Path::new(r"C:\n\Qwen3VL-8B-Instruct-Q4_K_M.gguf"), &files), None);
+    }
+
+    #[test]
+    fn a_card_with_little_room_gets_the_smaller_model() {
+        let dir = std::env::temp_dir().join(format!("clappy-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sized = |name: &str, mib: u64| {
+            let p = dir.join(name);
+            std::fs::File::create(&p).unwrap().set_len(mib << 20).unwrap();
+            LocalModelAssets { server_exe: "s".into(), model_gguf: p, mmproj_gguf: None, model_name: name.into() }
+        };
+        let both = [sized("big", 9), sized("small", 2)];
+        let pick = |free: u64| {
+            best_that_fits(both.to_vec(), &[card("Vulkan0", "X", 20_000, free)], Some("X"), None).unwrap().model_name
+        };
+        assert_eq!(pick(CARD_HEADROOM_MIB + 9), "big");
+        assert_eq!(pick(CARD_HEADROOM_MIB + 8), "small");
+        assert_eq!(pick(10), "small");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

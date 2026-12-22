@@ -16,7 +16,7 @@ USAGE:
 
 MODEL & NETWORK OPTIONS:
   --backend <kind>     auto | local | openai | openrouter | anthropic | gemini | custom
-  --model <name>       Model ID (e.g. GUI-Owl-1.5-8B-Instruct, Fara1.5-9B, MAI-UI-8B, Holo2-8B, gpt-5.4-mini, claude-sonnet-4-6)
+  --model <name>       Model ID (e.g. Qwen3VL-8B-Instruct, GUI-Owl-1.5-4B-Instruct, Fara1.5-9B, MAI-UI-8B, Holo2-8B, gpt-5.4-mini, claude-sonnet-4-6)
   --endpoint <url>     Custom OpenAI-compatible URL (e.g. http://127.0.0.1:8080)
   --api-key <key>      Override API key (prefer env vars: OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY)
   --local-only         Hard firewall: refuse ALL non-loopback network traffic at the socket layer
@@ -42,6 +42,7 @@ VOICE & CONVERSATION:
   --speak              Read conversational replies and short action confirmations aloud
   --record-rl          Record non-private trajectories for offline RL under %LOCALAPPDATA%\\ClippyClappy\\rl-trajectories
   --rpc                JSON-lines stdin/stdout IPC mode (for Siege Vault and external UIs)
+  --window <n>         Do the task in this window (HWND), covered or not, without the pointer; with --once
   --inspect-hwnd <n>   Inspect a specific window HWND (agent/terminal TLDR) and exit with --once
 
 LOCAL SERVER:
@@ -215,6 +216,13 @@ fn main() -> ExitCode {
                 rpc_mode = true;
                 Ok(())
             }
+            "--window" => next(&mut i, a).and_then(|v| {
+                let n = v.trim().trim_start_matches("0x");
+                let hex = n.len() != v.trim().len();
+                isize::from_str_radix(n, if hex { 16 } else { 10 })
+                    .map(|h| cfg.window = Some(h))
+                    .map_err(|_| format!("invalid --window {v:?}"))
+            }),
             "--inspect-hwnd" => next(&mut i, a).and_then(|v| {
                 v.parse::<isize>()
                     .map(|h| cfg.inspect_hwnd = Some(h))

@@ -71,6 +71,18 @@ pub fn parse_uia_pick(raw: &str, len: usize) -> UiaPick {
     UiaPick::NeedVision
 }
 
+/// Qwen3-VL, the family GUI-Owl-1.5 was trained from: it takes the same instructions and points
+/// in the same 0 to 1000.
+pub fn is_qwen3_vl(model: &str) -> bool {
+    let m = model.to_ascii_lowercase().replace(['-', '_', '.', ' '], "");
+    m.contains("qwen3vl")
+}
+
+/// Models that get GUI-Owl's own instructions.
+pub fn speaks_owl(model: &str) -> bool {
+    is_gui_owl_model(model) || is_qwen3_vl(model)
+}
+
 pub fn is_gui_owl_model(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     m.contains("gui-owl") || m.contains("gui_owl") || m.contains("guiowl")
@@ -983,6 +995,32 @@ impl VisionModelSession for GuiOwlSession {
             "stream": true,
         });
         self.short_answer(&body)
+    }
+
+    fn plans(&self) -> bool {
+        // A server that holds an answer to a grammar, and a model that follows several steps:
+        // GUI-Owl-1.5-4B got 32 of 60 practice tasks right this way, Qwen3-VL-8B 52.
+        self.resolved.is_local && is_qwen3_vl(&self.resolved.model)
+    }
+
+    fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {
+        if !self.plans() {
+            return None;
+        }
+        let messages: Vec<Value> =
+            messages.iter().map(|(role, text)| json!({"role": role, "content": text})).collect();
+        let body = json!({
+            "model": self.resolved.model,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": 220,
+            "grammar": grammar,
+            "cache_prompt": true,
+            // the pictures have the other place: neither pushes the other's instructions out
+            "id_slot": 1,
+            "stream": false,
+        });
+        Some(self.short_answer(&body).map(|(text, _)| text))
     }
 
     fn yes(&self, jpeg: &[u8], question: &str) -> Option<f32> {

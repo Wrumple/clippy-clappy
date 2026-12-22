@@ -88,7 +88,7 @@ impl Kind {
 #[allow(non_upper_case_globals)]
 fn kind_of(ctype: UIA_CONTROLTYPE_ID) -> Option<Kind> {
     Some(match ctype {
-        UIA_EditControlTypeId | UIA_DocumentControlTypeId => Kind::Text,
+        UIA_EditControlTypeId | UIA_DocumentControlTypeId | UIA_SpinnerControlTypeId => Kind::Text,
         UIA_CheckBoxControlTypeId => Kind::Check,
         UIA_RadioButtonControlTypeId => Kind::Radio,
         UIA_ComboBoxControlTypeId => Kind::Combo,
@@ -113,7 +113,30 @@ pub struct Control {
     /// On screen with a real size (a closed menu's items are listed but not visible).
     pub visible: bool,
     pub enabled: bool,
+    /// What a text box or drop-down holds, when it was read ([`Read::state`]).
+    pub value: Option<String>,
+    /// A switch or box: on. An option, row or tab: picked. Only with [`Read::state`].
+    pub on: Option<bool>,
+    /// Has an on/off state of its own (a switch drawn as a button too). With [`Read::state`].
+    pub toggles: bool,
     el: IUIAutomationElement,
+}
+
+/// Carries a UI Automation object to another thread of the same multithreaded apartment.
+struct Far<T>(T);
+// SAFETY: every thread that touches it has entered the MTA ([`crate::capture::ComMtaGuard`] or
+// `process_setup`), where UI Automation's client objects may be called from any thread.
+unsafe impl<T> Send for Far<T> {}
+
+/// Runs a call into another app that may not come back until a dialog it opened is closed
+/// (a button's Invoke): waited for a moment, then taken as done.
+fn bounded(what: impl FnOnce() -> bool + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("clappy-press".into()).spawn(move || {
+        let _com = crate::capture::ComMtaGuard::enter();
+        let _ = tx.send(what());
+    });
+    started.is_ok() && rx.recv_timeout(std::time::Duration::from_millis(700)).unwrap_or(true)
 }
 
 impl Control {
@@ -123,6 +146,213 @@ impl Control {
 
     pub fn area(&self) -> i64 {
         i64::from(self.rect.w().max(0)) * i64::from(self.rect.h().max(0))
+    }
+
+    /// Invoke, as a screen reader's "activate": no pointer, and the window may be covered.
+    pub fn invoke(&self) -> bool {
+        let Some(p) = self.pattern::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else { return false };
+        let far = Far(p);
+        bounded(move || {
+            let far = far;
+            unsafe { far.0.Invoke() }.is_ok()
+        })
+    }
+
+    /// The control's own default action ("Press", "Double Click"), for toolkits with no Invoke.
+    pub fn default_action(&self) -> bool {
+        let Some(p) = self.pattern::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) else {
+            return false;
+        };
+        if unsafe { p.CurrentDefaultAction() }.map_or(true, |a| a.is_empty()) {
+            return false;
+        }
+        let far = Far(p);
+        bounded(move || {
+            let far = far;
+            unsafe { far.0.DoDefaultAction() }.is_ok()
+        })
+    }
+
+    /// Picked, and seen to be: some old lists answer yes to `Select` and stay as they were.
+    fn picked(&self) -> bool {
+        if !self.select() {
+            return false;
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        loop {
+            match self.checked() {
+                Some(true) | None => return true,
+                Some(false) if std::time::Instant::now() >= end => return false,
+                _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+    }
+
+    /// A click handed to the control's window as a message: the pointer stays where it is and the
+    /// window may be covered. For old toolkits, which take it like any other.
+    pub fn post_click(&self, top: isize, count: u32) -> bool {
+        use windows::Win32::Foundation::{POINT, WPARAM};
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, PostMessageW,
+            WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        };
+        if !self.visible {
+            return false;
+        }
+        let (x, y) = self.center();
+        let client = |h: HWND| {
+            let mut p = POINT { x, y };
+            let _ = unsafe { ScreenToClient(h, &mut p) };
+            p
+        };
+        let mut h = unsafe { self.el.CurrentNativeWindowHandle() }.unwrap_or_default();
+        if h.0.is_null() {
+            h = HWND(top as *mut _);
+            for _ in 0..32 {
+                let c = unsafe { ChildWindowFromPointEx(h, client(h), CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT) };
+                if c.0.is_null() || c == h {
+                    break;
+                }
+                h = c;
+            }
+        }
+        // Only the classic controls: a browser or a modern app draws its own and drops these.
+        let class = ground::window_class(h).to_ascii_lowercase();
+        if !["listbox", "button", "listview", "treeview", "tabcontrol", "combo"].iter().any(|c| class.contains(c)) {
+            return false;
+        }
+        let p = client(h);
+        let at = LPARAM((((p.y as u32 & 0xFFFF) << 16) | (p.x as u32 & 0xFFFF)) as i32 as isize);
+        (0..count.clamp(1, 2)).all(|i| unsafe {
+            let down = if i == 0 { WM_LBUTTONDOWN } else { WM_LBUTTONDBLCLK };
+            PostMessageW(Some(h), down, WPARAM(1), at).is_ok() && PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), at).is_ok()
+        })
+    }
+
+    /// The choices of a classic drop-down, asked of the drop-down itself (closed as it is).
+    pub fn combo_items(&self) -> Option<Vec<String>> {
+        const CB_GETCOUNT: u32 = 0x0146;
+        const CB_GETLBTEXT: u32 = 0x0148;
+        const CB_GETLBTEXTLEN: u32 = 0x0149;
+        let h = self.combo_window()?;
+        let n = ground::ask_window(h, CB_GETCOUNT, 0, 0)?.min(200);
+        (0..n)
+            .map(|i| {
+                let len = ground::ask_window(h, CB_GETLBTEXTLEN, i, 0)?.min(400);
+                let mut buf = vec![0u16; len + 2];
+                ground::ask_window(h, CB_GETLBTEXT, i, buf.as_mut_ptr() as isize)?;
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                Some(String::from_utf16_lossy(&buf[..end]))
+            })
+            .collect()
+    }
+
+    /// Pick choice `i` of a classic drop-down, telling its window as a person's pick does.
+    pub fn combo_pick(&self, i: usize) -> bool {
+        use windows::Win32::Foundation::WPARAM;
+        use windows::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent, PostMessageW, WM_COMMAND};
+        const CB_SETCURSEL: u32 = 0x014E;
+        const CBN_SELCHANGE: u32 = 1;
+        let Some(h) = self.combo_window() else { return false };
+        if ground::ask_window(h, CB_SETCURSEL, i, 0) != Some(i) {
+            return false;
+        }
+        unsafe {
+            let id = GetDlgCtrlID(h) as u32 & 0xFFFF;
+            GetParent(h).is_ok_and(|p| {
+                PostMessageW(Some(p), WM_COMMAND, WPARAM(((CBN_SELCHANGE << 16) | id) as usize), LPARAM(h.0 as isize)).is_ok()
+            })
+        }
+    }
+
+    fn combo_window(&self) -> Option<HWND> {
+        let h = unsafe { self.el.CurrentNativeWindowHandle() }.ok()?;
+        (!h.0.is_null() && ground::window_class(h).to_ascii_lowercase().contains("combobox")).then_some(h)
+    }
+
+    /// Press it the way its kind is pressed, without the pointer. False: it offers no way to.
+    pub fn press(&self) -> bool {
+        match self.kind {
+            Kind::Check => self.toggle() || self.invoke() || self.default_action(),
+            Kind::Combo => self.expand() || self.invoke() || self.default_action(),
+            Kind::MenuItem => (self.expandable() && self.expand()) || self.invoke() || self.default_action(),
+            Kind::ListItem | Kind::Tab | Kind::Radio | Kind::TreeItem => {
+                self.picked() || (self.checked().is_none() && (self.invoke() || self.default_action()))
+            }
+            _ => self.invoke() || self.toggle() || self.expand() || self.default_action(),
+        }
+    }
+
+    /// Open a row: what a double click does.
+    pub fn open(&self) -> bool {
+        match self.kind {
+            Kind::ListItem | Kind::TreeItem => {
+                let done = self.invoke() || {
+                    self.select();
+                    self.default_action()
+                };
+                done || self.select()
+            }
+            _ => self.press(),
+        }
+    }
+
+    /// Opens onto something (a menu with items), and is not open yet.
+    pub fn expandable(&self) -> bool {
+        self.pattern::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_some_and(|e| {
+            unsafe { e.CurrentExpandCollapseState() }
+                .is_ok_and(|s| s == ExpandCollapseState_Collapsed || s == ExpandCollapseState_PartiallyExpanded)
+        })
+    }
+
+    pub fn collapse(&self) -> bool {
+        self.pattern::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            .is_some_and(|e| unsafe { e.Collapse() }.is_ok())
+    }
+
+    /// The text it holds now.
+    pub fn text(&self) -> Option<String> {
+        let v = self.pattern::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
+        unsafe { v.CurrentValue() }.ok().map(|b| b.to_string())
+    }
+
+    /// Put `text` in it without the keyboard. True only when it reads back as asked.
+    pub fn set_text(&self, text: &str) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let holds = |ms: u64| {
+            // The app takes it when it gets to it: a busy one, a moment later.
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            loop {
+                if self.text().is_some_and(|now| now.split_whitespace().eq(text.split_whitespace())) {
+                    return true;
+                }
+                if std::time::Instant::now() >= end {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        if let Some(v) = self.pattern::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            let (far, want) = (Far(v), text.to_string());
+            if bounded(move || {
+                let far = far;
+                unsafe { far.0.SetValue(&windows::core::BSTR::from(want.as_str())) }.is_ok()
+            }) && holds(120)
+            {
+                return true;
+            }
+        }
+        // Some classic edit boxes say yes and keep what they had: put in as a paste would.
+        self.edit_window().is_some_and(|h| ground::replace_text_in_edit(h, text)) && holds(400)
+    }
+
+    /// The control's own window, when it is a classic edit box.
+    fn edit_window(&self) -> Option<HWND> {
+        let h = unsafe { self.el.CurrentNativeWindowHandle() }.ok()?;
+        (!h.0.is_null() && ground::window_class(h).to_ascii_lowercase().contains("edit")).then_some(h)
     }
 
     /// Read position and visibility again (after a scroll, or once a menu has opened).
@@ -277,6 +507,11 @@ pub struct Snapshot {
     pub controls: Vec<Control>,
     pub title: String,
     pub process: String,
+    pub hwnd: isize,
+    /// Short text on the window that is no control: totals, messages. With [`Read::state`].
+    pub texts: Vec<String>,
+    /// The page's own headings, the first ones.
+    pub headings: Vec<String>,
 }
 
 impl Snapshot {
@@ -327,10 +562,15 @@ impl Snapshot {
 
 fn automation() -> Option<IUIAutomation> {
     unsafe {
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        if let Ok(u3) = uia.cast::<IUIAutomation3>() {
-            let _ = u3.SetAutoSetFocus(false);
+        // The newer object: the older one has no SetAutoSetFocus, and without that every press
+        // first tries to bring the window to the front (2 s each on one that can't come).
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+            .ok()?;
+        if let Ok(u2) = uia.cast::<IUIAutomation2>() {
+            let _ = u2.SetAutoSetFocus(false);
+            let _ = u2.SetConnectionTimeout(2_500);
+            let _ = u2.SetTransactionTimeout(4_000);
         }
         Some(uia)
     }
@@ -368,16 +608,37 @@ fn windows_of(pid: u32, main: isize) -> Vec<HWND> {
     f.out.into_iter().map(|h| HWND(h as *mut _)).collect()
 }
 
+/// Which window to read, and how much of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Read {
+    /// This window, wherever it is; `None` = the one in front.
+    pub window: Option<isize>,
+    /// Each control's value and on/off state too.
+    pub state: bool,
+}
+
 /// Read the controls of the window in front. `None` when that window is private, or one
 /// whose toolkit does not describe its controls (Qt): the caller falls back to the screen.
 pub fn snapshot(extra_private: &[String]) -> Option<Snapshot> {
+    read(Read::default(), extra_private)
+}
+
+/// [`snapshot`] of a given window, with the controls' states when asked.
+pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
     const MAX_ELEMENTS: i32 = 1500;
-    let fg = ground::resolve_window("foreground", extra_private)?;
+    let t0 = std::time::Instant::now();
+    let fg = match what.window {
+        Some(h) => ground::list_all_windows(extra_private).into_iter().find(|w| w.hwnd == h)?,
+        None => ground::resolve_window("foreground", extra_private)?,
+    };
     if ground::is_qt_class(&fg.class) {
         return None;
     }
+    let find_ms = t0.elapsed().as_millis();
     let uia = automation()?;
     let mut controls: Vec<Control> = Vec::new();
+    let mut texts: Vec<(String, windows::Win32::Foundation::RECT)> = Vec::new();
+    let mut headings: Vec<String> = Vec::new();
     unsafe {
         let cache = uia.CreateCacheRequest().ok()?;
         for prop in [
@@ -390,12 +651,23 @@ pub fn snapshot(extra_private: &[String]) -> Option<Snapshot> {
         ] {
             let _ = cache.AddProperty(prop);
         }
+        if what.state {
+            for prop in [
+                UIA_ValueValuePropertyId,
+                UIA_ToggleToggleStatePropertyId,
+                UIA_SelectionItemIsSelectedPropertyId,
+                UIA_HeadingLevelPropertyId,
+            ] {
+                let _ = cache.AddProperty(prop);
+            }
+        }
         // Only the kinds listed in `kind_of`: asking for everything also hauls every line of
         // text and every pane across (a terminal, a long page).
         let mut wanted: Option<IUIAutomationCondition> = None;
         for ctype in [
             UIA_EditControlTypeId,
             UIA_DocumentControlTypeId,
+            UIA_SpinnerControlTypeId,
             UIA_CheckBoxControlTypeId,
             UIA_RadioButtonControlTypeId,
             UIA_ComboBoxControlTypeId,
@@ -418,6 +690,12 @@ pub fn snapshot(extra_private: &[String]) -> Option<Snapshot> {
                 None => one,
             });
         }
+        if what.state {
+            let text = uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &windows::Win32::System::Variant::VARIANT::from(UIA_TextControlTypeId.0))
+                .ok()?;
+            wanted = Some(uia.CreateOrCondition(&wanted?, &text).ok()?);
+        }
         let everything = wanted?;
         let mut roots = windows_of(fg.pid, fg.hwnd);
         if !roots.iter().any(|h| h.0 as isize == fg.hwnd) {
@@ -435,7 +713,21 @@ pub fn snapshot(extra_private: &[String]) -> Option<Snapshot> {
                 if el.CachedIsPassword().map_or(true, |b| b.as_bool()) {
                     continue;
                 }
-                let Some(kind) = el.CachedControlType().ok().and_then(kind_of) else {
+                let ctype = el.CachedControlType().unwrap_or_default();
+                if ctype == UIA_TextControlTypeId {
+                    let shown = !el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(true);
+                    let text = el.CachedName().map(|b| b.to_string()).unwrap_or_default().trim().to_string();
+                    if shown && texts.len() < 80 && (2..=60).contains(&text.chars().count()) {
+                        let level = el.GetCachedPropertyValueEx(UIA_HeadingLevelPropertyId, true).ok();
+                        let heading = level.and_then(|v| i32::try_from(&v).ok()).is_some_and(|l| l > HeadingLevel_None.0);
+                        if heading && headings.len() < 3 && !headings.contains(&text) {
+                            headings.push(text.clone());
+                        }
+                        texts.push((text, el.CachedBoundingRectangle().unwrap_or_default()));
+                    }
+                    continue;
+                }
+                let Some(kind) = kind_of(ctype) else {
                     continue;
                 };
                 let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
@@ -455,11 +747,55 @@ pub fn snapshot(extra_private: &[String]) -> Option<Snapshot> {
                 {
                     continue;
                 }
-                controls.push(Control { name, kind, rect, visible, enabled, el });
+                let (mut value, mut on, mut toggles) = (None, None, false);
+                if what.state {
+                    // `true`: a control without the pattern answers nothing, not a default.
+                    let prop = |id| el.GetCachedPropertyValueEx(id, true).ok();
+                    if let Some(t) = prop(UIA_ToggleToggleStatePropertyId).and_then(|v| i32::try_from(&v).ok()) {
+                        toggles = true;
+                        on = Some(t == ToggleState_On.0);
+                    } else if let Some(s) = prop(UIA_SelectionItemIsSelectedPropertyId).and_then(|v| bool::try_from(&v).ok()) {
+                        on = Some(s);
+                    }
+                    if matches!(kind, Kind::Text | Kind::Combo) {
+                        value = prop(UIA_ValueValuePropertyId)
+                            .and_then(|v| windows::core::BSTR::try_from(&v).ok())
+                            .map(|b| b.to_string());
+                    }
+                }
+                controls.push(Control { name, kind, rect, visible, enabled, value, on, toggles, el });
             }
         }
     }
-    Some(Snapshot { controls, title: fg.title, process: fg.process })
+    if std::env::var_os("CLIPPY_CLAPPY_DEBUG").is_some() {
+        eprintln!("[controls] window found in {find_ms} ms, read in {} ms", t0.elapsed().as_millis() - find_ms);
+    }
+    // WinForms calls items of an open menu hidden: in line under one that shows, they show.
+    let mut shown: Vec<Rect> =
+        controls.iter().filter(|c| c.kind == Kind::MenuItem && c.visible).map(|c| c.rect).collect();
+    for c in controls.iter_mut().filter(|c| c.kind == Kind::MenuItem && !c.visible && c.rect.h() > 2 && c.rect.w() > 2) {
+        c.visible = shown.iter().any(|r| r.l == c.rect.l && r.r == c.rect.r && (r.b - c.rect.t).abs() < r.h());
+        if c.visible {
+            shown.push(c.rect);
+        }
+    }
+    // The words on a button or a link are its name, said once already.
+    let on_a_control = |r: &windows::Win32::Foundation::RECT| {
+        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        controls.iter().any(|c| {
+            !matches!(c.kind, Kind::List | Kind::Group | Kind::Text)
+                && c.visible
+                && (c.rect.l..=c.rect.r).contains(&x)
+                && (c.rect.t..=c.rect.b).contains(&y)
+        })
+    };
+    let mut words: Vec<String> = Vec::new();
+    for (t, r) in texts {
+        if !on_a_control(&r) && !headings.contains(&t) && !words.contains(&t) {
+            words.push(t);
+        }
+    }
+    Some(Snapshot { controls, title: fg.title, process: fg.process, hwnd: fg.hwnd, texts: words, headings })
 }
 
 /// Kind and name of the control holding the keyboard (`None` for a kind not listed here:

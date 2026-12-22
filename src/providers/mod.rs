@@ -91,6 +91,17 @@ pub trait VisionModelSession {
         None
     }
 
+    /// The next steps of a task over a window's controls ([`crate::planner`]): messages in, an
+    /// answer held to `grammar` out. `None`: this model is not one that plans.
+    fn plan(&self, _messages: &[(&str, &str)], _grammar: &str) -> Option<Result<String, String>> {
+        None
+    }
+
+    /// Whether [`Self::plan`] answers.
+    fn plans(&self) -> bool {
+        false
+    }
+
     /// Inject loop/no-op recovery feedback into the next turn.
     fn push_feedback(&mut self, _note: &str) {}
 
@@ -482,7 +493,7 @@ pub fn open_http_session(
         | BackendKind::OpenAi
         | BackendKind::OpenRouter
         | BackendKind::Custom => {
-            if gui_owl::is_gui_owl_model(&resolved.model) {
+            if gui_owl::speaks_owl(&resolved.model) {
                 Ok(Box::new(gui_owl::GuiOwlSession::new(
                     resolved.clone(),
                     local_only,

@@ -7,8 +7,9 @@
 A desktop copilot for Windows 11 that you type or talk to.
 
 The quick things need no model at all. It opens apps, works a window's controls by name and finds
-files by itself, usually in well under a second. Anything harder goes to a vision model you pick:
-one on your own PC, or a cloud one. It is one small Rust exe with no account and no telemetry.
+files by itself, usually in well under a second. A task of several steps goes to a model on your
+own PC, which works it out over the window's real controls and does it without taking your mouse.
+A cloud model can stand in. It is one small Rust exe with no account and no telemetry.
 
 <p align="center">
   <img src="assets/demo.webp" width="860" alt="Six typed commands work a practice form with no model: check remember me in 0.25 s, fill in name and city in 0.49 s, set color to green, select mango, set the size to large, open the file menu and click print. Then a local 4B vision model clicks the red circle. Last, the status pill reads Paused after the mouse moves.">
@@ -63,12 +64,15 @@ set an API key for a cloud one.
 | "circle the save button", "highlight every price", "draw an arrow to the total" | **No model** when Windows lists it or OCR reads it. **Model** for a thing with no name on it | 0.1 to 0.2 s |
 | "open egde", "ok open edge", "open this cord" | **No model.** What it nearly says, when only one app, folder or site is that near | 15 to 30 ms |
 | "close notepad", "quit spotify", "close all chrome windows" | **No model.** The app's own windows, as their X button would (the app still asks to save) | about 20 ms |
-| "Open Settings and check Windows Update" | **Model.** The app is opened first, then the model looks at the screen and clicks, step by step | 1.4 to 3.8 s a step |
+| "fill in the delivery for Ann Lee, 12 Elm Road, Bergen, Norway, with express shipping and gift wrap" | **Model** (Qwen3-VL-8B). It reads the window's controls and writes the steps, and they are done without the pointer | 0.9 to 2.4 s for the six fields, thinking included |
+| "move the dentist to Thursday at 14:30", "answer Kai that I am in on Sunday" | **Model** (Qwen3-VL-8B). Page by page, reading each one as it opens | 1 to 5 s a task |
+| "click the red circle" | **Model.** What has no control is found in a picture of the screen | 1.4 to 3.8 s a step |
 | "what does this say?" | **Model.** The front window's text and a picture | one reply |
 | "show me the camera", "place my name over my head", "play rock paper scissors" | **Model** for the game. A camera window, a label that follows your face, a round it referees from the picture | about 3 s a read |
 | "let's play simon says", "tell me when I smile" | **Model.** It plans the game from the sentence and the plan is run | 3 to 7 s to plan |
 
-Times are from a laptop with integrated graphics; [Measured](#measured) has the details and the
+The Qwen3-VL-8B times are from a desktop with a Radeon RX 7900 XT, the rest from a laptop with
+integrated graphics; [Measured](#measured) has the details and the
 weak spots.
 
 Press **Ctrl+Alt+Space** for the command bar. Type while a task runs to steer it. Up and Down
@@ -99,34 +103,47 @@ aloud. `--dry-run` shows what it would do and sends no clicks or keys.
 
 ## The local model
 
-Clippy Clappy is tuned for **GUI-Owl-1.5-4B-Instruct**, a 4B vision model trained to operate a
-screen, served by llama.cpp. It ships and downloads neither. You put three things in
+It runs on llama.cpp and ships and downloads no model. Two are known to work well:
+
+- **Qwen3-VL-8B-Instruct** does everything here, tasks of several steps included. It needs 8 GB
+  of free card memory.
+- **GUI-Owl-1.5-4B-Instruct**, trained to operate a screen, sees and points but does not plan. It
+  needs 4.2 GB, and is used when the 8B has no room.
+
+With both in place the one that fits is picked at each start. You put these in
 `%LOCALAPPDATA%\ClippyClappy`:
 
 | What | Where | Size | From |
 |---|---|---|---|
 | llama.cpp, the Windows Vulkan x64 build (every file in its zip) | `llama\` | about 80 MB unpacked | [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) |
-| `GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf` | `models\` | 2.50 GB | [mradermacher/GUI-Owl-1.5-4B-Instruct-i1-GGUF](https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-i1-GGUF) |
-| `GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf` (the part that sees) | `models\` | 0.84 GB | [mradermacher/GUI-Owl-1.5-4B-Instruct-GGUF](https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-GGUF) |
+| `Qwen3VL-8B-Instruct-Q4_K_M.gguf` | `models\` | 5.03 GB | [Qwen/Qwen3-VL-8B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF) |
+| `mmproj-Qwen3VL-8B-Instruct-F16.gguf` (the part that sees) | `models\` | 1.16 GB | the same page |
+| or `GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf` | `models\` | 2.50 GB | [mradermacher/GUI-Owl-1.5-4B-Instruct-i1-GGUF](https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-i1-GGUF) |
+| and `GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf` | `models\` | 0.84 GB | [mradermacher/GUI-Owl-1.5-4B-Instruct-GGUF](https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-GGUF) |
 
 ```powershell
 $root = "$env:LOCALAPPDATA\ClippyClappy"
 New-Item -ItemType Directory -Force "$root\llama", "$root\models" | Out-Null
 # unpack the llama.cpp Vulkan zip into $root\llama, then:
-curl.exe -L -o "$root\models\GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf" https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-i1-GGUF/resolve/main/GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf
-curl.exe -L -o "$root\models\GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf" https://huggingface.co/mradermacher/GUI-Owl-1.5-4B-Instruct-GGUF/resolve/main/GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf
+$from = "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main"
+curl.exe -L -o "$root\models\Qwen3VL-8B-Instruct-Q4_K_M.gguf" "$from/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+curl.exe -L -o "$root\models\mmproj-Qwen3VL-8B-Instruct-F16.gguf" "$from/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
 clippy-clappy --doctor
 ```
 
-The model and llama.cpp have their own licenses; read them on their pages. Other GGUF vision
-models in `models\` work too (after GUI-Owl it prefers Fara 1.5, MAI-UI, Holo2 and Qwen3-VL, in
-that order).
+Model files another program already keeps need no second copy: put their paths in
+`models\elsewhere.txt`, one a line.
+
+The models and llama.cpp have their own licenses; read them on their pages. Other GGUF vision
+models in `models\` work too (after these two it prefers Fara 1.5, MAI-UI and Holo2, in that
+order), without the planning.
 
 The server is started hidden when a task first needs it, with the whole model on the graphics
 card. Until then the program is ready at once and the model uses no memory. `--server-start` starts it ahead of time and leaves it running.
 
 It goes on one card or the CPU, never split and never spilled into shared memory: the card the
-screen is on when the model fits in its free memory (its files plus 1 GiB), else the CPU. A
+screen is on when the model fits in the memory no program is using (its files plus 1 GiB, 2 GiB
+for the 8B), else the CPU. A
 server on the CPU moves to the card at the next `--server-start` once there is room, while it
 is answering nobody. `--server-stop` ends it and frees its memory at once. `CLIPPY_CLAPPY_DEVICE`
 names where it runs: `cpu`, a device (`Vulkan1`) or part of a card's name.
@@ -230,10 +247,26 @@ GUI-Owl-1.5-4B Q4_K_M with the f16 mmproj on llama-server.
 | Pointing at 28 things on three crowded test pages, pictures 960 px wide | 23 of 28 right, 0.4 s each (640 px: 18 of 28) |
 | Model speed there, a 380-token text answered in 200 tokens | 168 tokens/s writing, 1.0 to 1.2 s in all |
 
-**Where it is weak.** The reflexes carry it. With them off (`--no-reflex`) the 4B model alone
-gets 15 of the same 45 practice-form tasks right, and a typing task only the model could do went
-wrong in 9 of 25 runs: it clicks the wrong thing. A command that names no control ("click the
-red icon"), a web page, or a game is that unreliable. The camera games are tested on pictures,
+**Whole tasks** (`tests/bench/bench.py`, Qwen3-VL-8B Q4_K_M on the desktop's RX 7900 XT, while
+other jobs kept the PC busy). 57 tasks in three windows, each checked by what the window ended up
+holding, not by what the program said:
+
+| | |
+|---|---|
+| Right, the last three runs before this release (small fixes between them) | 54, 56 and 56 of 57 |
+| First run ever on a window it was not made with (mail, calendar, tasks, settings) | 15 of 16 |
+| A whole task, thinking included | 1.3, 1.5 and 2.1 s median; the last with a 30B model at work on the same card |
+| Steps carried out | 95, 85 and 59 a minute, thinking included |
+| One question to the model | 0.2 to 0.6 s |
+
+Cloud assistants that work a computer publish other numbers for other tasks, and none of them was
+run on these. What can be said: this one runs on your PC, sends nothing out, and leaves your
+mouse alone.
+
+**Where it is weak.** A thing with no control behind it ("click the red icon", a drawing, a game)
+is found in the picture, and that is much less reliable: with the reflexes and the planner off
+(`--no-reflex`) the 4B model alone gets 15 of 45 practice-form tasks right. The planner sometimes
+adds one too many, and a task over several apps is little tested. The camera games are tested on pictures,
 not yet on a person at a webcam. A bigger or a cloud model does better and costs more.
 
 ## Safety: what it does, and where it stops
@@ -241,7 +274,9 @@ not yet on a person at a webcam. A bigger or a cloud model does better and costs
 Clippy Clappy uses **your real pointer and keyboard on your real desktop**. Watch it, and take
 over whenever you like:
 
-- **Move the mouse, click or press a key** and it pauses. **Esc twice** ends the task.
+- **Move the mouse, click or press a key** and it pauses. A task that works through the
+  window's controls leaves the pointer to you: there a click or a key pauses it. **Esc twice**
+  ends the task.
 - **Private windows.** Password managers (KeePass, 1Password, Bitwarden and others), the
   Windows credential prompt and any program you name with `--private` are painted black before
   a frame is scaled, encoded or sent to any model, and are never clicked or typed into.
@@ -281,7 +316,8 @@ Neither is Microsoft's Clippy. This project is not affiliated with or endorsed b
 git clone https://github.com/Wrumple/clippy-clappy
 cd clippy-clappy
 cargo build --release                        # the program lands in target\release
-cargo test                                   # unit tests, under a second, nothing on screen
+cargo test                                   # unit tests, a few seconds, nothing on screen
+python tests\bench\bench.py                  # 57 real tasks in their own windows, scored; needs the 8B model
 cargo clippy --all-targets -- -D warnings    # the Rust linter, no relation
 ```
 

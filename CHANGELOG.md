@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.18.0
+
+Whole tasks. It works out the steps itself and does them without your mouse.
+
+- **Say what you want done, not where to click.** "fill in the delivery for Ann Lee, 12 Elm Road,
+  Bergen, Norway, with express shipping and gift wrap", "move the dentist to Thursday at 14:30",
+  "answer Kai that I am in on Sunday". The model reads the window's controls as a list of names,
+  writes the next steps, and each step finds its control by name when its turn comes: one answer
+  goes through a menu that was not open yet. When a page opens it reads again.
+- **Your pointer stays yours.** Steps go through Windows' accessibility interface, so the window
+  may be covered. Pointer and keys are used only for a control that offers no other way.
+- **One model for everything: Qwen3-VL-8B.** It plans, points, reads and talks. On crowded test
+  pages it pointed right 42 of 42 times, as GUI-Owl-1.5-4B did, and it turned down 42 of 42 wrong
+  spots where GUI-Owl turned down 35. GUI-Owl is still used when the card has no room for the 8B.
+  `models\elsewhere.txt` names model files that another program already keeps.
+- **It checks itself.** Before it looks any further it asks whether the task is finished, and a
+  "done" that comes too early is doubted once. A change you asked for once is not made twice.
+- **It does less by itself.** Send, delete, clear, order and the like are pressed only when your
+  words ask for them; otherwise that button is left to you, and it says so. It never fills in an
+  address or a number you did not give. Paying still asks in a box first.
+- **Talk or task.** A sentence no rule knows is put to the model in one word: "make it compact
+  and no sounds please" is now done, "it is raining today" still gets a reply.
+- **Steer it on the way.** A word typed or said while it works changes the task from the next step.
+- **It no longer loads onto a full card.** llama.cpp says how much one program could have, not
+  what is unused: with 12.8 GB held by another program's model it said 19.6 of 20 GB free, and
+  both models crawled. Windows is asked now.
+- **Presses on a covered window took 2 seconds each** and often did nothing: Windows was first
+  trying to bring the window to the front. They take 5 to 60 ms.
+- **`--window <handle>`** does a task in one window, in the background, with `--once`.
+- **A benchmark**, `tests/bench/bench.py`: 57 tasks in a form, a web shop and a mail, calendar and
+  tasks page, checked by what the window ended up holding.
+
 ## 0.17.0
 
 It opens what you meant, and it no longer clicks a thing that is not there.

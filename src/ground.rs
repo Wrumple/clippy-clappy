@@ -221,6 +221,21 @@ pub fn focused_edit_control() -> Option<HWND> {
     }
 }
 
+/// Send a message and wait for its answer, for two seconds at most.
+pub fn ask_window(h: HWND, msg: u32, w: usize, l: isize) -> Option<usize> {
+    let mut out = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(h, msg, windows::Win32::Foundation::WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2_000, Some(&mut out))
+    };
+    (sent.0 != 0).then_some(out)
+}
+
+/// Make `text` all that an edit control holds ([`insert_text_in_edit`] over everything in it).
+pub fn replace_text_in_edit(h: HWND, text: &str) -> bool {
+    const EM_SETSEL: u32 = 0x00B1;
+    ask_window(h, EM_SETSEL, 0, -1).is_some() && insert_text_in_edit(h, text)
+}
+
 /// Put `text` at the caret of an edit control (replacing its selection) in one message, the
 /// way a paste does but without touching the clipboard. `false` when the control took
 /// nothing (read-only, or a window this process may not message): the caller types instead.

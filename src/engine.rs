@@ -6,7 +6,7 @@
 //! - Direct UIA InvokePattern + `wait_for` + screen-change settle detection + stuck-loop self-recovery.
 
 use crate::actions::{self, ActionHooks};
-use crate::capture::{FramePoll, Monitor, Rect, ScreenStream, monitors};
+use crate::capture::{self, FramePoll, Monitor, Rect, ScreenStream, monitors};
 use crate::composer::FloatingComposer;
 use crate::config::{BackendKind, RunConfig, Speed};
 use crate::draw;
@@ -14,6 +14,7 @@ use crate::ground;
 use crate::local_server::{self, DEFAULT_LOCAL_PORT, ManagedLlamaServer};
 use crate::marks;
 use crate::overlay::{ClappyOverlay, OverlayHandle, Shape, StatusMode, verify_live_window};
+use crate::planner;
 use crate::playbook;
 use crate::providers::{
     self, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
@@ -99,7 +100,7 @@ fn boot_managed_server(
         "[server] starting local Vulkan llama-server ({}) on 127.0.0.1:{DEFAULT_LOCAL_PORT}...",
         assets.model_name
     );
-    let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, 4096)?;
+    let srv = ManagedLlamaServer::start(&assets, DEFAULT_LOCAL_PORT, assets.ctx_size())?;
     let model = override_model
         .map(str::to_string)
         .unwrap_or_else(|| srv.model_name.clone());
@@ -141,7 +142,7 @@ pub fn start_local_server_detached() -> Result<(), String> {
     let t0 = Instant::now();
     // the server outlives this program: it must not hold the pipes this program was given
     local_server::keep_std_handles_from_children();
-    let srv = ManagedLlamaServer::start_detached(&assets, DEFAULT_LOCAL_PORT, 4096)?;
+    let srv = ManagedLlamaServer::start_detached(&assets, DEFAULT_LOCAL_PORT, assets.ctx_size())?;
     println!(
         "Started local llama-server ({}) on http://127.0.0.1:{} in {} ms on {}",
         srv.model_name,
@@ -165,6 +166,13 @@ pub fn stop_local_server() -> Result<(), String> {
 /// Main entrypoint: runs 0-ms reflexes immediately, otherwise boots/connects the local Vulkan or
 /// cloud vision model and runs the hybrid Magnetic-Snap + Zoom-Refine control loop.
 pub fn run(mut cfg: RunConfig) -> Result<(), String> {
+    if cfg.once
+        && cfg.window.is_some()
+        && let Some(prompt) = &cfg.initial_prompt
+    {
+        return run_in_window(&cfg, prompt);
+    }
+
     if cfg.once
         && cfg.use_reflexes
         && let Some(prompt) = &cfg.initial_prompt
@@ -286,7 +294,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
             && let Ok(srv) = local_server::ManagedLlamaServer::start_detached(
                 &assets,
                 DEFAULT_LOCAL_PORT,
-                4096,
+                assets.ctx_size(),
             )
         {
             srv.detach();
@@ -822,7 +830,17 @@ pub fn execute_task_events(
     }
 
     // 0. Conversational & Active-Agent Inspection Fast-Paths
-    match reflex::classify_intent(prompt) {
+    let mut intent = reflex::classify_intent(prompt);
+    // No rule knows the sentence. A model that plans says whether it asks for something.
+    let mut guessed = false;
+    if intent == Intent::Chat && cfg.use_reflexes && prompt.split_whitespace().count() > 1 {
+        wait_for_model(session, on_event)?;
+        if session.plans() && planner::wants_doing(prompt, session) {
+            intent = Intent::Action;
+            guessed = true;
+        }
+    }
+    match intent {
         Intent::InspectActive => {
             ov.set_status(StatusMode::Acting, "Reading window");
             let snap = crate::agent_inspect::inspect_window(
@@ -1209,6 +1227,31 @@ pub fn execute_task_events(
         }
     }
 
+    // 1d'. The planner: the task worked out over the window's controls, when the model can plan.
+    // It comes after the instant match below for a one-step command, before it for the rest.
+    let look_only = !cfg.hybrid_grounding || !cfg.use_reflexes || is_about_looks(&active_prompt);
+    macro_rules! plan_here {
+        () => {
+            if !look_only {
+                wait_for_model(session, on_event)?;
+                match run_planner(cfg, &active_prompt, session, monitor_rect, tk, ov, steer_rx, echo_stdout, on_event) {
+                    Some(Ok(said)) => {
+                        ov.set_status(StatusMode::Listening, session.label());
+                        ov.set_caption(&said);
+                        if let Some(sp) = speaker {
+                            sp.speak(&said);
+                        }
+                        return Ok(());
+                    }
+                    Some(Err(why)) => return Err(say(why, on_event)),
+                    // It only might have been a task: never one to click about for.
+                    None if guessed => return Err(say("Can't do that here".into(), on_event)),
+                    None => {}
+                }
+            }
+        };
+    }
+
     // 1d. Tier-1 Instant Rust UIA Scorer (~25 ms) + Compact Top-6 `localdive` Router (~280 ms):
     // Only invokes the model when pre-scoring finds relevant candidates (0 ms overhead on visual/spatial tasks!).
     let lower_p = active_prompt.to_ascii_lowercase();
@@ -1223,6 +1266,9 @@ pub fn execute_task_events(
         ]
         .iter()
         .any(|w| lower_p.contains(w));
+    if is_visual_or_multistep {
+        plan_here!();
+    }
     if !is_visual_or_multistep
         && let Some(fg) = ground::resolve_window("foreground", &cfg.extra_private)
     {
@@ -1279,6 +1325,8 @@ pub fn execute_task_events(
             });
             return Ok(());
         }
+
+        plan_here!();
 
         // Tier-1b: Compact Top-6 `localdive` single-pass router (~250-400 ms, ~50 tokens!).
         if !scored.is_empty() {
@@ -1846,6 +1894,151 @@ fn by_its_look(what: &str) -> bool {
         "one", "video", "result", "link", "button", "menu", "tab", "file", "email", "message", "page",
     ];
     what.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| LOOK.contains(&w))
+}
+
+/// Said by how it looks or where it is, which a list of controls does not tell: "the red one in
+/// the corner", "drag the box to the left".
+fn is_about_looks(task: &str) -> bool {
+    const LOOK: &[&str] = &[
+        "corner", "icon", "logo", "drag", "draw", "circle", "highlight", "annotate", "picture of", "photo of", "image of", "pixel",
+        "on the left", "on the right", "at the top", "at the bottom", "in the middle", "under the", "next to the", "above the", "below the",
+    ];
+    let low = task.to_lowercase();
+    LOOK.iter().any(|w| low.contains(w))
+}
+
+struct SessionBrain<'a>(&'a mut dyn VisionModelSession);
+
+impl planner::Brain for SessionBrain<'_> {
+    fn can_say(&self) -> bool {
+        true
+    }
+
+    fn says_yes(&mut self, messages: &[(&str, &str)]) -> Option<bool> {
+        let said = self.0.plan(messages, r#"root ::= "yes" | "no""#)?.ok()?;
+        Some(said.trim() == "yes")
+    }
+
+    fn answer(&mut self, messages: &[(&str, &str)]) -> Result<String, String> {
+        self.0.plan(messages, planner::GRAMMAR).unwrap_or_else(|| Err("this model does not plan".into()))
+    }
+}
+
+/// The task over the window's controls. `None`: not one for it (the model does not plan, the
+/// window says nothing about itself, or nothing in it fits and a picture may show more).
+#[allow(clippy::too_many_arguments)]
+fn run_planner(
+    cfg: &RunConfig,
+    task: &str,
+    session: &mut dyn VisionModelSession,
+    monitor: Rect,
+    tk: &TakeoverHandle,
+    ov: &OverlayHandle,
+    steer_rx: Option<&mpsc::Receiver<String>>,
+    echo_stdout: bool,
+    on_event: &mut dyn FnMut(TaskEvent),
+) -> Option<Result<String, String>> {
+    if !session.plans() {
+        return None;
+    }
+    let t0 = Instant::now();
+    let mut steer = || -> Result<Option<String>, String> {
+        let mut more = Vec::new();
+        for line in steer_rx.into_iter().flat_map(|rx| rx.try_iter()) {
+            match line.trim() {
+                "" => {}
+                s if ["stop", "cancel"].iter().any(|w| s.eq_ignore_ascii_case(w)) => return Err("stopped by user".into()),
+                s if ["quit", "exit"].iter().any(|w| s.eq_ignore_ascii_case(w)) => {
+                    tk.kill("user quit");
+                    return Err("stopped by user".into());
+                }
+                s => more.push(s.to_string()),
+            }
+        }
+        Ok((!more.is_empty()).then(|| more.join(". ")))
+    };
+    let mut hooks = ReflexHooks { overlay: ov.clone() };
+    let mut hands = |h: planner::Hand| -> Result<(), String> {
+        let act = match h {
+            planner::Hand::Click { x, y, count } => {
+                actions::Action::Click { x, y, button: "left".into(), count, normalized: false }
+            }
+            planner::Hand::Type(text) => actions::Action::Type { text },
+            planner::Hand::Keys(combo) => actions::Action::Keys { combo: combo.into() },
+        };
+        let out = actions::run_batch(&[act], monitor, cfg.speed, tk, &cfg.extra_private, cfg.dry_run, &mut hooks);
+        tk.arm_hands_off();
+        out.stopped.map_or(Ok(()), Err)
+    };
+    let background = cfg.window.is_some();
+    let mut desk = planner::WinDesk::new(
+        cfg.window,
+        tk,
+        &cfg.extra_private,
+        cfg.dry_run,
+        if background { None } else { Some(&mut hands) },
+        &mut steer,
+    );
+    // Its own steps leave the pointer alone, so moving it is no takeover. A click or a key is: the
+    // window in front, which the steps go to, may be another one after it.
+    if !background {
+        if let Err(why) = capture::ensure_desktop_ready() {
+            return Some(Err(why));
+        }
+        tk.arm_hands_off();
+    }
+    ov.set_status(StatusMode::Acting, "Working");
+    let mut first_ms = None;
+    let out = planner::run(task, &mut desk, &mut SessionBrain(session), &mut |line| {
+        first_ms.get_or_insert(t0.elapsed().as_millis());
+        ov.set_status(StatusMode::Acting, line);
+        on_event(TaskEvent::Status(sentence(line)));
+    });
+    tk.set_armed(false);
+    let ms = t0.elapsed().as_millis();
+    eprintln!("[plan] {} steps, {} questions, first step {} ms, all {ms} ms", out.done.len(), out.turns, first_ms.unwrap_or(0));
+    let said = out.done.iter().map(|d| sentence(d)).collect::<Vec<_>>().join(". ");
+    match out.end {
+        // A dry run presses nothing, so the window never moves on: what it would do first is the answer.
+        planner::End::Cant(_) if cfg.dry_run && !out.done.is_empty() => {
+            on_event(TaskEvent::Action { text: said.clone(), ms, tier: "plan" });
+            Some(Ok(said))
+        }
+        planner::End::Done => {
+            let said = if said.is_empty() { "Nothing to do: it is like that already".into() } else { said };
+            if echo_stdout {
+                println!("[plan {ms}ms] {said}");
+            }
+            on_event(TaskEvent::Action { text: said.clone(), ms, tier: "plan" });
+            Some(Ok(said))
+        }
+        planner::End::Stopped(why) => Some(Err(if said.is_empty() { why } else { format!("{said}. {why}") })),
+        // Nothing here fits: the picture may show what the controls don't say.
+        planner::End::Cant(_) if out.done.is_empty() && !background => None,
+        planner::End::Cant(need) if out.done.is_empty() => Some(Err(format!("Can't do that here: {need}"))),
+        planner::End::Cant(need) => Some(Err(format!("{said}. Couldn't finish: {need}"))),
+    }
+}
+
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// One task in one window, wherever that window is and with the pointer left to its owner
+/// (`--window`).
+fn run_in_window(cfg: &RunConfig, prompt: &str) -> Result<(), String> {
+    let mut session = crate::providers::lazy::LazySession::new(cfg.clone());
+    session.ensure()?;
+    if !session.plans() {
+        return Err("--window needs a model that plans (Qwen3-VL-8B)".into());
+    }
+    let takeover = TakeoverWatch::start()?;
+    let ov = OverlayHandle::disabled();
+    let monitor = monitors().first().map(|m| m.rect).unwrap_or_default();
+    run_planner(cfg, prompt, &mut session, monitor, &takeover.handle(), &ov, None, true, &mut |_| {})
+        .unwrap_or_else(|| Err("Can't do that here".into()))
+        .map(|_| ())
 }
 
 /// What a click has to agree with. A small model asked to click always clicks: asked first
@@ -2754,14 +2947,20 @@ mod tests {
     use super::*;
 
     /// The gate against pages with known places (`CLAPPY_PAGES`: a folder of `<page>.bgra` at
-    /// 1920 px wide and `targets.json`), with the model that is running.
+    /// 1920 px wide and `targets.json`), with the model that is running, or the one at
+    /// `CLAPPY_ENDPOINT` called `CLAPPY_MODEL`.
     #[test]
     #[ignore = "needs the model server and pages to look at"]
     fn gate_on_pages() {
         let dir = std::path::PathBuf::from(std::env::var("CLAPPY_PAGES").unwrap());
         let _com = crate::capture::ComMtaGuard::enter();
         let all: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("targets.json")).unwrap()).unwrap();
-        let mut session = crate::providers::lazy::LazySession::new(RunConfig { local_only: true, ..RunConfig::default() });
+        let mut session = crate::providers::lazy::LazySession::new(RunConfig {
+            local_only: true,
+            endpoint: std::env::var("CLAPPY_ENDPOINT").ok(),
+            model: std::env::var("CLAPPY_MODEL").ok(),
+            ..RunConfig::default()
+        });
         session.ensure().unwrap();
         let enc = crate::capture::WicEncoder::new().unwrap();
         let (mut kept, mut right, mut stopped, mut wrong, mut unseen, mut absent) = (0, 0, 0, 0, 0, 0);

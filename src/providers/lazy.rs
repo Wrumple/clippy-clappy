@@ -151,6 +151,14 @@ impl VisionModelSession for LazySession {
         self.inner.as_ref()?.yes(jpeg, question)
     }
 
+    fn plan(&self, messages: &[(&str, &str)], grammar: &str) -> Option<Result<String, String>> {
+        self.inner.as_ref()?.plan(messages, grammar)
+    }
+
+    fn plans(&self) -> bool {
+        self.inner.as_ref().is_some_and(|s| s.plans())
+    }
+
     fn push_feedback(&mut self, note: &str) {
         match self.inner.as_mut() {
             Some(s) => s.push_feedback(note),

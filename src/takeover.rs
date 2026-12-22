@@ -148,6 +148,8 @@ struct Shared {
     paused: AtomicBool,
     killed: AtomicBool,
     armed: AtomicBool,
+    /// A moved mouse is a takeover. Not while the task leaves the pointer alone.
+    moves: AtomicBool,
     state: Mutex<TakeoverState>,
     on_event: Mutex<Option<EventCallback>>,
 }
@@ -158,6 +160,7 @@ impl Shared {
             paused: AtomicBool::new(false),
             killed: AtomicBool::new(false),
             armed: AtomicBool::new(false),
+            moves: AtomicBool::new(true),
             state: Mutex::new(TakeoverState::default()),
             on_event: Mutex::new(None),
         }
@@ -208,7 +211,15 @@ impl TakeoverHandle {
         {
             s.mouse_accum = 0;
         }
+        self.shared.moves.store(true, Ordering::Release);
         self.shared.armed.store(armed, Ordering::Release);
+    }
+
+    /// Armed for a click or a key, while the pointer is the user's to move: for steps that go
+    /// through the window's controls.
+    pub fn arm_hands_off(&self) {
+        self.set_armed(true);
+        self.shared.moves.store(false, Ordering::Release);
     }
 
     pub fn resume(&self) {
@@ -378,6 +389,8 @@ fn run_raw_input_loop(
                     let btn = unsafe { m.Anonymous.Anonymous.usButtonFlags };
                     if (btn & BUTTON_DOWN_MASK) != 0 {
                         st.on_real_mouse_button()
+                    } else if !shared.moves.load(Ordering::Acquire) {
+                        TakeoverEvent::None
                     } else if (m.usFlags.0 & MOUSE_MOVE_ABSOLUTE_FLAG) != 0 {
                         st.on_real_abs_mouse_move(m.lLastX, m.lLastY, now)
                     } else if m.lLastX != 0 || m.lLastY != 0 {
