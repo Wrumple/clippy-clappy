@@ -17,7 +17,7 @@ A cloud model can stand in. It is one small Rust exe with no account and no tele
 
 Each command runs in real time on a practice form, next to the time the program measured. The
 first six use no model. The red circle is a drawing with no control behind it, so a 4B vision
-model on the PC's own graphics card finds it. [The full video](assets/demo.mp4) is 36 seconds.
+model on the PC's own graphics card finds it. [The full video](assets/demo.mp4) is 34 seconds.
 
 ## Quick start
 
