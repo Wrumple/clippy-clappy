@@ -61,6 +61,7 @@ set an API key for a cloud one.
 | "type salt and pepper and press enter" | **No model.** The words as said, "and" included | 15 to 40 ms |
 | "draw a cat next to a red house", "draw 3 stars in paint" | **No model.** A drawing on your screen, or a picture opened in Paint | under 20 ms to start drawing |
 | "circle the save button", "highlight every price", "draw an arrow to the total" | **No model** when Windows lists it or OCR reads it. **Model** for a thing with no name on it | 0.1 to 0.2 s |
+| "open egde", "ok open edge", "open this cord" | **No model.** What it nearly says, when only one app, folder or site is that near | 15 to 30 ms |
 | "close notepad", "quit spotify", "close all chrome windows" | **No model.** The app's own windows, as their X button would (the app still asks to save) | about 20 ms |
 | "Open Settings and check Windows Update" | **Model.** The app is opened first, then the model looks at the screen and clicks, step by step | 1.4 to 3.8 s a step |
 | "what does this say?" | **Model.** The front window's text and a picture | one reply |
@@ -183,7 +184,9 @@ A sentence goes down these steps and stops at the first one that can settle it:
 3. **The vision loop.** A frame of the screen goes to the model, which answers with a click, a
    key or text. A click is moved onto the control Windows reports under it, or presses that
    control directly. Windows' own OCR stands in for apps that list no controls. When a click
-   changes nothing, the next frame carries numbered marks and a 2x close-up of the spot.
+   changes nothing, the next frame carries numbered marks and a 2x close-up of the spot. In a
+   one-step command the local model is asked first whether the thing is there, then whether the
+   ringed spot is it: without a yes nothing is pressed.
 
 Drawings are the outlines of your PC's own emoji font (Segoe UI Emoji, about 1,300 pictures by
 name), drawn stroke by stroke and filled. Two or more are set out as a scene: things that stand

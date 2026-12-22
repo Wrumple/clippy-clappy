@@ -1146,6 +1146,21 @@ pub fn execute_task_events(
         }
     }
 
+    // 1b'. "open X" that is no app, folder or site, with nothing on the screen called that: said,
+    // and nothing is pressed. A model sent to look for it clicks something else ("open hedge"
+    // pressed a picture of a penguin).
+    let one_step = !reflex::several_steps(&prompt.to_ascii_lowercase());
+    let aimed = reflex::aimed_at(prompt);
+    let named = rest_of_task.is_none().then(|| reflex::open_request(prompt)).flatten().filter(|r| r.strong);
+    if cfg.use_reflexes
+        && one_step
+        && let (Some(req), Some(what)) = (&named, &aimed)
+        && !by_its_look(what)
+        && marks::find(&req.name, false, monitor_rect, &cfg.extra_private).is_empty()
+    {
+        return Err(say(format!("Can't find \"{}\"", req.name), on_event));
+    }
+
     // What is left needs the model: it loads while an app is opened and the window is read.
     session.prepare();
 
@@ -1406,6 +1421,21 @@ pub fn execute_task_events(
         session.push_feedback(&hint);
     }
 
+    // A command of one step is held to what is really there (`Gate`).
+    let gate = Gate::of(&active_prompt, aimed.filter(|_| !did_prelaunch), one_step && !did_prelaunch);
+    if let Gate::Thing(what) = &gate {
+        ov.set_status(StatusMode::Acting, "Looking");
+        if let FramePoll::Frame(f) = stream.next_frame(true)?
+            && let Some(p) = session.yes(&f.jpeg, &format!("Is this on the screen: {what}? Answer yes or no."))
+        {
+            eprintln!("[gate] {what:?} on the screen: {p:.2}");
+            if p < 0.5 {
+                return Err(say(format!("Can't see \"{what}\" on the screen"), on_event));
+            }
+        }
+    }
+    let mut clicked_once = false;
+
     for step_idx in 1..=cfg.max_steps {
         // Non-blocking mid-task user steering (OpenDive pattern): type anytime while running!
         if let Some(rx) = steer_rx {
@@ -1636,6 +1666,26 @@ pub fn execute_task_events(
                 &active_prompt,
                 recovery_turn,
             );
+            // Before a click the model looks at the very spot: only a yes presses it.
+            if let Some((x, y)) = click_point(&refined, monitor_rect)
+                && let Some(ask) = gate.question()
+                && let Ok(spot) = stream.ringed(x, y)
+                && let Some(p) = session.yes(&spot, &ask)
+            {
+                eprintln!("[gate] ({x},{y}): {p:.2}");
+                if p < gate.sure() {
+                    ov.set_status(StatusMode::Listening, session.label());
+                    if clicked_once {
+                        return Ok(()); // the step asked for is done; the model was wandering on
+                    }
+                    let why = match &gate {
+                        Gate::Thing(what) => format!("Not sure which one is \"{what}\""),
+                        _ => format!("Not sure how to do \"{}\"", active_prompt.trim()),
+                    };
+                    return Err(say(why, on_event));
+                }
+                clicked_once = true;
+            }
             sig_this_step.push_str(&refined.name);
             sig_this_step.push(':');
             sig_this_step.push_str(&refined.args.to_string());
@@ -1785,6 +1835,74 @@ pub fn execute_task_events(
 
     ov.set_status(StatusMode::Listening, session.label());
     Err(format!("reached max steps ({})", cfg.max_steps))
+}
+
+/// Words that say what a thing looks like or where it is: only a look finds it.
+fn by_its_look(what: &str) -> bool {
+    const LOOK: &[&str] = &[
+        "red", "blue", "green", "yellow", "orange", "purple", "pink", "black", "white", "grey", "gray", "brown", "icon", "picture",
+        "image", "photo", "logo", "arrow", "circle", "square", "round", "left", "right", "top", "bottom", "middle", "center", "corner",
+        "first", "second", "third", "last", "next", "previous", "big", "small", "under", "above", "below", "beside", "this", "that", "it",
+        "one", "video", "result", "link", "button", "menu", "tab", "file", "email", "message", "page",
+    ];
+    what.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| LOOK.contains(&w))
+}
+
+/// What a click has to agree with. A small model asked to click always clicks: asked first
+/// whether the thing is there, and then about the ringed spot, it stopped 50 of 52 wrong clicks
+/// and none of 21 right ones, for a quarter of a second.
+enum Gate {
+    /// "click the red penguin": the thing itself.
+    Thing(String),
+    /// "turn on bluetooth": what the click has to lead to.
+    Goal(String),
+    /// Several steps, or words to type and drag: a click need not look like the whole of it.
+    Open,
+}
+
+impl Gate {
+    fn of(prompt: &str, aimed: Option<String>, one_step: bool) -> Gate {
+        let low = reflex::strip_conversational_wrappers(prompt).to_ascii_lowercase();
+        let by_hand = ["type ", "enter ", "write ", "search ", "find ", "look up ", "scroll", "drag ", "fill ", "swipe ", "hover ", "move "];
+        if !one_step || by_hand.iter().any(|v| low.starts_with(v)) {
+            return Gate::Open;
+        }
+        match aimed {
+            Some(what) => Gate::Thing(what),
+            None => Gate::Goal(prompt.trim().to_string()),
+        }
+    }
+
+    fn question(&self) -> Option<String> {
+        match self {
+            Gate::Thing(what) => Some(format!("A red ring marks one spot. Is the thing in the ring this: {what}? Answer yes or no.")),
+            Gate::Goal(goal) => Some(format!(
+                "A red ring marks one spot. The user said: \"{goal}\". Is clicking the thing in the ring the way to do that? Answer yes or no."
+            )),
+            Gate::Open => None,
+        }
+    }
+
+    fn sure(&self) -> f32 {
+        match self {
+            Gate::Goal(_) => 0.82,
+            _ => 0.5,
+        }
+    }
+}
+
+/// Where a turn's first click goes, in screen pixels.
+fn click_point(tc: &ToolCall, monitor: Rect) -> Option<(i32, i32)> {
+    if tc.name != "run_actions" {
+        return None;
+    }
+    tc.args["actions"].as_array()?.iter().find_map(|a| {
+        if !matches!(a["kind"].as_str()?, "click" | "double_click" | "right_click") {
+            return None;
+        }
+        let norm = a["normalized"].as_bool().unwrap_or(true);
+        Some(actions::resolve_point(a["x"].as_i64()? as i32, a["y"].as_i64()? as i32, norm, monitor))
+    })
 }
 
 /// A look at a new frame slower than this is a chip that can't take the bigger picture.
@@ -1964,6 +2082,9 @@ fn point_with_model(
     };
     wait_for_model(session, on_event)?;
     let lost = || format!("Can't see \"{what}\"");
+    if session.yes(&f.jpeg, &format!("Is this on the screen: {what}? Answer yes or no.")).is_some_and(|p| p < 0.5) {
+        return Err(lost());
+    }
     let (nx, ny, ms) = session.refine_click_crop(&f.jpeg, what).ok_or_else(lost)?;
     let (mut x, mut y) = actions::resolve_point(nx, ny, true, screen);
     let mut close_ms = 0;
@@ -2631,6 +2752,42 @@ fn format_tool_outcome_lines(result: &Value, dry_run: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate against pages with known places (`CLAPPY_PAGES`: a folder of `<page>.bgra` at
+    /// 1920 px wide and `targets.json`), with the model that is running.
+    #[test]
+    #[ignore = "needs the model server and pages to look at"]
+    fn gate_on_pages() {
+        let dir = std::path::PathBuf::from(std::env::var("CLAPPY_PAGES").unwrap());
+        let _com = crate::capture::ComMtaGuard::enter();
+        let all: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("targets.json")).unwrap()).unwrap();
+        let mut session = crate::providers::lazy::LazySession::new(RunConfig { local_only: true, ..RunConfig::default() });
+        session.ensure().unwrap();
+        let enc = crate::capture::WicEncoder::new().unwrap();
+        let (mut kept, mut right, mut stopped, mut wrong, mut unseen, mut absent) = (0, 0, 0, 0, 0, 0);
+        for (page, targets) in all.as_object().unwrap() {
+            let px = std::fs::read(dir.join(format!("{page}.bgra"))).unwrap();
+            let img = crate::capture::Image { w: 1920, h: (px.len() / 7680) as u32, px };
+            let frame = enc.encode_jpeg(&crate::capture::downscale_fast(&img, 960, img.h / 64 * 32), 80).unwrap();
+            let list = targets.as_array().unwrap();
+            let mid = |t: &serde_json::Value| (((t[1].as_f64().unwrap() + t[3].as_f64().unwrap()) / 2.0) as i32, ((t[2].as_f64().unwrap() + t[4].as_f64().unwrap()) / 2.0) as i32);
+            for (i, t) in list.iter().enumerate().step_by(2) {
+                let gate = Gate::Thing(t[0].as_str().unwrap().into());
+                let ask = |at: (i32, i32)| session.yes(&enc.encode_jpeg(&crate::capture::ring_spot(&img, at.0, at.1, 100), 85).unwrap(), &gate.question().unwrap()).unwrap() >= gate.sure();
+                right += 1;
+                kept += usize::from(ask(mid(t)));
+                wrong += 1;
+                stopped += usize::from(!ask(mid(&list[(i + list.len() / 2) % list.len()])));
+            }
+            for what in ["the penguin", "hedge", "the Netflix link", "a photo of a dog", "the blue car", "the Start recording button"] {
+                absent += 1;
+                unseen += usize::from(session.yes(&frame, &format!("Is this on the screen: {what}? Answer yes or no.")).unwrap() < 0.5);
+            }
+        }
+        eprintln!("right clicks kept {kept}/{right}, wrong stopped {stopped}/{wrong}, absent things said to be absent {unseen}/{absent}");
+        assert!(kept * 10 >= right * 9 && stopped * 10 >= wrong * 8 && unseen * 10 >= absent * 8);
+    }
+
 
     #[test]
     fn a_repeated_click_ends_the_task_unless_the_task_asks_for_repeats() {

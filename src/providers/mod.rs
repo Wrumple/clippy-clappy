@@ -85,6 +85,12 @@ pub trait VisionModelSession {
         None
     }
 
+    /// How sure the model is that the answer to `question` about this picture is yes, 0 to 1.
+    /// `None`: this model can't be asked that way, and is not held to it.
+    fn yes(&self, _jpeg: &[u8], _question: &str) -> Option<f32> {
+        None
+    }
+
     /// Inject loop/no-op recovery feedback into the next turn.
     fn push_feedback(&mut self, _note: &str) {}
 

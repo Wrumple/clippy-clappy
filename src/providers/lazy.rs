@@ -147,6 +147,10 @@ impl VisionModelSession for LazySession {
         self.inner.as_ref()?.refine_click_crop(crop_jpeg, action_hint)
     }
 
+    fn yes(&self, jpeg: &[u8], question: &str) -> Option<f32> {
+        self.inner.as_ref()?.yes(jpeg, question)
+    }
+
     fn push_feedback(&mut self, note: &str) {
         match self.inner.as_mut() {
             Some(s) => s.push_feedback(note),

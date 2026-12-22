@@ -985,12 +985,66 @@ impl VisionModelSession for GuiOwlSession {
         self.short_answer(&body)
     }
 
+    fn yes(&self, jpeg: &[u8], question: &str) -> Option<f32> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        let body = json!({
+            "model": self.resolved.model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}},
+                    {"type": "text", "text": question}
+                ]
+            }],
+            "temperature": 0.0,
+            "max_tokens": 1,
+            "logprobs": true,
+            "top_logprobs": 12,
+            "cache_prompt": true,
+            "stream": false,
+        });
+        let headers = self.auth_headers();
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (status, raw) = self
+            .client
+            .post_json_sse(&self.resolved.endpoint, &hdr_refs, &body.to_string(), Duration::from_secs(20), &mut |_| {})
+            .ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        yes_of(&serde_json::from_str::<Value>(&raw?).ok()?)
+    }
+
     fn tldr_reply(
         &mut self,
         snapshot_prompt: &str,
         on_token: &mut dyn FnMut(&str),
     ) -> Result<(String, u128), String> {
         self.tldr_reply_inner(snapshot_prompt, on_token)
+    }
+}
+
+/// The share of "yes" among the yes and no the first word could have been; a server that gives
+/// no odds is taken at its word.
+fn yes_of(answer: &Value) -> Option<f32> {
+    let choice = &answer["choices"][0];
+    let (mut yes, mut no) = (0.0f64, 0.0f64);
+    for t in choice["logprobs"]["content"][0]["top_logprobs"].as_array().into_iter().flatten() {
+        let p = t["logprob"].as_f64().unwrap_or(-99.0).exp();
+        match t["token"].as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "yes" => yes += p,
+            "no" => no += p,
+            _ => {}
+        }
+    }
+    if yes + no > 0.0 {
+        return Some((yes / (yes + no)) as f32);
+    }
+    let said = choice["message"]["content"].as_str()?.trim().to_ascii_lowercase();
+    if said.starts_with("yes") {
+        Some(1.0)
+    } else {
+        said.starts_with("no").then_some(0.0)
     }
 }
 

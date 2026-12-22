@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.17.0
+
+It opens what you meant, and it no longer clicks a thing that is not there.
+
+- **Near misses open the right thing.** "open egde", "open hedge", "open age", "ok open edge",
+  "Open Edge. Open Edge." and "Edge." all open Edge; "this cord" is Discord, "you tube" YouTube.
+  A name one or two letters off, or one that sounds the same, counts when only one app, folder or
+  site is near it. Before, anything but the exact words went to the model, which clicked something.
+- **It looks before it clicks.** For a one-step command the model is first asked whether the thing
+  is on the screen, then shown the very spot in a ring: only a yes presses it. On three crowded
+  test pages, asked for things that were not there it said so 18 of 18 times and kept 26 of 28
+  right clicks. This adds about a quarter of a second. A cloud model is not asked.
+- **"Can't find" is an answer.** "open penguin" with no such app and nothing on the screen called
+  that says so in 0.15 s and touches nothing.
+- **Talk is not a task.** A sentence that asks for nothing to be done ("and then he said") gets a
+  reply. It used to be handed to the model as something to click.
+
 ## 0.16.0
 
 It draws, it marks what you name on the screen, and it is ready at once.

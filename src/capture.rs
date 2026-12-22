@@ -833,6 +833,39 @@ pub struct ScreenStream {
     seq: u64,
 }
 
+/// 320 px of a 100% screen round `(px, py)`, shown at 448 with a red ring on the spot.
+pub fn ring_spot(img: &Image, px: i32, py: i32, scale: u32) -> Image {
+    const OUT: usize = 448;
+    let side = ((320.0 * f64::from(scale) / 100.0) as i32).min(img.w as i32).min(img.h as i32).max(32);
+    let (rx, ry) = (px.clamp(0, img.w as i32 - 1), py.clamp(0, img.h as i32 - 1));
+    let l = (rx - side / 2).clamp(0, img.w as i32 - side) as f32;
+    let t = (ry - side / 2).clamp(0, img.h as i32 - side) as f32;
+    let k = side as f32 / OUT as f32;
+    let (cx, cy) = ((rx as f32 - l) / k, (ry as f32 - t) / k);
+    let mut out = Image::new(OUT as u32, OUT as u32);
+    let at = |x: usize, y: usize, c: usize| f32::from(img.px[(y.min(img.h as usize - 1) * img.w as usize + x.min(img.w as usize - 1)) * 4 + c]);
+    for y in 0..OUT {
+        for x in 0..OUT {
+            let i = (y * OUT + x) * 4;
+            let from = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            if (24.0..=28.0).contains(&from) {
+                out.px[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+                continue;
+            }
+            let (sx, sy) = (l + (x as f32 + 0.5) * k - 0.5, t + (y as f32 + 0.5) * k - 0.5);
+            let (sx, sy) = (sx.max(0.0), sy.max(0.0));
+            let (x0, y0, fx, fy) = (sx as usize, sy as usize, sx.fract(), sy.fract());
+            for c in 0..3 {
+                let top = at(x0, y0, c) * (1.0 - fx) + at(x0 + 1, y0, c) * fx;
+                let low = at(x0, y0 + 1, c) * (1.0 - fx) + at(x0 + 1, y0 + 1, c) * fx;
+                out.px[i + c] = (top * (1.0 - fy) + low * fy).round() as u8;
+            }
+            out.px[i + 3] = 255;
+        }
+    }
+    out
+}
+
 impl ScreenStream {
     pub fn open(
         monitor_index: usize,
@@ -982,6 +1015,14 @@ impl ScreenStream {
         let (marked, legend) = crate::som::annotate_som(&scaled, elements);
         let jpeg = self.encoder.encode_jpeg(&marked, self.jpeg_quality)?;
         Ok((jpeg, legend))
+    }
+
+    /// The spot `(px, py)` close up, a red ring round it: what the model is asked about before a
+    /// click there.
+    pub fn ringed(&self, px: i32, py: i32) -> Result<Vec<u8>, String> {
+        let img = self.last_masked.as_ref().ok_or("no cached screen image")?;
+        let mon = self.monitor.rect;
+        self.encoder.encode_jpeg(&ring_spot(img, px - mon.l, py - mon.t, self.monitor.scale), 85)
     }
 
     /// Crop a crisp full-native-res patch (aligned to 28 px) around screen point `(px, py)`

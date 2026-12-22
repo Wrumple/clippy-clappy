@@ -23,10 +23,26 @@ pub enum Intent {
     Chat,
 }
 
+/// "Open Edge. Open Edge." is one request: speech recognition says a short phrase twice.
+fn said_once(raw: &str) -> &str {
+    let bare = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    raw.char_indices()
+        .filter(|(_, c)| matches!(c, '.' | ',' | '!' | '?'))
+        .map(|(i, c)| (&raw[..i], &raw[i + c.len_utf8()..]))
+        .find(|(a, b)| a.contains(' ') && bare(a) == bare(b))
+        .map_or(raw, |(a, _)| a)
+}
+
 /// Strip natural spoken fillers ("hey clippy", "can you please", "for me", "right now") so
 /// conversational speech hits <5 ms reflexes instead of falling through to slow vision turns.
 pub fn strip_conversational_wrappers(raw: &str) -> String {
-    let mut s = raw.trim().to_string();
+    let mut s = said_once(raw.trim()).trim_end_matches(',').to_string();
+    // "Open, Edge": a pause heard as a comma
+    if let Some((first, rest)) = s.split_once(", ")
+        && ["open", "launch", "start", "close", "play", "click", "draw", "circle"].contains(&first.to_ascii_lowercase().as_str())
+    {
+        s = format!("{first} {rest}");
+    }
     const PREFIXES: &[&str] = &[
         "hey clippy clappy",
         "hey clippy",
@@ -49,6 +65,33 @@ pub fn strip_conversational_wrappers(raw: &str) -> String {
         "go ahead and",
         "just",
         "now",
+        "ok",
+        "okay",
+        "alright",
+        "all right",
+        "um",
+        "uh",
+        "uhm",
+        "umm",
+        "er",
+        "so",
+        "well",
+        "yeah",
+        "yes",
+        "and",
+        "then",
+        "quickly",
+        "i want you to",
+        "i need you to",
+        "i'd like you to",
+        "i want to",
+        "i need to",
+        "i'd like to",
+        "i would like to",
+        "can we",
+        "can i",
+        "try to",
+        "try and",
     ];
     loop {
         let low = s.to_ascii_lowercase();
@@ -210,7 +253,12 @@ pub fn classify_intent(prompt: &str) -> Intent {
         "go to ", "visit ", "navigate ", "search ", "select ", "toggle ", "turn on ", "turn off ",
         "enable ", "disable ", "mute", "unmute", "minimize", "maximize", "copy", "paste", "undo",
         "redo", "save", "download ", "install ", "play ", "pause", "annotate ", "highlight ",
-        "draw ", "circle ",
+        "draw ", "circle ", "underline ", "check ", "uncheck ", "tick ", "untick ", "fill ", "pick ", "choose ", "set ", "turn ",
+        "switch", "change ", "go back", "go forward", "go ", "send ", "reply ", "delete ", "remove ", "rename ", "add ", "put ", "create ",
+        "make the ", "make a new ", "expand ", "collapse ", "attach ", "upload ", "submit", "sign in", "sign out", "log in", "log out",
+        "zoom ", "resize ", "show ", "hide ", "find ", "look up ", "buy ", "book ", "cancel", "accept", "decline", "refresh", "reload", "cut",
+        "print", "exit", "quit ", "stop ", "resume", "skip", "answer ", "run ", "bring ", "pull ", "use ", "swipe ", "hover ", "double-click ",
+        "right-click ",
     ];
     if ACTION_VERBS.iter().any(|v| low.starts_with(v) || low == v.trim()) {
         return Intent::Action;
@@ -233,7 +281,33 @@ pub fn classify_intent(prompt: &str) -> Intent {
     if CHAT_STARTS.iter().any(|p| low.starts_with(p)) || prompt.trim_end().ends_with('?') {
         return Intent::Chat;
     }
-    Intent::Action
+    // A sentence that asks for nothing to be done is talked to. It used to go to the model as a
+    // task, and a model told to act on "and then he said" clicks something.
+    Intent::Chat
+}
+
+/// The thing a one-step command points at: "click on the red penguin" -> "the red penguin".
+/// `None`: the command is not a verb and a thing ("turn on bluetooth"), or it has more steps.
+pub fn aimed_at(prompt: &str) -> Option<String> {
+    let stripped = strip_conversational_wrappers(prompt);
+    let raw = stripped.trim().trim_end_matches(['.', '!', '?']).trim();
+    let low = raw.to_ascii_lowercase();
+    if low.len() != raw.len() || several_steps(&low) {
+        return None;
+    }
+    const VERBS: &[&str] = &[
+        "double click on ", "double click ", "double-click ", "right click on ", "right click ", "right-click ", "click on ", "click ",
+        "tap on ", "tap ", "press on ", "press ", "hit ", "select ", "choose ", "pick ", "open up ", "opened ", "open ", "launch ",
+        "start ", "run ", "pull up ", "bring up ", "show me ", "go to ", "switch to ", "focus ", "close ",
+    ];
+    let v = VERBS.iter().find(|v| low.starts_with(**v))?;
+    let what = raw[v.len()..].trim().trim_matches('"');
+    (!what.is_empty()).then(|| what.to_string())
+}
+
+/// A task of more than one step ("open mail and find the invoice").
+pub fn several_steps(low: &str) -> bool {
+    [" and ", " then ", ", ", "; "].iter().any(|w| low.contains(w))
 }
 
 /// Resolve friendly app names ("Settings", "VS Code", "Chrome") to exact Windows launch targets.
@@ -847,6 +921,12 @@ pub struct OpenTarget {
 const OPEN_VERBS: &[(&str, bool)] = &[
     ("open up ", true),
     ("open ", true),
+    ("let's open ", true),
+    ("lets open ", true),
+    // how "open" comes back from a microphone
+    ("opened ", true),
+    ("opening ", true),
+    ("opens ", true),
     ("launch ", true),
     ("start up ", true),
     ("start ", true),
@@ -998,9 +1078,40 @@ const ON_SCREEN_WORDS: &[&str] = &[
     "over", "again", "now", "up", "down", "on", "off", "out", "back", "all", "everything",
 ];
 
-/// Look the name up in this PC's Start menu. `Err` is a definite answer for the user
+/// The app, place or site a name that matched nothing nearly is: "egde", "hedge" for Edge. The
+/// apps of this PC count beside the names everybody uses.
+fn nearly(req: &OpenRequest) -> Option<OpenRequest> {
+    let on_screen = req.name.split_whitespace().any(|t| ON_SCREEN_WORDS.contains(&t));
+    if on_screen || !req.strong {
+        // "this cord", "file explore", "go to utube": only a name everybody uses, and no short one
+        let name = crate::hear::closest(&req.name, crate::hear::NAMES.iter().copied()).filter(|_| req.name.len() >= 5)?;
+        return Some(OpenRequest { name: name.into(), strong: true, ..req.clone() });
+    }
+    let apps = crate::apps::installed_apps();
+    let own = apps.iter().map(|a| a.name.as_str());
+    let name = crate::hear::closest(&req.name, crate::hear::NAMES.iter().copied())
+        .map(str::to_string)
+        .or_else(|| crate::hear::closest(&req.name, own).map(str::to_lowercase))?;
+    (name != req.name).then(|| OpenRequest { name, strong: true, ..req.clone() })
+}
+
+/// Look the name up in this PC's Start menu, then what it nearly is. `Err` is a definite answer for the user
 /// ("Chrome is not installed"); `Ok(None)` means it is not an app request we can settle.
 fn installed_target(req: &OpenRequest) -> Result<Option<OpenTarget>, String> {
+    let as_said = listed_target(req);
+    if !matches!(as_said, Ok(None)) {
+        return as_said;
+    }
+    match nearly(req) {
+        Some(near) => match app_before_site(&near).or_else(|| static_target(&near)) {
+            Some(t) => Ok(Some(t)),
+            None => listed_target(&near),
+        },
+        None => Ok(None),
+    }
+}
+
+fn listed_target(req: &OpenRequest) -> Result<Option<OpenTarget>, String> {
     use crate::apps::{Lookup, STRONG_MATCH, WEAK_MATCH, default_browser_name, find, find_or_recheck};
     let name = req.name.as_str();
 
@@ -1068,6 +1179,11 @@ pub fn plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
         return Ok(installed_target(&req)?.map(opened));
     }
     let stripped = strip_conversational_wrappers(prompt);
+    // A name alone ("Edge."), its verb lost on the way: nothing else is meant by it.
+    let bare = stripped.trim().trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase();
+    if bare.len() >= 4 && crate::hear::NAMES.contains(&bare.as_str()) && bare != "browser" {
+        return plan(&format!("open {bare}"));
+    }
     plan_chain(stripped.trim())
 }
 
@@ -1390,6 +1506,27 @@ pub fn try_direct_click_target(prompt: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However "open edge" is typed, said or heard, it opens Edge; what is no app is never one.
+    #[test]
+    fn open_edge_opens_edge_however_it_comes_out() {
+        for said in [
+            "open edge", "Open Edge.", "open egde", "open hedge", "open age", "open ledge", "opened edge", "ok open edge", "um open edge please",
+            "so can you open edge for me", "I want you to open Edge", "edge", "Edge.", "let's open edge", "open, edge", "Open, Edge.",
+            "please open up microsoft edge", "okay clippy open edge", "Open Edge. Open Edge.", "open edge, open edge", "Open edge, please.", "Open Edge,",
+        ] {
+            let got = plan(said);
+            // a PC without Edge says so
+            let edge = matches!(&got, Ok(Some(p)) if p.summary.contains("Edge")) || matches!(&got, Err(e) if e.contains("Edge"));
+            assert!(edge, "{said}: {got:?}");
+        }
+        for (said, meant) in [("open you tube", "YouTube"), ("go to utube", "YouTube"), ("open calculater", "Calculator"), ("open note pad", "Notepad"), ("open file explore", "File Explorer")] {
+            assert!(matches!(plan(said), Ok(Some(p)) if p.summary == format!("Opened {meant}")), "{said}");
+        }
+        for other in ["open penguin", "open the door", "open this link", "open the last email", "penguin", "and then he said", "go to bed"] {
+            assert!(matches!(plan(other), Ok(None)), "{other}: {:?}", plan(other));
+        }
+    }
 
     #[test]
     fn matches_fast_single_step_reflexes() {
