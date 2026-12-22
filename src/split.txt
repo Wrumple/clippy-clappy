@@ -4,6 +4,7 @@ Rules:
 - Each part is done in one window. A task that needs one window is one part, in the task's own words.
 - Keep every name, number, address, time and place that belongs to a part, as it is written.
 - Different kinds of work in one sentence are parts of their own, also at its end. All that goes in one message is one part.
+- Each part is read on its own: say what "it" and "them" are.
 - When a part needs something another window says (a price, a total, a seat), first a part "find ..." in that window, then the part that uses it.
 - A wish not to do something is no part of its own: say it with the part it is about.
 - When no window fits, say it is one part in the first window.
@@ -58,6 +59,15 @@ Windows:
 Task: order a pizza
 ### assistant
 in "Kim - Chat": order a pizza
+### user
+Windows:
+"Trips": Flights, Hotels, Bookings, Contact
+"Kim - Chat": Message, Send
+
+Task: cancel the hotel and let Kim know it is off
+### assistant
+in "Trips": cancel the hotel
+in "Kim - Chat": let Kim know the hotel is cancelled
 ### user
 Windows:
 "Trips": Flights, Hotels, Bookings, Contact

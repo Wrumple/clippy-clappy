@@ -318,6 +318,8 @@ fn which<'n>(name: &str, names: impl Iterator<Item = &'n str>) -> Option<usize> 
             };
             one(&|n| *n == q).or_else(|| one(&|n| n.starts_with(&q)))
         })
+        // "Move to folder" is "Move to"
+        .or_else(|| only(&|n| n.len() > 1 && q.len() > n.len() && q.starts_with(n)))
         // "Offer emails" is "Email me offers"
         .or_else(|| {
             let q = stems(name);
@@ -776,7 +778,7 @@ fn commits(label: &str) -> bool {
     plain_words(label).first().is_some_and(|w| ["save", "send", "add", "ok", "create", "submit", "apply", "done"].contains(&w.as_str()))
 }
 
-/// The boxes with nothing in them that were not there at the start (`first`).
+/// The boxes with nothing in them, but for those named: there at the start, or typed in since.
 fn empty_boxes<'v>(view: &'v View, first: &[String]) -> Vec<&'v str> {
     let empty = |r: &&Row| r.kind == Kind::Text && r.value.as_deref().is_some_and(|v| v.trim().is_empty());
     view.rows.iter().filter(empty).map(|r| r.name.as_str()).filter(|n| !is_search(n) && !first.iter().any(|f| f == n)).take(5).collect()
@@ -1041,7 +1043,15 @@ fn parts_of(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain) -> Option<Ve
         if part.is_empty() || first.first().is_some_and(|w| ["keep", "leave", "don't", "dont", "not", "nothing"].contains(&w.as_str())) || parts.len() == 8 {
             continue;
         }
-        parts.push((window.to_string(), part.to_string()));
+        // Two parts for one address are one message, sent when all of it is known.
+        let to = |t: &str| t.split_whitespace().find(|w| w.contains('@')).map(str::to_string);
+        let mut part = part.to_string();
+        if let Some(i) = parts.iter().position(|(w, t)| w == window && to(t).is_some() && to(t) == to(&part))
+            && parts[i + 1..].iter().all(|(_, t)| t.starts_with("find "))
+        {
+            part = format!("{}, and in the same message {part}", parts.remove(i).1);
+        }
+        parts.push((window.to_string(), part));
     }
     match parts.as_slice() {
         [] => None,
@@ -1190,7 +1200,11 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
         let mut searched: Option<(String, String)> = None;
         let acted_before = acted;
         let started = view.clone();
+        let mut chosen = None; // a step done together with the one before it
         for (i, step) in steps.iter().enumerate() {
+            if chosen == Some(i) {
+                continue;
+            }
             match desk.heard() {
                 Err(why) => end!(End::Stopped(why)),
                 Ok(Some(more)) => {
@@ -1306,12 +1320,22 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
                 broke = true;
                 break;
             }
+            // "press Move to, press Work": a drop-down and the choice in it.
+            if step.what == Do::Press
+                && row.kind == Kind::Combo
+                && let Some(next) = steps.get(i + 1)
+                && next.what == Do::Press
+                && row.choices.iter().any(|c| plain_words(c) == plain_words(&next.name))
+            {
+                step.what = Do::Set(next.name.clone());
+                chosen = Some(i + 1);
+            }
             // What was switched for this task stays as it is.
             if let Do::Turn(on) = step.what
                 && changed.contains(&(Do::Turn(!on), row.name.clone()))
             {
                 done.push(format!("(\"{}\" is done: leave it {})", row.name, if on { "off" } else { "on" }));
-                if verdict == Verdict::Done && i + 1 == steps.len() {
+                if i + 1 == steps.len() && (verdict == Verdict::Done || (steps.len() == 1 && finished(brain, &task, &done))) {
                     end!(End::Done);
                 }
                 continue;
@@ -1374,6 +1398,10 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
                 let said = format!("(\"{}\" is left alone: the task does not ask for that)", row.name);
                 if takes_away(&row.name) && !done.contains(&said) {
                     done.push(said);
+                    let pages: Vec<&str> = view.rows.iter().filter(|r| r.leads_on() && !visited.contains(&r.name)).map(|r| r.name.as_str()).take(7).collect();
+                    if !pages.is_empty() {
+                        done.push(format!("(not looked at yet: {})", pages.join(", ")));
+                    }
                     broke = true;
                     break;
                 }
@@ -1400,7 +1428,9 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
             if step.what == Do::Press
                 && commits(&row.name)
                 && !told_empty.contains(&view.place())
-                && let empty = empty_boxes(&view, &first_boxes)
+                // what was typed just now is not in `view` yet
+                && let typed = changed.iter().filter(|(w, _)| matches!(w, Do::Type(_))).map(|(_, n)| n.clone()).chain(first_boxes.iter().cloned()).collect::<Vec<_>>()
+                && let empty = empty_boxes(&view, &typed)
                 && !empty.is_empty()
             {
                 told_empty.push(view.place());
@@ -2355,6 +2385,7 @@ mod tests {
         assert_eq!(which("Offer emails", ["Email me offers", "Dark theme"].into_iter()), Some(0));
         assert_eq!(which("Remove", ["Delete milk", "Delete bread"].into_iter()), None);
         assert_eq!(which("Undo", ["Delete", "Redo"].into_iter()), None);
+        assert_eq!(which("Move to folder", ["Move", "Move to", "Reply"].into_iter()), Some(1));
     }
 
     #[test]
@@ -2502,6 +2533,10 @@ mod tests {
         assert_eq!(out.done, ["noted: the total is $79", "went to Desk", "Type(\"pay $79\") New task", "Press Add"]);
         assert!(b.0.1[1].contains("Task: add a task to pay the total (known: the total is $79)\nNothing is done yet."), "{}", b.0.1[1]);
         assert_eq!(out.end, End::Done);
+        // two things for one address go in one message
+        let mut b = Splits(Script([].into(), vec![]), "in \"Desk\": ask a@b.no if she wants it\nin \"Shop\": find what it costs\nin \"Desk\": tell a@b.no what it costs", vec![]);
+        let parts = parts_of("ask", &mut desk(), &mut b).unwrap();
+        assert_eq!((parts.len(), parts[1].1.as_str()), (2, "ask a@b.no if she wants it, and in the same message tell a@b.no what it costs"));
         // one window's work is the task in its own words
         let mut b = Splits(Script([answers[1]].into(), vec![]), "in \"Desk\": add it", vec![]);
         let out = run("add a task to pay $79", &mut desk(), &mut b, &mut |_| {});
@@ -2524,6 +2559,13 @@ mod tests {
         // a form that was there already is the user's
         let mut d = Fake::new(vec![("New event", form())]);
         assert_eq!(go("set the time to 15:00 and save", &mut d, &["need: it\ntype in \"Time\": 15:00\npress \"Save\"\ndone"]).1.len(), 1);
+    }
+
+    #[test]
+    fn a_choice_pressed_after_its_drop_down_is_set() {
+        let mut d = Fake::new(vec![("Mail", vec![Row { choices: vec!["Inbox".into(), "Work".into()], ..row(Kind::Combo, "Move to") }, row(Kind::Button, "Reply")])]);
+        go("move it to work", &mut d, &["need: it\npress \"Move to folder\"\npress \"Work\"\ndone"]);
+        assert_eq!(d.log, ["Set(\"Work\") Move to"]);
     }
 
     #[test]
