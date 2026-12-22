@@ -6,23 +6,20 @@ use crate::capture::ScreenStream;
 use crate::config::{BackendKind, RunConfig};
 use crate::engine::{self, TaskEvent};
 use crate::overlay::{ClappyOverlay, StatusMode};
-use crate::providers;
+use crate::providers::{self, VisionModelSession, lazy::LazySession};
 use crate::takeover::{TakeoverEvent, TakeoverWatch};
 use crate::voice::{Speaker, VoiceEvent, VoiceListener};
 use crate::watcher::ActivityWatcher;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn emit(v: Value) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{v}");
     let _ = out.flush();
 }
-
-/// With no model, a prompt that needs one looks for it again at most this often.
-const MODEL_ASK_EVERY: Duration = Duration::from_secs(5);
 
 enum RpcMsg {
     Cmd(Value),
@@ -33,12 +30,6 @@ enum RpcMsg {
 pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     cfg.use_composer = false;
     crate::apps::prewarm();
-    // No model is no reason to end: opening, typing, finding and a window's own controls need
-    // none. A prompt that does need one is answered "No local model" and asks again next time.
-    let (mut resolved, mut _managed_srv) = match engine::resolve_or_boot_backend(&cfg) {
-        Ok(pair) => pair,
-        Err(_) => (no_model_backend(), None),
-    };
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
         cfg.max_edge,
@@ -51,10 +42,14 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     let overlay = if cfg.use_overlay {
         ClappyOverlay::start(monitor.rect, monitor.scale)
     } else {
-        ClappyOverlay::disabled()
+        // The host shows the status itself; what is drawn on the screen is still ours to draw.
+        let all = crate::capture::monitors().iter().map(|m| m.rect).reduce(|a, b| {
+            crate::capture::Rect::new(a.l.min(b.l), a.t.min(b.t), a.r.max(b.r), a.b.max(b.b))
+        });
+        ClappyOverlay::marks_only(all.unwrap_or(monitor.rect), monitor.scale)
     };
     let ov = overlay.handle();
-    ov.set_status(StatusMode::Listening, &resolved.label);
+    ov.set_status(StatusMode::Listening, "Ready");
 
     let takeover = TakeoverWatch::start()?;
     let tk = takeover.handle();
@@ -74,13 +69,9 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     let speaker = Speaker::start();
     let spk = speaker.handle();
 
-    let mut session: Box<dyn providers::VisionModelSession> = if resolved.model.is_empty() {
-        Box::new(providers::NoModelSession)
-    } else {
-        providers::open_http_session(&resolved, cfg.local_only)?
-    };
-    session.warmup_cache();
-    let mut model_asked = Instant::now();
+    // The model is loaded when a command needs it ([`LazySession`]): this program answers from
+    // the first line, and most commands never use one.
+    let mut session = LazySession::new(cfg.clone());
 
     let (msg_tx, msg_rx) = mpsc::channel::<RpcMsg>();
     let (steer_tx, steer_rx) = mpsc::channel::<String>();
@@ -142,64 +133,20 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     emit(json!({
         "ev": "ready",
         "version": env!("CARGO_PKG_VERSION"),
-        "backend": resolved.label,
-        "local": resolved.is_local,
+        "backend": session.label(),
+        "local": cfg.local_only || session.resolved().is_none_or(|r| r.is_local),
         "voice": voice_listener.is_some(),
         "speak": cfg.speak_replies,
         "record_rl": cfg.record_rl,
     }));
 
-    // One prompt. With no model yet, a prompt that turned out to need one asks for the model
-    // again (at most every MODEL_ASK_EVERY: it may have been installed or started since) and runs
-    // once more with it; otherwise the answer is "No local model".
     macro_rules! prompt {
         ($run_cfg:expr, $text:expr) => {{
-            let waiting = resolved.model.is_empty();
-            let no_model = run_rpc_prompt(
-                $run_cfg,
-                &mut *session,
-                &mut stream,
-                &watcher,
-                &tk,
-                &ov,
-                &spk,
-                $text,
-                &steer_rx,
-                waiting,
-            );
-            if no_model {
-                let mut found = false;
-                if model_asked.elapsed() >= MODEL_ASK_EVERY {
-                    model_asked = Instant::now();
-                    if let Ok((res, srv)) = engine::resolve_or_boot_backend(&cfg)
-                        && let Ok(sess) = providers::open_http_session(&res, cfg.local_only)
-                    {
-                        resolved = res;
-                        if srv.is_some() {
-                            _managed_srv = srv;
-                        }
-                        session = sess;
-                        session.warmup_cache();
-                        found = true;
-                    }
-                }
-                if found {
-                    run_rpc_prompt(
-                        $run_cfg,
-                        &mut *session,
-                        &mut stream,
-                        &watcher,
-                        &tk,
-                        &ov,
-                        &spk,
-                        $text,
-                        &steer_rx,
-                        false,
-                    );
-                } else {
-                    emit(json!({"ev": "error", "text": crate::local_server::NO_MODEL}));
-                }
+            let run_cfg: &RunConfig = $run_cfg;
+            if let Some(m) = engine::monitor_for(run_cfg) {
+                stream.watch(&m);
             }
+            run_rpc_prompt(run_cfg, &mut session, &mut stream, &watcher, &tk, &ov, &spk, $text, &steer_rx);
         }};
     }
 
@@ -247,8 +194,8 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                     "status" => {
                         emit(json!({
                             "ev": "status",
-                            "backend": resolved.label,
-                            "local": resolved.is_local,
+                            "backend": session.label(),
+                            "local": session.resolved().is_none_or(|r| r.is_local),
                             "voice": voice_listener.is_some(),
                             "speak": cfg.speak_replies,
                             "record_rl": cfg.record_rl,
@@ -295,33 +242,31 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                         let mut next_cfg = cfg.clone();
                         next_cfg.backend = bk;
                         next_cfg.local_only = lo;
-                        match engine::resolve_or_boot_backend(&next_cfg) {
-                            Ok((new_res, new_srv)) => {
-                                match providers::open_http_session(&new_res, next_cfg.local_only) {
-                                    Ok(new_sess) => {
-                                        cfg.backend = bk;
-                                        cfg.local_only = lo;
-                                        resolved = new_res;
-                                        if new_srv.is_some() {
-                                            _managed_srv = new_srv;
-                                        }
-                                        session = new_sess;
-                                        session.warmup_cache();
-                                        ov.set_status(StatusMode::Listening, &resolved.label);
-                                        emit(json!({
-                                            "ev": "status",
-                                            "backend": resolved.label,
-                                            "local": resolved.is_local,
-                                            "voice": voice_listener.is_some(),
-                                            "speak": cfg.speak_replies,
-                                            "record_rl": cfg.record_rl,
-                                            "paused": tk.is_paused(),
-                                        }));
-                                    }
-                                    Err(e) => emit(json!({"ev": "error", "text": e})),
-                                }
+                        let mut next = LazySession::new(next_cfg.clone());
+                        match next.ensure() {
+                            Ok(()) => {
+                                cfg.backend = bk;
+                                cfg.local_only = lo;
+                                session = next;
+                                ov.set_status(StatusMode::Listening, session.label());
+                                emit(json!({
+                                    "ev": "status",
+                                    "backend": session.label(),
+                                    "local": session.resolved().is_none_or(|r| r.is_local),
+                                    "voice": voice_listener.is_some(),
+                                    "speak": cfg.speak_replies,
+                                    "record_rl": cfg.record_rl,
+                                    "paused": tk.is_paused(),
+                                }));
                             }
                             Err(e) => emit(json!({"ev": "error", "text": e})),
+                        }
+                    }
+                    // Words still being typed: when they will need the model it starts loading
+                    // now, so Enter finds it there.
+                    "peek" => {
+                        if engine::needs_model(v["text"].as_str().unwrap_or("")) {
+                            session.prepare();
                         }
                     }
                     "inspect" => {
@@ -344,7 +289,9 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                         if tk.is_paused() {
                             tk.resume();
                         }
-                        prompt!(&cfg, &text);
+                        let mut one_cfg = cfg.clone();
+                        one_cfg.pick = pick_of(&v["rect"]);
+                        prompt!(&one_cfg, &text);
                     }
                     _ => {}
                 }
@@ -386,8 +333,7 @@ fn run_rpc_prompt(
     spk: &crate::voice::SpeakerHandle,
     prompt: &str,
     steer_rx: &mpsc::Receiver<String>,
-    hold_no_model: bool,
-) -> bool {
+) {
     emit(json!({"ev": "turn_start", "prompt": prompt}));
     let mut on_ev = |ev: TaskEvent| match ev {
         TaskEvent::Status(s) => emit(json!({"ev": "status_note", "text": s})),
@@ -416,28 +362,28 @@ fn run_rpc_prompt(
     );
     match res {
         Ok(()) => emit(json!({"ev": "done"})),
-        // the caller asks for the model once more before this is said
-        Err(e) if hold_no_model && e == crate::local_server::NO_MODEL => return true,
         Err(e) => emit(json!({"ev": "error", "text": e})),
     }
-    false
 }
 
-/// What `ready` and `status` name while no model can be reached.
-fn no_model_backend() -> providers::ResolvedBackend {
-    providers::ResolvedBackend {
-        kind: BackendKind::Local,
-        label: "no model".into(),
-        endpoint: String::new(),
-        model: String::new(),
-        api_key: None,
-        is_local: true,
-    }
+/// `"rect": [left, top, right, bottom]` in screen pixels: what the host's user has picked.
+fn pick_of(v: &Value) -> Option<crate::capture::Rect> {
+    let n: Vec<i32> = v.as_array()?.iter().filter_map(|n| i32::try_from(n.as_i64()?).ok()).collect();
+    let [l, t, r, b] = n[..] else { return None };
+    (r > l && b > t).then(|| crate::capture::Rect::new(l, t, r, b))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pick_is_a_box_on_the_screen() {
+        assert_eq!(pick_of(&json!([10, 20, 110, 60])), Some(crate::capture::Rect::new(10, 20, 110, 60)));
+        for bad in [json!(null), json!([1, 2, 3]), json!([10, 20, 10, 60]), json!("x")] {
+            assert_eq!(pick_of(&bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn stop_and_steer_go_to_the_running_task() {

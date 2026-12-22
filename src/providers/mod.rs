@@ -7,6 +7,7 @@
 pub mod anthropic;
 pub mod gemini_http;
 pub mod gui_owl;
+pub mod lazy;
 pub mod openai_compat;
 
 use crate::config::{BackendKind, RunConfig};
@@ -90,6 +91,19 @@ pub trait VisionModelSession {
     /// Pre-warm static system prompt in local server KV cache.
     fn warmup_cache(&self) {}
 
+    /// Whether a model is there to answer (a session that loads one on demand: not yet).
+    fn loaded(&self) -> bool {
+        true
+    }
+
+    /// Start loading the model beside the caller, if it is not loaded.
+    fn prepare(&mut self) {}
+
+    /// Wait until the model can answer. Every use of `&self` methods below comes after this.
+    fn ensure(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Whether this provider requires a screen frame on every turn (e.g. GUI-Owl).
     fn requires_frame(&self) -> bool {
         false
@@ -138,27 +152,6 @@ pub trait VisionModelSession {
         on_token: &mut dyn FnMut(&str),
     ) -> Result<(String, u128), String> {
         self.chat_reply(snapshot_prompt, None, on_token)
-    }
-}
-
-/// The session when no model can be reached: commands that need no model (open, type, find,
-/// window controls) still run, and a prompt that needs one is answered with
-/// [`crate::local_server::NO_MODEL`].
-pub struct NoModelSession;
-
-impl VisionModelSession for NoModelSession {
-    fn label(&self) -> &str {
-        "no model"
-    }
-
-    fn step(
-        &mut self,
-        _user_text: Option<&str>,
-        _frame: Option<&TurnFrame>,
-        _tool_results: &[ToolResultMsg],
-        _on_token: &mut dyn FnMut(&str),
-    ) -> Result<ModelTurn, String> {
-        Err(crate::local_server::NO_MODEL.into())
     }
 }
 

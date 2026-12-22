@@ -654,6 +654,8 @@ impl ManagedLlamaServer {
             .arg("--parallel")
             .arg("2")
             .arg("--no-ui")
+            // the first command is the warm-up: llama.cpp's own empty run costs 1.6 s of a start
+            .arg("--no-warmup")
             .arg("--alias")
             .arg(&assets.model_name);
 

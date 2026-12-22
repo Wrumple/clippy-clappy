@@ -50,7 +50,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "clippy-clappy"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64",
  "rustls",
@@ -58,6 +58,7 @@ dependencies = [
  "rustls-native-certs",
  "serde_json",
  "tiny-skia",
+ "ttf-parser",
  "windows",
  "windows-core",
 ]
@@ -410,6 +411,12 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "unicode-ident"

@@ -1,6 +1,6 @@
 [package]
 name = "clippy-clappy"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 license = "MIT"
 description = "A desktop copilot for Windows you type or talk to: opens apps, works a window's controls by name and finds files with no model, and hands the rest to a vision model you choose (GUI-Owl-1.5 on llama.cpp, Ollama, LM Studio, vLLM, OpenAI, Anthropic, Gemini, OpenRouter)."
@@ -22,6 +22,8 @@ path = "src/main.rs"
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"
 tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
+# reads the colour pictures of the Windows emoji font (Segoe UI Emoji), for "draw a cat"
+ttf-parser = "0.25.1"
 rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"
 rustls-native-certs = "0.8"

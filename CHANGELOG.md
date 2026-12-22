@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.16.0
+
+It draws, it marks what you name on the screen, and it is ready at once.
+
+- **Draw.** "draw a cat", "draw a castle and a dragon under the moon", "draw 3 yellow stars".
+  The drawing appears on the screen stroke by stroke, then fills. It is made of the outlines of
+  the PC's own emoji font, so nearly 1,300 things need no model. "in paint" at the end saves a
+  picture in Pictures and opens it in Paint. "draw hello in red" writes it.
+- **Mark.** "circle the save button", "underline the total", "highlight every price", "draw an
+  arrow to the start button". The place comes from the window's controls, then from the words on
+  the screen, and only then from the model. Before, "circle the start button" pressed it.
+- **Ready at once.** The model loads when a command needs it, not before the first command is
+  read. "open notepad" right after the start took 10.3 s and takes 0.3 s. A first question takes
+  the model's load, 3 to 5 s on a Radeon RX 7900 XT, and says "Starting model" meanwhile.
+- **The model aims better.** It sees the screen at 960 px instead of 640: 23 of 28 things on
+  crowded test pages where it was 18, for 20 ms more a look. A PC that takes over 2.2 s a look
+  goes back to 640 by itself.
+- **`--rpc`:** `ready` comes at once. `peek` tells it what is being typed, so a model that will
+  be needed is loading before Enter. `send` takes `rect`, where the thing "circle this" speaks
+  of is. Drawings and marks show with `--no-overlay` too; the pill and the click marks do not.
+- **The right monitor.** A command is about the monitor the window in front is on, not always
+  the first one.
+
 ## 0.15.0
 
 More everyday commands with no model, results you can see, and a command bar that edits like a

@@ -8,6 +8,9 @@ use crate::capture::{Image, Rect, WicEncoder, is_fullscreen_game};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use crate::draw::{Mark, Scene};
+use crate::ink;
+use std::sync::Arc;
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -68,11 +71,120 @@ pub enum Shape {
         label: Option<String>,
         rgb: (u8, u8, u8),
     },
+    /// Something the user asked to have marked, drawn round `rect` as by hand. `from`: where an
+    /// arrow starts (else beside what it points at).
+    Mark {
+        mark: Mark,
+        rect: Rect,
+        from: Option<(i32, i32)>,
+        rgb: (u8, u8, u8),
+    },
+    /// A drawing: `k` screen pixels a unit, its top-left corner at `at`.
+    Drawing {
+        scene: Arc<Scene>,
+        k: f32,
+        at: (f32, f32),
+    },
 }
+
+impl Shape {
+    /// Drawn stroke by stroke: how long that takes. 0: it is there at once.
+    fn takes_ms(&self) -> f32 {
+        match self {
+            Shape::Mark { .. } => MARK_MS,
+            Shape::Drawing { scene, .. } => scene.takes_ms(),
+            _ => 0.0,
+        }
+    }
+
+    fn by_hand(&self) -> bool {
+        self.takes_ms() > 0.0
+    }
+}
+
+/// How long a mark takes to draw, and how long the drawn ones take to go.
+const MARK_MS: f32 = 260.0;
+const GO_MS: f32 = 220.0;
 
 struct LiveShape {
     shape: Shape,
+    born: Instant,
     expires: Instant,
+}
+
+impl LiveShape {
+    fn age_ms(&self, now: Instant) -> f32 {
+        now.saturating_duration_since(self.born).as_secs_f32() * 1000.0
+    }
+
+    /// 1 while it stands, down to 0 as it goes.
+    fn alpha(&self, now: Instant) -> f32 {
+        if !self.shape.by_hand() {
+            return 1.0;
+        }
+        (self.expires.saturating_duration_since(now).as_secs_f32() * 1000.0 / GO_MS).clamp(0.0, 1.0)
+    }
+
+    fn moving(&self, now: Instant) -> bool {
+        self.shape.by_hand() && (self.age_ms(now) < self.shape.takes_ms() + 40.0 || self.alpha(now) < 1.0)
+    }
+}
+
+/// The pen lines of a mark, whole: (lines, pen width at 100 %).
+fn mark_lines(mark: Mark, r: Rect, from: Option<(i32, i32)>, scale: f32) -> (Vec<Vec<(f32, f32)>>, f32) {
+    let (l, t, rr, b) = (r.l as f32, r.t as f32, r.r as f32, r.b as f32);
+    let (cx, cy) = (f32::midpoint(l, rr), f32::midpoint(t, b));
+    match mark {
+        Mark::Ring => {
+            // a little past a full turn, the end outside the start: a hand, not a compass
+            let (rx, ry) = ((rr - l) * 0.5 * 1.16 + 9.0 * scale, (b - t) * 0.5 * 1.24 + 9.0 * scale);
+            let turn = std::f32::consts::TAU * 1.06;
+            let line = (0..=96)
+                .map(|i| {
+                    let q = i as f32 / 96.0;
+                    let a = -2.0 + turn * q;
+                    let grow = 1.0 + 0.045 * (q - 0.5);
+                    (cx + rx * grow * a.cos(), cy + ry * grow * a.sin())
+                })
+                .collect();
+            (vec![line], 4.0)
+        }
+        Mark::Box => {
+            let p = 7.0 * scale;
+            let (l, t, rr, b) = (l - p, t - p, rr + p, b + p);
+            (vec![vec![(l, t), (rr, t), (rr, b), (l, b), (l, t - 1.0)]], 3.5)
+        }
+        Mark::Underline => {
+            let y = b + 4.0 * scale;
+            (vec![vec![(l, y), (f32::midpoint(l, rr), y + 1.5 * scale), (rr, y)]], 4.0)
+        }
+        Mark::Highlight => (vec![vec![(l, cy), (rr, cy)]], 0.0),
+        Mark::Arrow => {
+            let (sx, sy) = match from {
+                Some((x, y)) => (x as f32, y as f32),
+                None => (rr + 90.0 * scale, b + 90.0 * scale),
+            };
+            // the tip stops just short of the thing's edge
+            let (dx, dy) = (cx - sx, cy - sy);
+            let d = dx.hypot(dy).max(1.0);
+            let edge = ((rr - l) * 0.5 / (dx / d).abs().max(1e-3)).min((b - t) * 0.5 / (dy / d).abs().max(1e-3));
+            let stop = (d - edge - 6.0 * scale).max(d * 0.3);
+            let (tx, ty) = (sx + dx / d * stop, sy + dy / d * stop);
+            let bend = d * 0.09;
+            let (mx, my) = (f32::midpoint(sx, tx) - dy / d * bend, f32::midpoint(sy, ty) + dx / d * bend);
+            let shaft: Vec<(f32, f32)> = (0..=24)
+                .map(|i| {
+                    let q = i as f32 / 24.0;
+                    let (u, v, w) = ((1.0 - q) * (1.0 - q), 2.0 * q * (1.0 - q), q * q);
+                    (u * sx + v * mx + w * tx, u * sy + v * my + w * ty)
+                })
+                .collect();
+            let ang = (ty - my).atan2(tx - mx);
+            let head = 22.0 * scale;
+            let tip = |a: f32| (tx + head * (ang + a).cos(), ty + head * (ang + a).sin());
+            (vec![shaft, vec![tip(2.6), (tx, ty), tip(-2.6)]], 5.0)
+        }
+    }
 }
 
 struct Ripple {
@@ -131,6 +243,10 @@ impl OverlayHandle {
             let _ = tx.send(Cmd::Clear);
         }
     }
+    /// False: nothing sent here is ever drawn (`--no-overlay`).
+    pub fn draws(&self) -> bool {
+        self.tx.is_some()
+    }
 }
 
 pub struct ClappyOverlay {
@@ -140,11 +256,21 @@ pub struct ClappyOverlay {
 
 impl ClappyOverlay {
     pub fn start(monitor: Rect, dpi_scale_pct: u32) -> Self {
+        Self::open(monitor, dpi_scale_pct, true)
+    }
+
+    /// The marks and drawings alone, with no status pill: for a program that shows the status in
+    /// its own window (`--rpc --no-overlay`). No window is made before the first thing to draw.
+    pub fn marks_only(monitor: Rect, dpi_scale_pct: u32) -> Self {
+        Self::open(monitor, dpi_scale_pct, false)
+    }
+
+    fn open(monitor: Rect, dpi_scale_pct: u32, with_pill: bool) -> Self {
         let scale = (dpi_scale_pct as f32 / 100.0).clamp(1.0, 3.0);
         let (tx, rx) = mpsc::channel::<Cmd>();
         let thread = std::thread::Builder::new()
             .name("clappy-overlay".into())
-            .spawn(move || overlay_thread(monitor, scale, rx))
+            .spawn(move || overlay_thread(monitor, scale, with_pill, rx))
             .ok();
         Self {
             handle: OverlayHandle {
@@ -431,7 +557,10 @@ impl LayeredWin {
                 None,
             )
             .ok()?;
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            // A test that looks at what was drawn sets this; the model must never see our own ink.
+            if std::env::var_os("CLIPPY_CLAPPY_SHOW_IN_CAPTURE").is_none() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let dc = CreateCompatibleDC(None);
             if dc.0.is_null() {
@@ -711,7 +840,43 @@ fn draw_annotations(
     let mut labels: Vec<LabelTag> = Vec::new();
     if let Some(mut pm) = PixmapMut::from_bytes(buf, w as u32, h as u32) {
         for ls in shapes {
+            let (age, alpha) = (ls.age_ms(now), ls.alpha(now));
             match &ls.shape {
+                Shape::Drawing { scene, k, at } => {
+                    let at = (at.0 - ox as f32, at.1 - oy as f32);
+                    scene.draw(&mut pm, ink::Look { k: *k, at, ms: age, alpha, bgra: true });
+                }
+                Shape::Mark { mark, rect, from, rgb } => {
+                    let share = ink::ease(age / MARK_MS);
+                    let (lines, width) = mark_lines(*mark, *rect, *from, scale);
+                    let mut pb = PathBuilder::new();
+                    let shaft_share = if lines.len() > 1 { (share * 1.25).min(1.0) } else { share };
+                    for (i, l) in lines.iter().enumerate() {
+                        let q = if i == 0 { shaft_share } else { ((share - 0.8) * 5.0).clamp(0.0, 1.0) };
+                        if q <= 0.0 {
+                            continue;
+                        }
+                        for (n, (x, y)) in ink::part_of_line(l, q).into_iter().enumerate() {
+                            let (x, y) = (x - ox as f32, y - oy as f32);
+                            if n == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                        }
+                    }
+                    let Some(p) = pb.finish() else { continue };
+                    let pen = |rgb: (u8, u8, u8), a: f32| {
+                        let mut pt = Paint { anti_alias: true, ..Paint::default() };
+                        pt.set_color(bgra(rgb.0, rgb.1, rgb.2, (a * alpha) as u8));
+                        pt
+                    };
+                    let st = |width: f32, cap: LineCap| Stroke { width, line_cap: cap, line_join: LineJoin::Round, ..Stroke::default() };
+                    if *mark == Mark::Highlight {
+                        let tall = rect.h() as f32 + 6.0 * scale;
+                        pm.stroke_path(&p, &pen(*rgb, 96.0), &st(tall, LineCap::Butt), Transform::identity(), None);
+                    } else {
+                        // a light edge under the pen: it stands out on any window
+                        pm.stroke_path(&p, &pen((255, 255, 255), 205.0), &st((width + 3.0) * scale, LineCap::Round), Transform::identity(), None);
+                        pm.stroke_path(&p, &pen(*rgb, 255.0), &st(width * scale, LineCap::Round), Transform::identity(), None);
+                    }
+                }
                 Shape::Box { rect, label, rgb } => {
                     if let Some(p) = rounded_rect(
                         (rect.l - ox) as f32,
@@ -858,6 +1023,23 @@ fn union_bounds(shapes: &[LiveShape], ripples: &[Ripple], monitor: Rect, scale: 
     };
     for ls in shapes {
         match &ls.shape {
+            Shape::Mark { mark, rect, from, .. } => {
+                let far = if *mark == Mark::Arrow { (110.0 * scale) as i32 } else { (24.0 * scale) as i32 + rect.w().max(rect.h()) / 6 };
+                let mut r = Rect::new(rect.l - far, rect.t - far, rect.r + far, rect.b + far);
+                if let Some((x, y)) = from {
+                    r = Rect::new(r.l.min(x - pad), r.t.min(y - pad), r.r.max(x + pad), r.b.max(y + pad));
+                }
+                add(r);
+            }
+            Shape::Drawing { scene, k, at } => {
+                let edge = 14.0 * scale;
+                add(Rect::new(
+                    (at.0 - edge) as i32,
+                    (at.1 - edge) as i32,
+                    (at.0 + scene.size.0 * k + edge) as i32,
+                    (at.1 + scene.size.1 * k + edge) as i32,
+                ));
+            }
             Shape::Box { rect, .. } => add(Rect::new(rect.l - pad, rect.t - pad, rect.r + tag_w, rect.b + pad)),
             Shape::Circle { cx, cy, radius, .. } => {
                 let r = (*radius).max(12) + pad;
@@ -890,13 +1072,14 @@ fn pump_messages() {
 /// The longest the overlay sleeps when nothing moves: also how soon it steps aside for a game.
 const IDLE_TICK: Duration = Duration::from_millis(250);
 
-fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
+fn overlay_thread(monitor: Rect, scale: f32, with_pill: bool, rx: mpsc::Receiver<Cmd>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let raster = TextRaster::new();
-    let mut pill = LayeredWin::create("Clippy Clappy Status");
-    let mut ann = LayeredWin::create("Clippy Clappy Annotations");
+    let mut pill = if with_pill { LayeredWin::create("Clippy Clappy Status") } else { None };
+    let mut ann: Option<LayeredWin> = None;
+    let mut last_frame = Instant::now();
 
     let mut mode = StatusMode::Connecting;
     let mut detail = String::new();
@@ -913,11 +1096,18 @@ fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
         pump_messages();
         // 30 fps while something moves; else wake only for a caption that ends or the game
         // check (was every 80 ms, idle or not).
-        let timeout = if !ripples.is_empty() || level > 0.02 {
+        let now = Instant::now();
+        let timeout = if shapes.iter().any(|s| s.moving(now)) {
+            // ink: a frame every 16 ms, whatever the last one took to draw
+            Duration::from_millis(16).saturating_sub(now.saturating_duration_since(last_frame))
+        } else if !ripples.is_empty() || level > 0.02 {
             Duration::from_millis(33)
         } else {
             let to_caption = caption_until.map_or(IDLE_TICK, |u| u.saturating_duration_since(Instant::now()));
-            to_caption.clamp(Duration::from_millis(10), IDLE_TICK)
+            // a drawing that is about to go: wake as it starts to
+            let to_go = shapes.iter().map(|s| s.expires.saturating_duration_since(now)).min().unwrap_or(IDLE_TICK);
+            let to_go = to_go.saturating_sub(Duration::from_millis(GO_MS as u64)).max(Duration::from_millis(10));
+            to_caption.min(to_go).clamp(Duration::from_millis(10), IDLE_TICK)
         };
         let mut quit = false;
         match rx.recv_timeout(timeout) {
@@ -948,7 +1138,7 @@ fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
         let (bs, br) = (shapes.len(), ripples.len());
         shapes.retain(|s| s.expires > now);
         ripples.retain(|r| now.saturating_duration_since(r.started) < Duration::from_millis(550));
-        if shapes.len() != bs || ripples.len() != br || !ripples.is_empty() {
+        if shapes.len() != bs || ripples.len() != br || !ripples.is_empty() || shapes.iter().any(|s| s.moving(now)) {
             ann_dirty = true;
         }
         if is_fullscreen_game() {
@@ -985,6 +1175,10 @@ fn overlay_thread(monitor: Rect, scale: f32, rx: mpsc::Receiver<Cmd>) {
         }
         if ann_dirty {
             ann_dirty = false;
+            last_frame = Instant::now();
+            if ann.is_none() && !(shapes.is_empty() && ripples.is_empty()) {
+                ann = LayeredWin::create("Clippy Clappy Annotations");
+            }
             if let Some(bounds) = union_bounds(&shapes, &ripples, monitor, scale) {
                 if let Some(a) = ann.as_mut()
                     && let Some(buf) = a.ensure_buf(bounds.w(), bounds.h())
@@ -1035,7 +1229,8 @@ fn apply_cmd(
             }
         }
         Cmd::Annotate(shape, ttl) => {
-            shapes.push(LiveShape { shape, expires: Instant::now() + ttl });
+            let born = Instant::now();
+            shapes.push(LiveShape { shape, born, expires: born + ttl });
             if shapes.len() > 12 {
                 shapes.remove(0);
             }
@@ -1110,6 +1305,7 @@ pub fn render_preview_png(path: &std::path::Path) -> Result<(), String> {
     let now = Instant::now();
     let shapes = vec![
         LiveShape {
+            born: now,
             shape: Shape::Box {
                 rect: Rect::new(80, 120, 360, 230),
                 label: Some("Search".into()),
@@ -1118,6 +1314,7 @@ pub fn render_preview_png(path: &std::path::Path) -> Result<(), String> {
             expires: now + Duration::from_secs(10),
         },
         LiveShape {
+            born: now,
             shape: Shape::Circle {
                 cx: 560,
                 cy: 210,
@@ -1128,6 +1325,25 @@ pub fn render_preview_png(path: &std::path::Path) -> Result<(), String> {
             expires: now + Duration::from_secs(10),
         },
     ];
+    let mut shapes = shapes;
+    for (i, (mark, r)) in [
+        (Mark::Ring, Rect::new(660, 120, 800, 160)),
+        (Mark::Box, Rect::new(700, 210, 860, 250)),
+        (Mark::Arrow, Rect::new(600, 330, 700, 366)),
+        (Mark::Underline, Rect::new(420, 420, 560, 446)),
+        (Mark::Highlight, Rect::new(740, 420, 900, 446)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rgb = parse_color(Some(if mark == Mark::Highlight { "amber" } else { "red" }));
+        let from = (mark == Mark::Arrow).then_some((470, 290));
+        shapes.push(LiveShape {
+            shape: Shape::Mark { mark, rect: r, from, rgb },
+            born: now - Duration::from_millis(400 + i as u64),
+            expires: now + Duration::from_secs(10),
+        });
+    }
     let ripples = vec![Ripple {
         cx: 220,
         cy: 360,

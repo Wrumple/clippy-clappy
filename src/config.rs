@@ -118,6 +118,8 @@ pub struct RunConfig {
     pub initial_prompt: Option<String>,
     /// Optional explicit window handle (`--inspect-hwnd <N>`) to inspect and TLDR directly.
     pub inspect_hwnd: Option<isize>,
+    /// What the caller has picked on the screen, for "circle this" (`--rpc`: `"rect"`).
+    pub pick: Option<crate::capture::Rect>,
 }
 
 impl Default for RunConfig {
@@ -130,7 +132,7 @@ impl Default for RunConfig {
             local_only: false,
             speed: Speed::Fastest,
             monitor_index: 0,
-            max_edge: 640,
+            max_edge: 960,
             jpeg_quality: 76,
             use_overlay: true,
             dry_run: false,
@@ -149,6 +151,7 @@ impl Default for RunConfig {
             once: false,
             initial_prompt: None,
             inspect_hwnd: None,
+            pick: None,
         }
     }
 }

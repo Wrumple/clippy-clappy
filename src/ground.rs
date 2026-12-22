@@ -598,6 +598,44 @@ pub fn read_ocr_lines(img: &Image, _bounds: Rect) -> Vec<String> {
     out
 }
 
+/// Every word Windows reads in a picture: (word, its box in the picture, its line).
+pub fn read_ocr_words(img: &Image) -> Vec<(String, Rect, usize)> {
+    let read = || -> windows::core::Result<Vec<(String, Rect, usize)>> {
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(&img.px)?;
+        let bmp = SoftwareBitmap::CreateCopyFromBuffer(
+            &writer.DetachBuffer()?,
+            BitmapPixelFormat::Bgra8,
+            img.w as i32,
+            img.h as i32,
+        )?;
+        let mut out = Vec::new();
+        for (n, line) in engine.RecognizeAsync(&bmp)?.join()?.Lines()?.into_iter().enumerate() {
+            for w in line.Words()? {
+                let r = w.BoundingRect()?;
+                let rect = Rect::new(r.X as i32, r.Y as i32, (r.X + r.Width) as i32, (r.Y + r.Height) as i32);
+                out.push((w.Text()?.to_string(), rect, n));
+            }
+        }
+        Ok(out)
+    };
+    read().unwrap_or_default()
+}
+
+/// The box of the control at a screen point (never a password box's).
+pub fn control_box_at(x: i32, y: i32) -> Option<Rect> {
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let el = uia.ElementFromPoint(POINT { x, y }).ok()?;
+        if el.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
+            return None;
+        }
+        let r = el.CurrentBoundingRectangle().ok()?;
+        (r.right > r.left && r.bottom > r.top).then(|| Rect::new(r.left, r.top, r.right, r.bottom))
+    }
+}
+
 /// Local on-device Windows Media OCR (`Windows.Media.Ocr`, zero cloud calls).
 pub fn read_ocr_elements(
     img: &Image,

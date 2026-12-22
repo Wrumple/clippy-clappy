@@ -59,6 +59,8 @@ set an API key for a cloud one.
 | "find the doc that has invoice in it", "which file mentions warranty" | **No model.** Windows Search, by name and by contents, shown in its folder | 0.1 to 0.3 s |
 | "scroll down", "snap left", "new tab", "copy that", "take a screenshot", "press page down", "search for rust let chains" | **No model.** A key, a scroll or a page | 15 to 31 ms |
 | "type salt and pepper and press enter" | **No model.** The words as said, "and" included | 15 to 40 ms |
+| "draw a cat next to a red house", "draw 3 stars in paint" | **No model.** A drawing on your screen, or a picture opened in Paint | under 20 ms to start drawing |
+| "circle the save button", "highlight every price", "draw an arrow to the total" | **No model** when Windows lists it or OCR reads it. **Model** for a thing with no name on it | 0.1 to 0.2 s |
 | "close notepad", "quit spotify", "close all chrome windows" | **No model.** The app's own windows, as their X button would (the app still asks to save) | about 20 ms |
 | "Open Settings and check Windows Update" | **Model.** The app is opened first, then the model looks at the screen and clicks, step by step | 1.4 to 3.8 s a step |
 | "what does this say?" | **Model.** The front window's text and a picture | one reply |
@@ -120,7 +122,7 @@ models in `models\` work too (after GUI-Owl it prefers Fara 1.5, MAI-UI, Holo2 a
 that order).
 
 The server is started hidden when a task first needs it, with the whole model on the graphics
-card. `--server-start` starts it ahead of time and leaves it running.
+card. Until then the program is ready at once and the model uses no memory. `--server-start` starts it ahead of time and leaves it running.
 
 It goes on one card or the CPU, never split and never spilled into shared memory: the card the
 screen is on when the model fits in its free memory (its files plus 1 GiB), else the CPU. A
@@ -165,13 +167,16 @@ clippy-clappy --benchmark
 `clippy-clappy --help` lists every option. `--rpc` speaks JSON lines on stdin and stdout,
 for another program that wants to send it prompts and read what it did. `{"cmd":"stop"}` ends
 the task that is running, and `{"cmd":"steer","text":"..."}` gives it a note, while it runs.
+`{"cmd":"peek","text":"..."}` tells it what is being typed: when that will need the model, the
+model starts loading before Enter. `"rect":[left,top,right,bottom]` on a `send` says where the
+thing "circle this" speaks of is.
 
 ## How it works
 
 A sentence goes down these steps and stops at the first one that can settle it:
 
-1. **Reflexes.** Open, keys, scrolling, web search, file search, and the window's own controls
-   by name. No model. Working out what the sentence means takes microseconds; the time is
+1. **Reflexes.** Open, keys, scrolling, web search, file search, drawing, and the window's own
+   controls by name. No model. Working out what the sentence means takes microseconds; the time is
    Windows opening the app or answering for the control.
 2. **A text-only pick.** When the sentence names something the window lists as a control, the
    model is asked which one, with no picture.
@@ -179,6 +184,12 @@ A sentence goes down these steps and stops at the first one that can settle it:
    key or text. A click is moved onto the control Windows reports under it, or presses that
    control directly. Windows' own OCR stands in for apps that list no controls. When a click
    changes nothing, the next frame carries numbered marks and a 2x close-up of the spot.
+
+Drawings are the outlines of your PC's own emoji font (Segoe UI Emoji, about 1,300 pictures by
+name), drawn stroke by stroke and filled. Two or more are set out as a scene: things that stand
+share a line, a sun or a star goes above. When no picture has the name you said, the model picks
+the ones that show it. Drawings stay up for 20 s and marks for 12 s; "clear the drawings" takes
+them away. Clicks go through them.
 
 A task that worked is kept as a short list of steps in
 `%LOCALAPPDATA%\ClippyClappy\playbooks.json` and offered to the model as a hint next time
@@ -212,7 +223,8 @@ GUI-Owl-1.5-4B Q4_K_M with the f16 mmproj on llama-server.
 | 560x560 close-up crop | 0.8 to 1.3 ms |
 | A check that finds the screen unchanged | 19 to 31 µs |
 | The list of controls on screen | 11 to 33 ms |
-| The model on a Radeon RX 7900 XT: load, card memory | 14.2 s, 3.9 GB |
+| The model on a Radeon RX 7900 XT: load, card memory | 3 to 5 s with its files in Windows' cache, 14 s without; 3.9 GB |
+| Pointing at 28 things on three crowded test pages, pictures 960 px wide | 23 of 28 right, 0.4 s each (640 px: 18 of 28) |
 | Model speed there, a 380-token text answered in 200 tokens | 168 tokens/s writing, 1.0 to 1.2 s in all |
 
 **Where it is weak.** The reflexes carry it. With them off (`--no-reflex`) the 4B model alone

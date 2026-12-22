@@ -6,15 +6,18 @@
 //! - Direct UIA InvokePattern + `wait_for` + screen-change settle detection + stuck-loop self-recovery.
 
 use crate::actions::{self, ActionHooks};
-use crate::capture::{FramePoll, Rect, ScreenStream, monitors};
+use crate::capture::{FramePoll, Monitor, Rect, ScreenStream, monitors};
 use crate::composer::FloatingComposer;
 use crate::config::{BackendKind, RunConfig, Speed};
+use crate::draw;
 use crate::ground;
 use crate::local_server::{self, DEFAULT_LOCAL_PORT, ManagedLlamaServer};
-use crate::overlay::{ClappyOverlay, OverlayHandle, StatusMode, verify_live_window};
+use crate::marks;
+use crate::overlay::{ClappyOverlay, OverlayHandle, Shape, StatusMode, verify_live_window};
 use crate::playbook;
 use crate::providers::{
     self, ResolvedBackend, ToolResultMsg, TurnFrame, UiaPick, VisionModelSession,
+    lazy::LazySession,
 };
 use crate::reflex::{self, Intent};
 use crate::rl;
@@ -335,7 +338,16 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     }
 
     crate::apps::prewarm();
-    let (resolved, _managed_srv) = resolve_or_boot_backend(&cfg)?;
+    // A cloud model or a named server that can't be used is said at the start; the local one is
+    // loaded when a command needs it.
+    let cloud = !matches!(cfg.backend, BackendKind::Auto | BackendKind::Local) || cfg.endpoint.is_some();
+    let mut session = LazySession::new(cfg.clone());
+    if cloud {
+        providers::resolve_backend(&cfg)?;
+        session.ensure()?;
+    } else if !cfg.once {
+        session.prepare();
+    }
     let mut stream = ScreenStream::open(
         cfg.monitor_index,
         cfg.max_edge,
@@ -351,7 +363,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         ClappyOverlay::disabled()
     };
     let ov = overlay.handle();
-    ov.set_status(StatusMode::Listening, &resolved.label);
+    ov.set_status(StatusMode::Listening, session.label());
 
     let takeover = TakeoverWatch::start()?;
     let tk = takeover.handle();
@@ -368,15 +380,12 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         TakeoverEvent::None => {}
     });
 
-    let mut session = providers::open_http_session(&resolved, cfg.local_only)?;
-    session.warmup_cache();
     eprintln!(
-        "[ready] {} · {}x{} @ {}% DPI · WGC={} · snap={} · zoom={} · reflexes={} · local_only={}",
+        "[ready] {} · {}x{} @ {}% DPI · snap={} · zoom={} · reflexes={} · local_only={}",
         session.label(),
         monitor.rect.w(),
         monitor.rect.h(),
         monitor.scale,
-        stream.using_wgc(),
         cfg.magnetic_snap,
         cfg.zoom_refine,
         cfg.use_reflexes,
@@ -462,7 +471,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
             .map_or(0, FloatingComposer::last_target_hwnd);
         execute_task_events(
             &cfg,
-            &mut *session,
+            &mut session,
             &mut stream,
             &watcher,
             &tk,
@@ -480,6 +489,10 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                 while s.is_speaking() && Instant::now() < wait_end {
                     std::thread::sleep(Duration::from_millis(40));
                 }
+            }
+            // What it drew goes with the program: leave time to see it.
+            if matches!(draw::parse(prompt), Some(draw::Ask::Mark { .. } | draw::Ask::Draw { paint: false, .. })) {
+                std::thread::sleep(Duration::from_secs(8));
             }
             // A camera view this command opened stays up until its window is closed.
             crate::camera::wait_closed();
@@ -541,7 +554,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
             .map_or(0, FloatingComposer::last_target_hwnd);
         if let Err(e) = execute_task_events(
             &cfg,
-            &mut *session,
+            &mut session,
             &mut stream,
             &watcher,
             &tk,
@@ -716,6 +729,36 @@ pub fn execute_task_events(
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
 
+    // "draw a cat", "circle the save button": looked up and drawn, never a click.
+    if cfg.use_reflexes
+        && crate::camera::parse(prompt).is_none()
+        && let Some(ask) = draw::parse(prompt)
+    {
+        let t0 = Instant::now();
+        ov.set_status(StatusMode::Acting, "Drawing");
+        let res = run_draw(cfg, ask, session, stream, ov, on_event);
+        ov.set_status(StatusMode::Listening, session.label());
+        let ms = t0.elapsed().as_millis();
+        return match res {
+            Ok(text) => {
+                ov.set_caption(&text);
+                if echo_stdout {
+                    println!("[draw {ms}ms] {text}");
+                }
+                if let Some(sp) = speaker {
+                    sp.speak(&text);
+                }
+                on_event(TaskEvent::Action { text, ms, tier: "draw" });
+                Ok(())
+            }
+            Err(why) => {
+                ov.set_caption(&why);
+                on_event(TaskEvent::Blocked(why.clone()));
+                Err(why)
+            }
+        };
+    }
+
     // "find the doc that has X in it": answered from Windows Search, no model, no screen.
     if cfg.use_reflexes
         && let Some(res) = answer_file_search(prompt, cfg.dry_run)
@@ -795,6 +838,7 @@ pub fn execute_task_events(
                 "Inspecting {} ({}, {}ms)",
                 who, snap.source, snap.extract_ms
             )));
+            wait_for_model(session, on_event)?;
             let (reply, llm_ms, tier) = if snap.source != "title-only" {
                 let mut on_tok = |chunk: &str| {
                     if echo_stdout {
@@ -849,6 +893,7 @@ pub fn execute_task_events(
         }
         Intent::Chat => {
             ov.set_status(StatusMode::Acting, "Replying");
+            wait_for_model(session, on_event)?;
             let mut on_tok = |chunk: &str| {
                 if echo_stdout {
                     print!("{chunk}");
@@ -874,6 +919,7 @@ pub fn execute_task_events(
         }
         Intent::VisualQuestion => {
             ov.set_status(StatusMode::Acting, "Looking");
+            session.prepare();
             let (f, cap_ms, _, masked_n) =
                 capture_turn_frame(stream, watcher, false, &cfg.extra_private)?;
             if masked_n > 0 {
@@ -912,6 +958,10 @@ pub fn execute_task_events(
                 }
                 _ => prompt.to_string(),
             };
+            if !session.loaded() {
+                eprintln!("[model] loading");
+            }
+            session.ensure()?;
             let (reply, ms) = session.chat_reply(&ask, Some(&f), &mut on_tok)?;
             if echo_stdout {
                 println!();
@@ -932,8 +982,9 @@ pub fn execute_task_events(
     }
 
     // A definite answer instead of an action ("Chrome is not installed") goes straight back.
+    let idle_label = session.label().to_string();
     let say = |why: String, on_event: &mut dyn FnMut(TaskEvent)| -> String {
-        ov.set_status(StatusMode::Listening, session.label());
+        ov.set_status(StatusMode::Listening, idle_label.as_str());
         ov.set_caption(&why);
         if let Some(sp) = speaker {
             sp.speak(&why);
@@ -1095,6 +1146,9 @@ pub fn execute_task_events(
         }
     }
 
+    // What is left needs the model: it loads while an app is opened and the window is read.
+    session.prepare();
+
     // 1c. Smart Pre-Launch Prefix: e.g. "Open Settings and check Windows Update" or "Open YouTube and ..."
     // launches in ~15 ms BEFORE Turn 1 so the model starts right inside the target app/site!
     let mut active_prompt = prompt.to_string();
@@ -1213,6 +1267,7 @@ pub fn execute_task_events(
 
         // Tier-1b: Compact Top-6 `localdive` single-pass router (~250-400 ms, ~50 tokens!).
         if !scored.is_empty() {
+            wait_for_model(session, on_event)?;
             let top: Vec<ground::UiElement> = scored
                 .iter()
                 .take(6)
@@ -1324,6 +1379,7 @@ pub fn execute_task_events(
         }
     }
 
+    wait_for_model(session, on_event)?;
     let mut pending_user: Option<&str> = Some(&active_prompt);
     let mut pending_results: Vec<ToolResultMsg> = Vec::new();
     let mut need_frame = true;
@@ -1452,6 +1508,12 @@ pub fn execute_task_events(
             turn.latency_ms,
             turn.tool_calls.len()
         );
+
+        // A graphics chip that takes this long over a picture gets smaller ones from here on.
+        if turn.latency_ms > SLOW_LOOK_MS && stream.max_edge() > SMALL_FRAME {
+            eprintln!("[frame] {} ms a look: {SMALL_FRAME} px pictures from here on", turn.latency_ms);
+            stream.set_max_edge(SMALL_FRAME);
+        }
 
         if turn.tool_calls.is_empty() {
             let reply_clean = crate::voice::clean_for_speech(&turn.text);
@@ -1723,6 +1785,205 @@ pub fn execute_task_events(
 
     ov.set_status(StatusMode::Listening, session.label());
     Err(format!("reached max steps ({})", cfg.max_steps))
+}
+
+/// A look at a new frame slower than this is a chip that can't take the bigger picture.
+const SLOW_LOOK_MS: u128 = 2_200;
+const SMALL_FRAME: u32 = 640;
+
+/// How long a mark and a drawing stay up.
+const MARK_FOR: Duration = Duration::from_secs(12);
+const DRAWING_FOR: Duration = Duration::from_secs(20);
+
+/// Wait for the model, saying so when it is not there yet.
+fn wait_for_model(session: &mut dyn VisionModelSession, on_event: &mut dyn FnMut(TaskEvent)) -> Result<(), String> {
+    if !session.loaded() {
+        on_event(TaskEvent::Status("Starting model".into()));
+    }
+    session.ensure()
+}
+
+/// Will `prompt`, or what it is becoming, need the model? Asked while it is typed.
+pub fn needs_model(prompt: &str) -> bool {
+    let text = prompt.trim();
+    if text.split_whitespace().count() < 2 {
+        return false;
+    }
+    if let Some(ask) = draw::parse(text) {
+        return match ask {
+            draw::Ask::Draw { subject, .. } => draw::scene(&subject).is_err() && !draw::half_typed(&subject),
+            _ => false,
+        };
+    }
+    // "draw me a", "circle the": a drawing whose thing is still to come
+    let verb = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if ["draw", "circle", "underline", "highlight", "arrow", "point"].contains(&verb.as_str()) {
+        return false;
+    }
+    if crate::files::parse(text).is_some() || crate::camera::parse(text).is_some() || wincmd::plausible(text) {
+        return false;
+    }
+    match reflex::classify_intent(text) {
+        Intent::Action => {
+            // an opening verb alone ("open th") is still becoming a command that needs none
+            let opens = ["open ", "launch ", "start ", "close ", "quit ", "go to ", "search ", "scroll ", "press ", "play "];
+            let low = text.to_ascii_lowercase();
+            !opens.iter().any(|v| low.starts_with(v)) && matches!(reflex::plan(text), Ok(None))
+        }
+        _ => true,
+    }
+}
+
+/// The monitor a command is about: where the pick is, else where the window in front is, else
+/// the one asked for at the start.
+pub fn monitor_for(cfg: &RunConfig) -> Option<Monitor> {
+    let mons = monitors();
+    let mid = |r: Rect| ((r.l + r.r) / 2, (r.t + r.b) / 2);
+    let at = cfg
+        .pick
+        .or_else(|| ground::resolve_window("foreground", &cfg.extra_private).map(|w| w.rect))
+        .map(mid);
+    at.and_then(|(x, y)| mons.iter().find(|m| m.rect.contains(x, y)))
+        .or_else(|| mons.get(cfg.monitor_index))
+        .or_else(|| mons.first())
+        .cloned()
+}
+
+/// Carry out a drawing request and return the line to tell the user.
+fn run_draw(
+    cfg: &RunConfig,
+    ask: draw::Ask,
+    session: &mut dyn VisionModelSession,
+    stream: &mut ScreenStream,
+    ov: &OverlayHandle,
+    on_event: &mut dyn FnMut(TaskEvent),
+) -> Result<String, String> {
+    use draw::{Ask, Mark, Target};
+    let screen = stream.monitor().rect;
+    let scale = stream.monitor().scale as f32 / 100.0;
+    let paint = matches!(ask, Ask::Draw { paint: true, .. });
+    if !ov.draws() && !paint {
+        return Err("Drawing on the screen is off (--no-overlay)".into());
+    }
+    match ask {
+        Ask::Clear => {
+            ov.clear();
+            Ok("Cleared".into())
+        }
+        Ask::Draw { subject, paint } => {
+            let scene = match draw::scene(&subject) {
+                Ok(s) => s,
+                Err(missing) => {
+                    // no picture by that name: the model says which ones show it
+                    wait_for_model(session, on_event)?;
+                    let (said, _) = session.think(
+                        "You pick emoji. Answer with 1 to 3 emoji that together picture what the user names. Emoji only, no words.",
+                        &subject,
+                        12,
+                    )?;
+                    eprintln!("[draw] no picture for {missing:?}: the model says {said:?}");
+                    draw::scene_of(&said).ok_or_else(|| format!("No picture for \"{subject}\""))?
+                }
+            };
+            if paint {
+                let path = scene.save(&subject)?;
+                if !cfg.dry_run {
+                    crate::capture::ensure_desktop_ready()?;
+                    std::process::Command::new("mspaint.exe")
+                        .arg(&path)
+                        .spawn()
+                        .map_err(|e| format!("Paint didn't open: {e}"))?;
+                }
+                return Ok(format!("Drew {} in Paint", draw::with_article(&subject)));
+            }
+            let (area, share) = match cfg.pick {
+                Some(r) if r.w() >= 80 && r.h() >= 80 => (r, 0.85),
+                _ => (screen, 0.42),
+            };
+            let (k, at) = scene.fit(area, share);
+            ov.clear();
+            ov.annotate(Shape::Drawing { scene: std::sync::Arc::new(scene), k, at }, DRAWING_FOR);
+            Ok(format!("Drew {}", draw::with_article(&subject)))
+        }
+        Ask::Mark { mark, on, from, every, rgb } => {
+            let front = || ground::resolve_window("foreground", &cfg.extra_private).map(|w| w.rect.intersect(&screen));
+            let mut find = |t: &Target, every: bool| -> Result<Vec<marks::Found>, String> {
+                match t {
+                    Target::This => cfg
+                        .pick
+                        .or_else(front)
+                        .map(|rect| vec![marks::Found { rect, name: "it".into() }])
+                        .ok_or_else(|| "Nothing is picked".to_string()),
+                    Target::Named(name) => {
+                        let found = marks::find(name, every, screen, &cfg.extra_private);
+                        if !found.is_empty() {
+                            return Ok(found);
+                        }
+                        point_with_model(cfg, name, session, stream, on_event).map(|f| vec![f])
+                    }
+                }
+            };
+            let found = find(&on, every)?;
+            let start = match &from {
+                Some(t) => find(t, false)?.first().map(|f| ((f.rect.l + f.rect.r) / 2, (f.rect.t + f.rect.b) / 2)),
+                None => None,
+            };
+            let rgb = rgb.unwrap_or(if mark == Mark::Highlight { (250, 204, 21) } else { (239, 68, 68) });
+            for f in &found {
+                let from = (mark == Mark::Arrow).then(|| start.unwrap_or_else(|| marks::arrow_start(f.rect, screen, scale)));
+                ov.annotate(Shape::Mark { mark, rect: f.rect, from, rgb }, MARK_FOR);
+            }
+            let did = match mark {
+                Mark::Ring => "Circled",
+                Mark::Box => "Boxed",
+                Mark::Arrow => "Pointed at",
+                Mark::Underline => "Underlined",
+                Mark::Highlight => "Highlighted",
+            };
+            Ok(match found.as_slice() {
+                [one] => format!("{did} {}", one.name.chars().take(60).collect::<String>()),
+                many => format!("{did} {} places", many.len()),
+            })
+        }
+    }
+}
+
+/// Nothing on the screen carries the name ("the red car", an icon with no label): the model
+/// looks and points, then looks again at that spot in full detail.
+fn point_with_model(
+    cfg: &RunConfig,
+    what: &str,
+    session: &mut dyn VisionModelSession,
+    stream: &mut ScreenStream,
+    on_event: &mut dyn FnMut(TaskEvent),
+) -> Result<marks::Found, String> {
+    session.prepare();
+    let screen = stream.monitor().rect;
+    let FramePoll::Frame(f) = stream.next_frame(true)? else {
+        return Err("failed to grab screen frame".into());
+    };
+    wait_for_model(session, on_event)?;
+    let lost = || format!("Can't see \"{what}\"");
+    let (nx, ny, ms) = session.refine_click_crop(&f.jpeg, what).ok_or_else(lost)?;
+    let (mut x, mut y) = actions::resolve_point(nx, ny, true, screen);
+    let mut close_ms = 0;
+    if let Ok((jpeg, crop)) = stream.crop_around(x, y, 560)
+        && let Some((cx, cy, t)) = session.refine_click_crop(&jpeg, what)
+    {
+        (x, y) = actions::resolve_point(cx, cy, true, crop);
+        close_ms = t;
+    }
+    eprintln!("[point] {what:?} -> ({x},{y}) in {ms} + {close_ms} ms");
+    crate::privacy::PrivacyGuard::new(cfg.extra_private.clone())
+        .check_point(x, y)
+        .map_err(|_| "That window is private".to_string())?;
+    let r = (30.0 * stream.monitor().scale as f32 / 100.0) as i32;
+    let spot = Rect::new(x - r, y - r, x + r, y + r);
+    // the control under it when it is one thing, not the page round it
+    let rect = ground::control_box_at(x, y)
+        .filter(|b| b.w() * 3 < screen.w() && b.h() * 4 < screen.h())
+        .unwrap_or(spot);
+    Ok(marks::Found { rect, name: what.to_string() })
 }
 
 /// When every action of a model turn is one that is never meant twice in a row (typing text,

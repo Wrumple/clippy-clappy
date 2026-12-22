@@ -823,6 +823,9 @@ pub struct ScreenStream {
     jpeg_quality: u8,
     diff_threshold: f32,
     wgc: Option<PersistentWgc>,
+    /// The capture is opened at the first frame: most commands never look at the screen, and
+    /// opening it (a D3D device and a capture session) held every one of them back.
+    wgc_asked: bool,
     encoder: WicEncoder,
     privacy: PrivacyGuard,
     last_thumb: Option<[u8; THUMB_LEN]>,
@@ -843,7 +846,6 @@ impl ScreenStream {
             .or_else(|| mons.first())
             .cloned()
             .ok_or("no monitors found")?;
-        let wgc = PersistentWgc::open(HMONITOR(monitor.hmon as *mut _), true).ok();
         let encoder = WicEncoder::new()?;
         let privacy = PrivacyGuard::new(extra_private);
         Ok(Self {
@@ -851,7 +853,8 @@ impl ScreenStream {
             max_edge,
             jpeg_quality,
             diff_threshold: 0.006,
-            wgc,
+            wgc: None,
+            wgc_asked: false,
             encoder,
             privacy,
             last_thumb: None,
@@ -864,12 +867,41 @@ impl ScreenStream {
         &self.monitor
     }
 
-    pub fn using_wgc(&self) -> bool {
+    pub fn using_wgc(&mut self) -> bool {
+        self.open_capture();
         self.wgc.is_some()
+    }
+
+    pub fn max_edge(&self) -> u32 {
+        self.max_edge
+    }
+
+    pub fn set_max_edge(&mut self, px: u32) {
+        self.max_edge = px;
+    }
+
+    fn open_capture(&mut self) {
+        if !self.wgc_asked {
+            self.wgc_asked = true;
+            self.wgc = PersistentWgc::open(HMONITOR(self.monitor.hmon as *mut _), true).ok();
+        }
+    }
+
+    /// Look at another monitor from the next frame on (the one the command is about).
+    pub fn watch(&mut self, monitor: &Monitor) {
+        if monitor.hmon == self.monitor.hmon && monitor.rect == self.monitor.rect {
+            return;
+        }
+        self.monitor = monitor.clone();
+        self.wgc = None;
+        self.wgc_asked = false;
+        self.last_thumb = None;
+        self.last_masked = None;
     }
 
     pub fn next_frame(&mut self, force: bool) -> Result<FramePoll, String> {
         ensure_desktop_ready()?;
+        self.open_capture();
         let mut img = if let Some(wgc) = self.wgc.as_mut() {
             let wait = if force && self.last_thumb.is_none() {
                 Duration::from_millis(80)
