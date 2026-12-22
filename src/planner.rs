@@ -33,7 +33,7 @@ const PROMPT: &str = include_str!("planner.txt");
 /// What an answer may look like. Any name is allowed: held to the names in the list, a model
 /// that wants "Undo" before its menu is open presses whatever else is there.
 pub const GRAMMAR: &str = r#"root ::= "need: " [^\n]+ "\n" ("done" | "cant" | step ("\n" step)* ("\ndone")?)
-step ::= ("press " | "open " | "enter in " | "clear " | "go to " | "turn on " | "turn off ") nm | "set " nm " to " [^\n]+ | "type in " nm ": " [^\n]+
+step ::= ("press " | "open " | "enter in " | "clear " | "go to " | "turn on " | "turn off ") nm | "set " nm " to " [^\n]+ | "type in " nm ": " [^\n]+ | "note: " [^\n]+
 nm ::= "\"" [^"\n]+ "\"" "#;
 
 /// A window longer than this shows the controls that fit the task best.
@@ -43,6 +43,8 @@ const MAX_TURNS: usize = 14;
 const MAX_CHOICES: usize = 12;
 /// This many short texts of the window are shown.
 const MAX_TEXTS: usize = 14;
+/// This many things said in another window.
+const MAX_FACTS: usize = 8;
 /// Higher than this, in pixels, a text box is for more than one line.
 const TALL: i32 = 70;
 
@@ -89,6 +91,8 @@ pub enum Do {
     Clear,
     Enter,
     GoTo,
+    /// Keep these words for another window.
+    Note,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,9 +127,20 @@ pub fn parse(answer: &str) -> (String, Vec<Step>, Verdict) {
             }
             _ => {}
         }
+        if let Some(words) = line.strip_prefix("note:").map(str::trim).filter(|w| !w.is_empty()) {
+            steps.push(Step { what: Do::Note, name: words.trim_matches('"').to_string() });
+            continue;
+        }
         let Some((verb, rest)) = line.split_once(" \"") else { continue };
         let Some((name, tail)) = rest.split_once('"') else { continue };
-        let plain = |s: &str| s.trim().trim_matches('"').trim().to_string();
+        // "Dark" (if there is one): what is in the quotes.
+        let plain = |s: &str| {
+            let s = s.trim();
+            match s.strip_prefix('"').and_then(|t| t.split_once('"')) {
+                Some((held, after)) if after.trim_start().starts_with('(') => held.trim().to_string(),
+                _ => s.trim_matches('"').trim().to_string(),
+            }
+        };
         let what = match verb {
             "press" => Do::Press,
             "open" => Do::Open,
@@ -148,7 +163,14 @@ pub fn parse(answer: &str) -> (String, Vec<Step>, Verdict) {
         let step = Step { what, name: name.trim().to_string() };
         // Small models fall into saying one line over and over.
         let again = steps.iter().rev().take_while(|s| **s == step).count();
-        if again < 2 && steps.len() < 24 {
+        let often = steps.iter().filter(|s| **s == step).count();
+        // or over two: A, B, A, B, ...
+        let n = steps.len();
+        if n >= 4 && steps[n - 2] == step && steps[n - 4] == step && steps[n - 1] == steps[n - 3] {
+            steps.truncate(n - 2);
+            break;
+        }
+        if again < 2 && often < 4 && steps.len() < 24 {
             steps.push(step);
         }
     }
@@ -203,7 +225,11 @@ impl Row {
             (_, Some(true)) => " (selected)".into(),
             _ => String::new(),
         };
-        format!("{kind} \"{}\"{state}", self.name)
+        let beside = match (self.kind, &self.value) {
+            (Kind::Link | Kind::ListItem, Some(v)) => format!(": {}", clip(&v.replace(['\r', '\n', '|'], " "), 50)),
+            _ => String::new(),
+        };
+        format!("{kind} \"{}\"{state}{beside}", self.name)
     }
 }
 
@@ -220,8 +246,9 @@ pub struct View {
     pub page: String,
     /// Words on the page that are no control: a total, "Sent".
     pub texts: Vec<String>,
-    /// Other windows that could be brought here.
-    pub others: Vec<String>,
+    /// Other windows to go to: the title, and what is in it as far as that is known, for reading
+    /// after the title: " (Shop, Cart). It says: Total: $79".
+    pub others: Vec<(String, String)>,
 }
 
 impl View {
@@ -241,9 +268,14 @@ impl View {
         }
         if !self.others.is_empty() {
             out.push_str("\nOther windows: ");
-            out.push_str(&self.others.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", "));
+            out.push_str(&self.others.iter().map(|(w, has)| format!("\"{w}\"{has}")).collect::<Vec<_>>().join("\n"));
         }
         out
+    }
+
+    /// The page, for saying where something was.
+    fn place(&self) -> String {
+        if self.page.is_empty() { format!("\"{}\"", self.title) } else { format!("the page \"{}\" of \"{}\"", self.page, self.title) }
     }
 
     /// The row a step names: the name as shown, then the same words, then a name that starts
@@ -273,6 +305,37 @@ fn which<'n>(name: &str, names: impl Iterator<Item = &'n str>) -> Option<usize> 
         .or_else(|| words.iter().position(|n| *n == q))
         .or_else(|| only(&|n| n.starts_with(&q)))
         .or_else(|| only(&|n| q.iter().all(|w| n.contains(w))))
+        // "Remove" is "Delete event", "Add to basket" is "Add to cart"
+        .or_else(|| {
+            let (q, words): (Vec<&str>, Vec<Vec<&str>>) = (q.iter().map(|w| same_word(w)).collect(), words.iter().map(|n| n.iter().map(|w| same_word(w)).collect()).collect());
+            let one = |test: &dyn Fn(&Vec<&str>) -> bool| {
+                let mut hits = (0..words.len()).filter(|&i| test(&words[i]));
+                hits.next().filter(|_| hits.next().is_none())
+            };
+            one(&|n| *n == q).or_else(|| one(&|n| n.starts_with(&q)))
+        })
+        // "Offer emails" is "Email me offers"
+        .or_else(|| {
+            let q = stems(name);
+            let mut hits = (0..names.len()).filter(|&i| q.len() > 1 && { let n = stems(names[i]); q.iter().all(|w| n.contains(w)) });
+            hits.next().filter(|_| hits.next().is_none())
+        })
+}
+
+/// What apps call the same thing in different words.
+fn same_word(w: &str) -> &str {
+    const SAME: &[&[&str]] = &[
+        &["delete", "remove", "erase", "trash"],
+        &["cart", "basket", "bag"],
+        &["settings", "preferences", "options"],
+        &["save", "store"],
+        &["color", "colour"],
+        &["mail", "email", "e-mail"],
+        &["photo", "picture", "image"],
+        &["log", "sign"],
+        &["search", "find"],
+    ];
+    SAME.iter().find(|set| set.contains(&w)).map_or(w, |set| set[0])
 }
 
 fn plain_words(s: &str) -> Vec<String> {
@@ -297,11 +360,14 @@ pub fn question(view: &View, task: &str, done: &[String]) -> String {
 /// task has one of the words; the spending ones ask the user as well (`gate`).
 const WEIGHTY: &[(&[&str], &[&str])] = &[
     (&["send", "send now", "post", "publish", "tweet", "share", "submit", "reply all"],
-     &["send", "post", "publish", "tweet", "share", "submit", "email", "mail", "reply", "message", "text", "tell", "forward", "write", "answer", "ask"]),
+     &["send", "post", "publish", "tweet", "share", "submit", "email", "mail", "reply", "message", "text", "tell", "forward", "write", "answer", "ask", "know", "inform", "notify", "remind", "invite"]),
     // Any label that begins so: "Clear finished", "Remove from cart", "Delete event".
     (&["delete *", "remove *", "erase *", "empty *", "clear *", "uninstall *", "discard *", "don't save", "format *", "move to trash"],
      &["delete", "remove", "erase", "empty", "uninstall", "discard", "clear", "trash", "bin", "cancel", "rid", "clean", "without", "format", "don't",
        "dont", "reset", "drop", "throw", "toss", "forget", "take", "over", "fresh", "blank", "wipe", "undo", "off"]),
+    // "Cancel" alone only closes a box; "Cancel order 1038" does not.
+    (&["cancel +", "withdraw *", "unsubscribe *", "close account"],
+     &["cancel", "undo", "stop", "withdraw", "refund", "unsubscribe", "drop", "call", "off", "don't", "dont", "delete", "remove", "end", "close", "rid", "scrap", "skip"]),
     (&["reset", "factory reset", "restore defaults", "reset this pc"], &["reset", "restore", "default", "defaults"]),
     (&["sign out", "log out", "shut down", "restart", "restart now"],
      &["sign", "log", "shut", "restart", "reboot", "off", "out"]),
@@ -312,9 +378,10 @@ const WEIGHTY: &[(&[&str], &[&str])] = &[
 /// `label` can't be taken back and nothing in the task asks for it.
 pub fn not_asked_for(label: &str, task: &str) -> bool {
     let l = plain_words(label).join(" ");
-    let fits = |x: &str| match x.strip_suffix(" *") {
-        Some(first) => l.split(' ').next() == Some(first),
-        None => plain_words(x).join(" ") == l,
+    let fits = |x: &str| match (x.strip_suffix(" *"), x.strip_suffix(" +")) {
+        (Some(first), _) => l.split(' ').next() == Some(first),
+        (_, Some(first)) => l.split(' ').next() == Some(first) && l.contains(' '),
+        _ => plain_words(x).join(" ") == l,
     };
     // "my mail", "the message": the thing, not a wish to send one.
     const NOUNS: &[&str] = &["mail", "email", "message", "text", "post", "order", "share"];
@@ -337,38 +404,60 @@ pub fn not_asked_for(label: &str, task: &str) -> bool {
         .any(|(labels, ask)| labels.iter().any(|x| fits(x)) && !has(ask))
 }
 
+/// The press takes something away, rather than sending or buying it.
+fn takes_away(label: &str) -> bool {
+    const FIRST: &[&str] = &["cancel", "withdraw", "unsubscribe", "delete", "remove", "erase", "empty", "clear", "uninstall", "discard", "format", "move"];
+    plain_words(label).first().is_some_and(|w| FIRST.contains(&w.as_str()))
+}
+
 /// Words for a box that the task never gave and the window doesn't show: an address, a long
 /// number, a name out of thin air ("Kim"), a remark in place of the words ("(not given)").
 /// A box for writing takes what the model writes, but no invented address or number.
-pub fn made_up(text: &str, task: &str, view: &View, writing: bool) -> bool {
+///
+/// The words that came from nowhere.
+pub fn made_up(text: &str, task: &str, view: &View, writing: bool) -> Option<String> {
     if text.starts_with('(') && text.ends_with(')') && !task.contains(text) {
-        return true;
+        return Some(text.into());
+    }
+    if let (Some(a), Some(b)) = (text.find('['), text.rfind(']'))
+        && a < b
+        && !task.contains('[')
+    {
+        return Some(text[a..=b].into());
     }
     let given = plain_words(&format!("{task} {}", view.text()));
     // "0" for "empty the amount", "4" out of nowhere: a number needs one in the task, in figures or words.
     const COUNTS: &[&str] = &[
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "twenty", "thirty", "fifty",
-        "hundred", "half", "dozen", "couple", "pair", "both", "twice", "double", "zero", "another", "more", "less",
+        "hundred", "half", "quarter", "noon", "midnight", "fifteen", "forty", "sixty", "dozen", "couple", "pair", "both", "twice", "double", "zero", "another", "more", "less",
     ];
-    if !text.trim().is_empty()
-        && text.trim().chars().all(|c| c.is_ascii_digit() || ".,".contains(c))
-        && !task.contains(|c: char| c.is_ascii_digit())
-        && !plain_words(task).iter().any(|w| COUNTS.contains(&w.as_str()))
-    {
-        return true;
+    let spelled = plain_words(task).iter().any(|w| COUNTS.contains(&w.as_str()));
+    let figures = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(str::to_string).collect()
+    };
+    let seen = figures(&format!("{task} {}", view.text()));
+    let alone = !text.trim().is_empty() && text.trim().chars().all(|c| c.is_ascii_digit() || ".,".contains(c));
+    if !spelled && let Some(n) = figures(text).into_iter().find(|n| (alone || n.len() > 1) && !seen.contains(n)) {
+        return Some(n);
     }
     let words: Vec<String> = plain_words(text).into_iter().filter(|w| w.len() > 2 && w.chars().all(char::is_alphabetic)).collect();
     let stem = |w: &str| w.chars().take(4).collect::<String>();
     if !writing && !words.is_empty() && !words.iter().any(|w| given.iter().any(|g| stem(g) == stem(w))) {
-        return true;
+        return Some(text.into());
     }
     let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric() || *c == '@').collect::<String>().to_lowercase();
     let known = squash(task) + &squash(&view.text());
-    text.split_whitespace().any(|w| {
+    let unknown = |w: &&str| {
         let digits = w.chars().filter(char::is_ascii_digit).count();
-        let s = squash(w);
-        ((w.contains('@') && w.contains('.')) || digits >= 5) && !known.contains(&s)
-    })
+        ((w.contains('@') && w.contains('.')) || digits >= 5) && !known.contains(&squash(w))
+    };
+    text.split_whitespace().find(unknown).map(str::to_string)
+}
+
+/// A note that what it looks for is not here.
+fn says_nothing(note: &str) -> Option<String> {
+    let l = format!(" {} ", note.to_lowercase().replace('\u{2019}', "'"));
+    [" not shown", " not here", " not given", " not visible", " can't ", " cannot ", " unknown", " assume"].iter().any(|x| l.contains(x)).then(|| note.to_string())
 }
 
 /// What a small model writes into a box it was told to empty.
@@ -396,6 +485,15 @@ pub trait Desk {
     fn go_to(&mut self, name: &str) -> Result<String, Miss>;
     /// Something to say about the user: stopped, took over, or a word on how to go on.
     fn heard(&mut self) -> Result<Option<String>, String>;
+    /// How many times longer than usual this window may take to show what was done to it.
+    fn patience(&self) -> u64 {
+        1
+    }
+    /// This window can't do the task: have the next look tell of every other window that could
+    /// have a part in it. Whether there are any it did not tell of before.
+    fn look_wider(&mut self, _task: &str) -> bool {
+        false
+    }
     /// Called between two looks while waiting for the window to change.
     fn pause(&mut self) {
         std::thread::sleep(Duration::from_millis(25));
@@ -444,6 +542,238 @@ fn finished(brain: &mut dyn Brain, task: &str, done: &[String]) -> bool {
     brain.says_yes(&messages) == Some(true)
 }
 
+/// A control that was seen on a page before this one: its name there, and where. Of several that
+/// could be meant, the one that shares most words with the task.
+fn seen_at<'s>(name: &str, task: &str, seen: &'s [(String, String)], view: &View) -> Option<(&'s str, &'s str)> {
+    let (q, asked) = (plain_words(name), plain_words(task));
+    let here = view.place();
+    seen.iter()
+        .filter(|(n, at)| *at != here && !q.is_empty() && { let n = plain_words(n); q.iter().all(|w| n.contains(w)) })
+        .max_by_key(|(n, _)| plain_words(n).iter().filter(|w| asked.contains(w)).count())
+        .map(|(n, at)| (n.as_str(), at.as_str()))
+}
+
+/// The words that say something, cut to their beginning ("ticked" and "tick" are one).
+fn stems(s: &str) -> Vec<String> {
+    const SMALL: &[&str] = &["the", "and", "for", "from", "with", "new", "that", "this", "then", "off", "its", "has", "are", "was"];
+    plain_words(s).into_iter().filter(|w| w.len() > 2 && !SMALL.contains(&w.as_str())).map(|w| w.chars().take(4).collect()).collect()
+}
+
+/// What the model hears when a step's control is not there: where it was seen, what there is
+/// instead, or what could lead to it. `at` is the page it is on, by what was pressed.
+fn not_here(step: &Step, task: &str, view: &View, seen: &[(String, String)], visited: &[String], at: &str) -> String {
+    let name = &step.name;
+    if let Some((there, place)) = seen_at(name, task, seen, view) {
+        return format!("(there is no \"{name}\" here. For that, go back to {place} and use \"{there}\")");
+    }
+    // A box the task itself names ("my signature") is that box, not whichever is here.
+    let named = stems(name).iter().any(|w| stems(task).contains(w));
+    if let Do::Type(text) = &step.what
+        && !named
+    {
+        let boxes: Vec<&str> =
+            view.rows.iter().filter(|r| r.kind == Kind::Text && r.value.as_deref().unwrap_or("").is_empty()).map(|r| r.name.as_str()).take(6).collect();
+        if !boxes.is_empty() {
+            return format!("(there is no box \"{name}\" here: \"{text}\" goes in one of these, \"{}\", or on another page)", boxes.join("\", \""));
+        }
+    }
+    let instead = near(name, task, view);
+    if !instead.is_empty() {
+        return format!("(there is no \"{name}\" here, but there is {instead})");
+    }
+    let mut leads = view.rows.iter().filter(|r| r.leads_on());
+    if (matches!(step.what, Do::Turn(_) | Do::Set(_)) || (named && matches!(step.what, Do::Type(_))))
+        && let Some(r) = leads.clone().find(|r| holds_settings(&r.name) && r.name != at)
+    {
+        return format!("(there is no \"{name}\" here. Such things are behind \"{}\": press it)", r.name);
+    }
+    let pages: Vec<&str> = leads.by_ref().filter(|r| !visited.contains(&r.name)).map(|r| r.name.as_str()).take(7).collect();
+    if pages.is_empty() {
+        return format!("(there is no \"{name}\" here)");
+    }
+    format!("(there is no \"{name}\" here. What there is to look behind: {})", pages.join(", "))
+}
+
+/// Names in the window that share a word with one that is not there, or with the task.
+fn near(name: &str, task: &str, view: &View) -> String {
+    let (n, asked) = (stems(name), stems(task));
+    let mut hits: Vec<(usize, &Row)> = view
+        .rows
+        .iter()
+        .map(|r| {
+            let own = stems(&r.name);
+            let count = |list: &[String]| list.iter().filter(|w| own.contains(w)).count();
+            (count(&n) * 2 + count(&asked), r)
+        })
+        .filter(|(fit, _)| *fit > 0)
+        .collect();
+    hits.sort_by_key(|(fit, _)| std::cmp::Reverse(*fit));
+    hits.iter().take(3).map(|(_, r)| r.line()).collect::<Vec<_>>().join(", ")
+}
+
+/// A button that does one thing to a thing listed beside it: "Star Trip to Oslo".
+fn acts_on_another(button: &Row, view: &View) -> bool {
+    let b = stems(&button.name);
+    button.kind == Kind::Button
+        && b.len() > 2
+        && view.rows.iter().any(|r| {
+            let own = stems(&r.name);
+            matches!(r.kind, Kind::Link | Kind::ListItem) && b[1..].iter().all(|w| own.contains(w))
+        })
+}
+
+/// The one link whose every word (two at least) is in the task: "Water bottle" for "two water
+/// bottles, the steel ones".
+fn named_in_task(task: &str, view: &View, visited: &[String]) -> Option<String> {
+    let asked = stems(task);
+    let mut hits = view.rows.iter().filter(|r| {
+        let own = stems(&r.name);
+        r.kind == Kind::Link && own.len() > 1 && own.iter().all(|w| asked.contains(w)) && !visited.contains(&r.name)
+    });
+    hits.next().filter(|_| hits.next().is_none()).map(|r| r.name.clone())
+}
+
+/// `then` presses a button that is here already and is about the very thing `step` would open
+/// ("Star Trip to Oslo" beside the link "Kim: Trip to Oslo"): opening it first loses the button.
+fn has_its_own_button(task: &str, step: &Step, then: Option<&Step>, view: &View) -> bool {
+    let Some(then) = then.filter(|t| matches!(t.what, Do::Press | Do::Turn(_)) && matches!(step.what, Do::Press | Do::Open)) else { return false };
+    let Some(link) = view.rows.iter().find(|r| r.name == step.name && matches!(r.kind, Kind::Link | Kind::ListItem)) else { return false };
+    let Some(button) = view.rows.iter().find(|r| r.name == then.name && (r.kind == Kind::Button || r.is_switch())) else { return false };
+    let own = stems(&link.name);
+    let shared = stems(&button.name).iter().filter(|w| own.contains(w)).count();
+    shared >= 2 && shared + 1 >= stems(&button.name).len() && stems(task).contains(&stems(&button.name)[0])
+}
+
+/// A step the task speaks of ("star the mail") whose control was not there, and which nothing
+/// done since makes up for. Each is told of once.
+fn left_undone(task: &str, done: &[String], missed: &mut Vec<String>) -> Option<String> {
+    let same = |s: &str| stems(&plain_words(s).iter().map(|w| same_word(w)).collect::<Vec<_>>().join(" "));
+    let asked = same(task);
+    let did: Vec<Vec<String>> = done.iter().filter(|d| !d.starts_with('(')).map(|d| same(d)).collect();
+    let left = std::mem::take(missed).into_iter().find(|m| {
+        let own = same(m);
+        own.iter().any(|w| asked.contains(w)) && !did.iter().any(|d| own.iter().all(|w| d.contains(w)))
+    })?;
+    Some(format!("(\"{left}\" was never done. If the task needs it, go back to where it can be done; if not, say done)"))
+}
+
+const PART_OF: &[(&str, &str)] = &[
+    ("system", "You are told a task and one change that could be made. Say yes when the task asks for that change, in these or other words, no when it is about something else."),
+    ("user", "Task: mute the computer and make the text bigger\nChange: turn off \"Sound\""),
+    ("assistant", "yes"),
+    ("user", "Task: mute the computer and make the text bigger\nChange: turn off \"Clock\""),
+    ("assistant", "no"),
+    ("user", "Task: stop asking me for my password\nChange: turn on \"Remember me\""),
+    ("assistant", "yes"),
+    ("user", "Task: book for two with breakfast\nChange: turn on \"Send me news\""),
+    ("assistant", "no"),
+    ("user", "Task: get rid of the letter from Ann\nChange: press \"Pin Letter from Ann\""),
+    ("assistant", "no"),
+    ("user", "Task: keep the letter from Ann at the top\nChange: press \"Pin Letter from Ann\""),
+    ("assistant", "yes"),
+];
+
+fn part_of(brain: &mut dyn Brain, task: &str, step: &Step) -> bool {
+    let how = match step.what {
+        Do::Turn(true) => "turn on",
+        Do::Turn(false) => "turn off",
+        _ => "press",
+    };
+    let q = format!("Task: {task}\nChange: {how} \"{}\"", step.name);
+    let mut messages = PART_OF.to_vec();
+    messages.push(("user", &q));
+    brain.says_yes(&messages) != Some(false)
+}
+
+/// Asked before anything is taken away: a task can speak of deleting one thing and moving another.
+const TAKEN: &[(&str, &str)] = &[
+    ("system", "You are told a task, what is open, and a button that takes something away for good. Say yes only when the task wants that very thing gone; no when the task wants it kept, moved or changed."),
+    ("user", "Task: move the trip to Sunday and cancel the hotel\nOpen: Trip, Monday\nButton: Delete event"),
+    ("assistant", "no"),
+    ("user", "Task: move the trip to Sunday and cancel the hotel\nOpen: Bookings\nButton: Cancel booking 71, Hotel Bristol"),
+    ("assistant", "yes"),
+    ("user", "Task: get rid of the note about milk\nOpen: Milk\nButton: Delete"),
+    ("assistant", "yes"),
+    ("user", "Task: rename the photo and delete the old plan\nOpen: Photo.png\nButton: Delete"),
+    ("assistant", "no"),
+    ("user", "Task: throw out what is finished\nOpen: To do\nButton: Clear finished"),
+    ("assistant", "yes"),
+    ("user", "Task: write the report again from the start\nOpen: Report\nButton: Clear all"),
+    ("assistant", "yes"),
+];
+
+/// "cancel the webcam order": the words after the wish name what the button names, or what is open.
+fn named_to_go(task: &str, label: &str, open: &str) -> bool {
+    const WISH: &[&str] = &["cancel", "delete", "remove", "erase", "clear", "drop", "discard", "rid", "trash", "throw", "toss", "uninstall", "undo"];
+    let (words, label) = (plain_words(task), plain_words(label));
+    let open = plain_words(open);
+    let thing: Vec<&String> = label.iter().skip(1).chain(&open).filter(|w| w.len() > 3 || w.chars().all(|c| c.is_ascii_digit())).collect();
+    words.iter().enumerate().filter(|(_, w)| WISH.contains(&w.as_str())).any(|(i, _)| {
+        // up to the next part of the task
+        let after: Vec<&String> = words[i + 1..].iter().take(6).take_while(|w| !["and", "then", "but"].contains(&w.as_str())).collect();
+        if after.iter().any(|w| ["all", "every", "each", "both", "everything", "them", "two", "three", "four", "five"].contains(&w.as_str())) {
+            return same_word(&label[0]) == same_word(&words[i]);
+        }
+        let named = |w: &&&String| !["order", "event", "item", "task", "mail", "file"].contains(&w.as_str());
+        thing.iter().filter(named).any(|t| after.contains(t))
+    })
+}
+
+fn wants_gone(brain: &mut dyn Brain, task: &str, open: &str, label: &str) -> bool {
+    let q = format!("Task: {task}\nOpen: {open}\nButton: {label}");
+    let mut messages = TAKEN.to_vec();
+    messages.push(("user", &q));
+    brain.says_yes(&messages) != Some(false)
+}
+
+/// "tick it off my list", "check off the milk", "mark it as done".
+fn ticks_off(task: &str) -> bool {
+    let w = plain_words(task);
+    let has = |list: &[&str]| w.iter().any(|x| list.contains(&x.as_str()));
+    has(&["tick", "check", "cross", "mark"]) && has(&["off", "done", "finished", "complete", "completed"])
+}
+
+/// "two notebooks", about to be put in the cart as one: a number of the task that no step has,
+/// with a box for it here. Told once, before the button is pressed.
+fn left_uncounted(task: &str, done: &[String], view: &View, told: &mut bool) -> Option<String> {
+    const FOR: &[&str] = &["quantity", "qty", "amount", "number", "count", "copies", "nights", "guests", "people"];
+    let place = view.rows.iter().find(|r| r.kind == Kind::Text && plain_words(&r.name).iter().any(|w| FOR.contains(&w.as_str())))?;
+    const COUNTS: &[(&str, &str)] =
+        &[("two", "2"), ("three", "3"), ("four", "4"), ("five", "5"), ("six", "6"), ("seven", "7"), ("eight", "8"), ("nine", "9"), ("ten", "10"), ("dozen", "12")];
+    let did = plain_words(&done.iter().filter(|d| !d.starts_with('(')).cloned().collect::<Vec<_>>().join(" "));
+    // The number is said of the thing on this page, or of the box: "two notebooks", "3 copies".
+    // Not "9 Hill Lane".
+    let about = stems(&format!("{} {} {} {}", view.title, view.page, done.iter().rev().find(|d| d.starts_with("pressed") || d.starts_with("opened")).map_or("", |d| d.as_str()), place.name));
+    let asked = plain_words(task);
+    let of_it = |i: usize| asked[i + 1..].iter().take(2).flat_map(|w| stems(w)).any(|w| about.contains(&w));
+    let (word, n) = COUNTS
+        .iter()
+        .find(|(w, n)| (0..asked.len()).any(|i| (asked[i] == *w || asked[i] == *n) && of_it(i)) && !did.iter().any(|d| d == w || d == n))?;
+    if std::mem::replace(told, true) {
+        return None;
+    }
+    Some(format!("(the task says {word}: put {n} in \"{}\" first, if that is what it is for)", place.name))
+}
+
+/// The same for words of the task that found no box: "Lunch with Mia" for a box that turned out
+/// to be called "Title".
+fn left_unwritten(task: &str, done: &[String], unwritten: &mut [(String, u8)]) -> Option<String> {
+    let asked = stems(task);
+    let did: Vec<String> = done.iter().filter(|d| !d.starts_with('(')).flat_map(|d| stems(d)).collect();
+    // told of twice at most
+    let (left, told) = unwritten.iter_mut().find(|(t, told)| {
+        let own = stems(t);
+        *told < 2 && !own.is_empty() && own.iter().all(|w| asked.contains(w)) && !own.iter().all(|w| did.contains(w))
+    })?;
+    *told += 1;
+    Some(format!("(\"{left}\" was never put anywhere. If the task needs it, find its box; if not, say done)"))
+}
+
+/// What was kept from other windows.
+fn noted(done: &[String]) -> String {
+    done.iter().filter_map(|d| d.strip_prefix("noted: ")).collect::<Vec<_>>().join(" ")
+}
+
 /// The task speaks of more than one thing, or of doing it more than once.
 fn asks_for_several(task: &str) -> bool {
     const SEVERAL: &[&str] = &[
@@ -470,7 +800,7 @@ pub struct Outcome {
 
 /// Wait up to `ms` for a look that `ready` likes; the last look either way.
 fn look_until(desk: &mut dyn Desk, task: &str, ms: u64, ready: &dyn Fn(&View) -> bool) -> Option<View> {
-    let end = Instant::now() + Duration::from_millis(ms);
+    let end = Instant::now() + Duration::from_millis(if cfg!(test) { ms / 40 } else { ms });
     loop {
         let view = desk.look(task);
         if view.as_ref().is_some_and(ready) || Instant::now() >= end {
@@ -480,22 +810,47 @@ fn look_until(desk: &mut dyn Desk, task: &str, ms: u64, ready: &dyn Fn(&View) ->
     }
 }
 
+/// Told once in a window, and once more when something was done since.
+fn may_push(pushed: &[(String, usize)], title: &str, acted: usize) -> bool {
+    let mut here = pushed.iter().filter(|(t, _)| t == title);
+    match (here.next(), here.next()) {
+        (None, _) => true,
+        (Some((_, then)), None) => acted > *then,
+        _ => false,
+    }
+}
+
 /// Said once to a model that gives up or goes in circles: where it has not looked.
-fn look_further(view: &View, visited: &[String]) -> String {
+fn look_further(task: &str, view: &View, visited: &[String], gone_to: &[String]) -> String {
     let left: Vec<&str> =
         view.rows.iter().filter(|r| r.leads_on() && !visited.contains(&r.name)).map(|r| r.name.as_str()).take(8).collect();
-    format!("(it is not on this page. Not looked at yet: {}. Open the one that could lead to it; if none could, say cant)", left.join(", "))
+    let elsewhere: Vec<String> = view.others.iter().filter(|(w, _)| !gone_to.contains(w)).map(|(w, has)| {
+        let pages = has.split_once('(').and_then(|(_, t)| t.split_once(')')).map_or("", |(p, _)| p);
+        if pages.is_empty() { format!("\"{w}\"") } else { format!("\"{w}\": behind {pages}") }
+    }).collect();
+    let sight = near("", task, view);
+    let mut out = match sight.is_empty() {
+        true => "(it is not on this page".to_string(),
+        false => format!("(it may be here by another name: {sight}. Open it: a color, a size or a number is set on its own page"),
+    };
+    if !left.is_empty() {
+        out.push_str(&format!(". Not looked at yet: {}", left.join(", ")));
+    }
+    if !elsewhere.is_empty() {
+        out.push_str(&format!(". It may be in the other window, {}", elsewhere.join("; ")));
+    }
+    out + ". Open the one that could lead to it; if none could, say cant)"
 }
 
 fn is_search(name: &str) -> bool {
     plain_words(name).iter().any(|w| ["search", "find", "filter"].contains(&w.as_str()))
 }
 
-/// The list got shorter and nothing in it has the words that were searched for.
+/// The page changed and nothing on it has the words that were searched for.
 fn found_nothing(before: &View, now: &View, words: &str) -> bool {
     let q = plain_words(words);
-    let rows = |v: &View| v.rows.iter().filter(|r| matches!(r.kind, Kind::Link | Kind::ListItem)).count();
-    rows(now) < rows(before)
+    let rows = |v: &View| -> Vec<String> { v.rows.iter().filter(|r| r.kind != Kind::Text).map(|r| r.name.clone()).collect() };
+    rows(now) != rows(before)
         && !now.rows.iter().any(|r| r.kind != Kind::Text && plain_words(&r.name).iter().any(|w| q.contains(w)))
 }
 
@@ -517,6 +872,10 @@ fn unasked_choice(old: &View, new: &View, rest: &[Step]) -> bool {
 /// The window shows things to fill in or press that it did not before.
 fn fresh_controls(old: &View, new: &View) -> bool {
     new.rows.iter().any(|r| !matches!(r.kind, Kind::Link | Kind::ListItem) && !old.rows.iter().any(|o| o.name == r.name))
+}
+
+fn holds_settings(name: &str) -> bool {
+    plain_words(name).iter().any(|w| ["account", "profile", "settings", "preferences", "options"].contains(&w.as_str()))
 }
 
 /// Which row a step is about, with the slips a small model makes forgiven.
@@ -544,6 +903,10 @@ fn aim<'v>(step: &Step, view: &'v View) -> Option<(Step, &'v Row)> {
             {
                 return same(Do::Turn(on), r);
             }
+            // "set Theme to Dark" where the switch is "Dark theme"
+            if let Some(r) = view.find(&format!("{} {v}", step.name), Row::is_switch) {
+                return same(Do::Turn(true), r);
+            }
             // "set Shipping to Express" where Express is a radio button of its own
             view.find(v, |r| matches!(r.kind, Kind::Radio | Kind::ListItem | Kind::Tab)).and_then(|r| same(Do::Press, r))
         }
@@ -553,9 +916,15 @@ fn aim<'v>(step: &Step, view: &'v View) -> Option<(Step, &'v Row)> {
             }
             if *on { view.find(&step.name, any).and_then(|r| same(Do::Press, r)) } else { None }
         }
+        Do::Note => None,
         Do::Press | Do::Open | Do::GoTo => {
             let what = if step.what == Do::Open { Do::Open } else { Do::Press };
-            let r = view.find(&step.name, any).or_else(|| view.find(&step.name, |_| true))?;
+            // Where there are no settings by that name, a page keeps them with the account.
+            let settings = || {
+                let asked = same_word(plain_words(&step.name).first()?) == "settings";
+                view.rows.iter().find(|r| asked && r.leads_on() && holds_settings(&r.name))
+            };
+            let r = view.find(&step.name, any).or_else(|| view.find(&step.name, |_| true)).or_else(settings)?;
             match r.on {
                 Some(on) if r.is_switch() => same(Do::Turn(!on), r),
                 _ => same(what, r),
@@ -572,8 +941,10 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
     let mut asked: Vec<(String, Vec<Step>)> = Vec::new();
     let head = preamble();
     let mut turns = 0;
-    // Told once to look behind a page or menu before giving up.
-    let mut pushed_on = false;
+    // Told in each window, and with how many steps done, to look behind a page or menu before giving up.
+    let mut pushed_on: Vec<(String, usize)> = Vec::new();
+    // Windows gone to.
+    let mut gone_to: Vec<String> = Vec::new();
     // The page last gone to, by what was pressed, and how it looked.
     let mut here: Option<(String, View)> = None;
     let mut visited: Vec<String> = Vec::new();
@@ -581,6 +952,15 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
     let mut doubted = false;
     // Changes made: what, where.
     let mut changed: Vec<(Do, String)> = Vec::new();
+    // Every control so far and where it was; the steps whose control was not there.
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut missed: Vec<String> = Vec::new();
+    // Words meant for a box that was not there under that name.
+    let mut unwritten: Vec<(String, u8)> = Vec::new();
+    // Opened once what the task names, though the model saw no way.
+    let mut opened_named = false;
+    // Told once of a number in the task that nothing done so far has.
+    let mut counted = false;
     // The last press only opened a menu.
     let mut menu_open = false;
     macro_rules! end {
@@ -599,6 +979,12 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
             Ok(None) => {}
         }
         turns += 1;
+        for r in view.rows.iter().filter(|r| r.kind != Kind::Text) {
+            let at = (r.name.clone(), view.place());
+            if !seen.contains(&at) {
+                seen.push(at);
+            }
+        }
         let q = question(&view, &task, &done);
         let mut messages = head.clone();
         messages.push(("user", &q));
@@ -610,19 +996,38 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
             }
             Err(why) => end!(End::Stopped(why)),
         };
-        let (need, steps, verdict) = parse(&answer);
+        let (need, mut steps, verdict) = parse(&answer);
+        // "cant", with the very thing the task names in sight: it is opened to see.
+        if steps.is_empty() && verdict == Verdict::Cant && !opened_named && let Some(name) = named_in_task(&task, &view, &visited) {
+            opened_named = true;
+            steps.push(Step { what: Do::Press, name });
+        }
         if steps.is_empty() {
             match verdict {
                 Verdict::Cant if finished(brain, &task, &done) => end!(End::Done),
+                Verdict::Cant if desk.look_wider(&task) => {
+                    match desk.look(&task) {
+                        Some(v) => view = v,
+                        None => end!(End::Cant("the window went away".into())),
+                    }
+                    done.push("(another window may do it: see Other windows)".into());
+                    continue;
+                }
                 Verdict::Done if menu_open => {
                     menu_open = false;
                     done.push("(its menu is open now: press what the task needs in it)".into());
                     continue;
                 }
-                Verdict::Done => end!(End::Done),
-                _ if !pushed_on && view.rows.iter().any(Row::leads_on) => {
-                    pushed_on = true;
-                    done.push(look_further(&view, &visited));
+                Verdict::Done => {
+                    if let Some(line) = left_undone(&task, &done, &mut missed).or_else(|| left_unwritten(&task, &done, &mut unwritten)) {
+                        done.push(line);
+                        continue;
+                    }
+                    end!(End::Done)
+                }
+                _ if may_push(&pushed_on, &view.title, acted) && (view.rows.iter().any(Row::leads_on) || !view.others.is_empty()) => {
+                    pushed_on.push((view.title.clone(), acted));
+                    done.push(look_further(&task, &view, &visited, &gone_to));
                     continue;
                 }
                 _ => end!(End::Cant(need)),
@@ -634,11 +1039,11 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
             if finished(brain, &task, &done) {
                 end!(End::Done);
             }
-            if pushed_on || !view.rows.iter().any(Row::leads_on) {
+            if !may_push(&pushed_on, &view.title, acted) || !(view.rows.iter().any(Row::leads_on) || !view.others.is_empty()) {
                 end!(End::Cant(need));
             }
-            pushed_on = true;
-            done.push(look_further(&view, &visited));
+            pushed_on.push((view.title.clone(), acted));
+            done.push(look_further(&task, &view, &visited, &gone_to));
             continue;
         }
         asked.push(now);
@@ -649,6 +1054,7 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
         let mut went: Option<String> = None;
         let mut searched: Option<(String, String)> = None;
         let acted_before = acted;
+        let started = view.clone();
         for (i, step) in steps.iter().enumerate() {
             match desk.heard() {
                 Err(why) => end!(End::Stopped(why)),
@@ -659,26 +1065,58 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
                 }
                 Ok(None) => {}
             }
+            if step.what == Do::Note && stale {
+                broke = true; // noted before the page was seen
+                break;
+            }
+            if step.what == Do::Note {
+                // Kept from what is on the window, never from memory.
+                if let Some(what) = made_up(&step.name, &task, &view, true).or_else(|| says_nothing(&step.name)) {
+                    done.push(format!("(\"{what}\" is not on this window: go to the one that says it)"));
+                    broke = true;
+                    break;
+                }
+                done.push(format!("noted: {}", step.name));
+                continue;
+            }
             if stale {
                 // What it wants next may still be on its way (a page opening).
                 let old = view.clone();
-                match look_until(desk, &task, 1_200, &|v| aim(step, v).is_some()) {
+                let wait = 1_200 * desk.patience().min(2);
+                match look_until(desk, &task, wait, &|v| aim(step, v).is_some()) {
                     Some(v) => view = v,
                     None => end!(End::Cant("the window went away".into())),
                 }
                 stale = false;
                 // The step was planned for the page before; on this one there may be a better.
                 if opened
-                    && ((aim(step, &old).is_some() && fresh_controls(&old, &view)) || unasked_choice(&old, &view, &steps[i..]))
+                    && ((aim(step, &old).is_some() && fresh_controls(&old, &view)) || (unasked_choice(&old, &view, &steps[i..]) && !takes_away(&step.name)))
                 {
                     broke = true;
                     break;
                 }
             }
+            if has_its_own_button(&task, step, steps.get(i + 1), &view) {
+                continue;
+            }
+            // To the window it is in: a no-op at the start of a plan, and lost when it is all of it.
+            if step.what == Do::GoTo
+                && plain_words(&step.name) == plain_words(&view.title)
+                && !view.rows.iter().any(|r| r.leads_on() && plain_words(&r.name) == plain_words(&step.name))
+            {
+                if i + 1 < steps.len() {
+                    continue;
+                }
+                let pages: Vec<&str> = view.rows.iter().filter(|r| r.leads_on()).map(|r| r.name.as_str()).take(7).collect();
+                done.push(format!("(this is \"{}\" already. Its pages: {}. Press one)", view.title, pages.join(", ")));
+                broke = true;
+                break;
+            }
             let Some((step, row)) = aim(step, &view).map(|(s, r)| (s, r.clone())) else {
                 if step.what == Do::GoTo {
                     match desk.go_to(&step.name) {
                         Ok(line) => {
+                            gone_to.extend(line.split('"').nth(1).map(str::to_string));
                             on_step(&line);
                             done.push(line);
                             acted += 1;
@@ -690,14 +1128,74 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
                     }
                 }
                 note!("[plan] there is no \"{}\" here", step.name);
+                // A page guessed on the way to a switch or a box that is here already.
+                if step.what == Do::Press
+                    && let Some(next) = steps.get(i + 1)
+                    && matches!(next.what, Do::Turn(_) | Do::Set(_) | Do::Type(_))
+                    && aim(next, &view).is_some()
+                {
+                    missed.push(step.name.clone());
+                    continue;
+                }
                 // The end of the plan is not there any more: the page moved on, maybe all is done.
-                if verdict == Verdict::Done && acted > acted_before && finished(brain, &task, &done) {
+                if verdict == Verdict::Done
+                    && acted > acted_before
+                    && left_undone(&task, &done, &mut vec![step.name.clone()]).is_none()
+                    && left_unwritten(&task, &done, &mut unwritten).is_none()
+                    && finished(brain, &task, &done)
+                {
                     end!(End::Done);
                 }
-                done.push(format!("(there is no \"{}\" here)", step.name));
+                let at = here.as_ref().map_or("", |(at, _)| at.as_str());
+                done.push(not_here(step, &task, &view, &seen, &visited, at));
+                missed.push(step.name.clone());
+                if let Do::Type(t) = &step.what
+                    && !unwritten.iter().any(|(u, _)| u == t)
+                {
+                    unwritten.push((t.clone(), 0));
+                }
                 broke = true;
                 break;
             };
+            let mut step = step;
+            // "tick off", "check off" a thing is to turn it on.
+            if step.what == Do::Turn(false) && row.on == Some(false) && ticks_off(&task) {
+                step.what = Do::Turn(true);
+            }
+            // Pressing a text box does nothing: the words come with the next step, or are asked for.
+            if step.what == Do::Press && row.kind == Kind::Text {
+                if i + 1 < steps.len() {
+                    continue;
+                }
+                done.push(format!("(\"{}\" is a text box: type in it)", row.name));
+                broke = true;
+                break;
+            }
+            // What was switched for this task stays as it is.
+            if let Do::Turn(on) = step.what
+                && changed.contains(&(Do::Turn(!on), row.name.clone()))
+            {
+                done.push(format!("(\"{}\" is done: leave it {})", row.name, if on { "off" } else { "on" }));
+                if verdict == Verdict::Done && i + 1 == steps.len() {
+                    end!(End::Done);
+                }
+                continue;
+            }
+            // A switch that shares no word with the task may be what it means ("mute": "Sound") or a slip.
+            if matches!(step.what, Do::Turn(_)) && row.is_switch() && !stems(&row.name).iter().any(|w| stems(&task).contains(w)) && brain.can_say() && !part_of(brain, &task, &step) {
+                done.push(format!("(\"{}\" is left alone: the task does not ask for that)", row.name));
+                broke = true;
+                break;
+            }
+            // "Star Your statement", when the mail is to be deleted.
+            if step.what == Do::Press && acts_on_another(&row, &view) && brain.can_say() && !stems(&task).contains(&stems(&row.name)[0]) && !part_of(brain, &task, &step) {
+                done.push(format!("(\"{}\" is left alone: the task does not ask for that)", row.name));
+                if i + 1 < steps.len() {
+                    continue;
+                }
+                broke = true;
+                break;
+            }
             if let Do::Turn(on) = step.what
                 && row.on == Some(on)
             {
@@ -709,7 +1207,6 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
                 broke = true;
                 break;
             }
-            let mut step = step;
             if let Do::Type(text) = &step.what
                 && means_nothing(text)
                 && plain_words(&task).iter().any(|w| ["empty", "clear", "blank", "erase", "wipe", "remove", "delete"].contains(&w.as_str()))
@@ -717,21 +1214,52 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
                 step.what = Do::Clear;
             }
             if let Do::Type(text) = &step.what
-                && made_up(text, &task, &view, row.tall)
+                && let Some(what) = made_up(text, &format!("{task} {}", noted(&done)), &view, row.tall)
             {
-                done.push(format!("(\"{}\" was left alone: the task does not give those words)", row.name));
+                done.push(format!("(\"{}\" was left alone: \"{}\" is made up. Find the real one first, on another page or window)", row.name, clip(&what, 40)));
                 broke = true;
                 break;
             }
-            if matches!(step.what, Do::Press | Do::Open) && not_asked_for(&row.name, &task) {
+            let refused = matches!(step.what, Do::Press | Do::Open)
+                && !not_asked_for(&row.name, &task)
+                && row.kind == Kind::Button
+                && takes_away(&row.name)
+                && plain_words(&row.name) != ["cancel"]
+                && brain.can_say()
+                && {
+                    // what was opened last, and what the page is called
+                    let last = done.iter().rev().find(|d| d.starts_with("pressed") || d.starts_with("opened")).and_then(|d| d.split('"').nth(1));
+                    let open = [last.unwrap_or(""), &view.page].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
+                    // The first may be told in other words; one more must be what the task names.
+                    let one_gone = done.iter().any(|d| d.starts_with("pressed") && d.split('"').nth(1).is_some_and(|n| takes_away(n) && plain_words(n) != ["cancel"]));
+                    !named_to_go(&task, &row.name, last.unwrap_or("")) && (one_gone || !wants_gone(brain, &task, if open.is_empty() { &view.title } else { &open }, &row.name))
+                };
+            if matches!(step.what, Do::Press | Do::Open) && (refused || not_asked_for(&row.name, &task)) {
+                // Said once: there is likely another way, where nothing is lost.
+                let said = format!("(\"{}\" is left alone: the task does not ask for that)", row.name);
+                if takes_away(&row.name) && !done.contains(&said) {
+                    done.push(said);
+                    broke = true;
+                    break;
+                }
                 if acted > 0 {
                     done.push(format!("left \"{}\" to you", row.name));
                     end!(End::Done);
                 }
                 end!(End::Stopped(format!("Stopped before \"{}\"", row.name)));
             }
+            // Words of the task that found no box go in before this is saved or sent.
+            if step.what == Do::Press
+                && plain_words(&row.name).first().is_some_and(|w| ["save", "send", "add", "ok", "create", "submit", "apply", "done"].contains(&w.as_str()))
+                && let Some(line) = left_unwritten(&task, &done, &mut unwritten).or_else(|| left_uncounted(&task, &done, &view, &mut counted))
+            {
+                asked.pop(); // the same steps are right once that is settled
+                done.push(line);
+                broke = true;
+                break;
+            }
             // One thing was asked for, and this very change was made already, on another page.
-            let changes = matches!(step.what, Do::Set(_) | Do::Type(_)) || (row.kind == Kind::Button && !row.leads_on());
+            let changes = matches!(step.what, Do::Set(_) | Do::Type(_) | Do::Turn(_)) || (row.kind == Kind::Button && !row.leads_on());
             let made = (step.what.clone(), row.name.clone());
             if changes && acted_before > 0 && changed.contains(&made) && !asks_for_several(&task) && finished(brain, &task, &done) {
                 end!(End::Done);
@@ -773,15 +1301,19 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
         }
         // Said to be done after pages were opened: looked over once, since "done" comes easily.
         if verdict == Verdict::Done && !broke {
-            if doubted || !stale || !brain.can_say() || finished(brain, &task, &done) {
+            if let Some(line) = left_undone(&task, &done, &mut missed).or_else(|| left_unwritten(&task, &done, &mut unwritten)) {
+                done.push(line);
+            } else if doubted || (!stale && acted < 3) || !brain.can_say() || finished(brain, &task, &done) {
                 end!(End::Done);
+            } else {
+                doubted = true;
+                done.push("(that is not all of the task yet: do what is missing)".into());
             }
-            doubted = true;
-            done.push("(that is not all of the task yet: do what is missing)".into());
         }
         let before = view.clone();
         // Give what was pressed a moment to show; a press that changes nothing costs it once.
-        match look_until(desk, &task, if stale { 450 } else { 0 }, &|v| *v != before) {
+        let wait = if stale { 450 * desk.patience() } else { 0 };
+        match look_until(desk, &task, wait, &|v| *v != before) {
             Some(v) => view = v,
             None => end!(End::Cant("the window went away".into())),
         }
@@ -801,9 +1333,9 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
             }
         }
         if let Some((name, words)) = searched
-            && found_nothing(&before, &view, &words)
+            && found_nothing(&started, &view, &words)
         {
-            done.push(format!("(\"{words}\" is not found: clear \"{name}\" and look through the whole list for a close name)"));
+            done.push(format!("(\"{words}\" is not found: clear \"{name}\" and look through the whole list for a close name, or find where else \"{words}\" belongs: {})", view.rows.iter().filter(|r| r.leads_on()).map(|r| r.name.as_str()).take(6).collect::<Vec<_>>().join(", ")));
         }
         if stale {
             visited.extend(went.clone());
@@ -813,22 +1345,32 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
     end!(End::Cant("it was taking too many steps".into()))
 }
 
+/// Buttons of the window itself.
+const CHROME: &[&str] = &["minimize", "maximize", "restore", "restore down", "system", "system menu", "scroll up", "scroll down", "line up", "line down", "page up", "page down"];
+
 /// The rows worth showing for `task`: what can be used now, in the window's own order; in a
 /// window with more than [`MAX_ROWS`], those that share words with the task first.
 pub fn rows_of(controls: &[Control], task: &str) -> Vec<Row> {
-    const CHROME: &[&str] = &["minimize", "maximize", "restore", "restore down", "system", "system menu", "scroll up", "scroll down", "line up", "line down", "page up", "page down"];
     let asked: Vec<String> = plain_words(task).into_iter().filter(|w| w.len() > 2).collect();
     let fit = |c: &Control| {
         let words = plain_words(&c.name);
         asked.iter().filter(|a| words.iter().any(|w| w == *a || (a.len() > 3 && w.starts_with(a.as_str())))).count()
     };
     let listed = |k: Kind| matches!(k, Kind::ListItem | Kind::TreeItem);
+    let closing = asked.iter().any(|w| ["close", "quit", "exit", "shut", "leave"].contains(&w.as_str()));
     let mut picked: Vec<(usize, usize)> = controls
         .iter()
         .enumerate()
         .filter(|(_, c)| !matches!(c.kind, Kind::List | Kind::Group) && c.enabled)
         .filter(|(_, c)| !(CHROME.contains(&normalize_name(&c.name).as_str())))
+        .filter(|(_, c)| closing || !c.closes_window())
         .map(|(i, c)| (i, fit(c)))
+        // A list item that is only the frame of a link or a button of the same name.
+        .filter(|&(i, _)| {
+            let c = &controls[i];
+            !(c.kind == Kind::ListItem
+                && controls.get(i + 1).is_some_and(|n| n.visible && c.name.starts_with(&n.name) && !n.name.is_empty() && n.rect.t >= c.rect.t - 2 && n.rect.b <= c.rect.b + 2 && matches!(n.kind, Kind::Link | Kind::Button)))
+        })
         // A row scrolled out of its list is still there to pick, when the task speaks of it.
         .filter(|&(i, f)| controls[i].visible || (f > 0 && listed(controls[i].kind)))
         .collect();
@@ -878,8 +1420,17 @@ fn choices_of(controls: &[Control], i: usize) -> Vec<String> {
 
 /// The real desktop.
 pub struct WinDesk<'a> {
-    /// Work in this window and no other, wherever it is; `None` = whichever is in front.
+    /// Work in this window, wherever it is; `None` = whichever is in front.
     pub window: Option<isize>,
+    /// The only windows there are for this task, when it was given some.
+    pub given: &'a [isize],
+    /// What is in each of them, in a few names.
+    gists: std::collections::HashMap<isize, String>,
+    /// Windows found to have something of the task in them, once this one could not do it.
+    wider: Vec<isize>,
+    looked_wider: bool,
+    /// The window last brought out from behind others.
+    uncovered: Option<isize>,
     pub takeover: &'a TakeoverHandle,
     pub extra_private: &'a [String],
     pub dry_run: bool,
@@ -900,14 +1451,14 @@ pub enum Hand {
 
 impl<'a> WinDesk<'a> {
     pub fn new(
-        window: Option<isize>,
+        given: &'a [isize],
         takeover: &'a TakeoverHandle,
         extra_private: &'a [String],
         dry_run: bool,
         hands: Option<&'a mut dyn FnMut(Hand) -> Result<(), String>>,
         steer: &'a mut dyn FnMut() -> Result<Option<String>, String>,
     ) -> Self {
-        Self { window, takeover, extra_private, dry_run, hands, steer, snap: None, checked: None }
+        Self { window: given.first().copied(), given, takeover, extra_private, dry_run, hands, steer, gists: Default::default(), wider: Vec::new(), looked_wider: false, uncovered: None, snap: None, checked: None }
     }
 
     /// The ways that leave the pointer alone, then the pointer.
@@ -969,6 +1520,19 @@ impl<'a> WinDesk<'a> {
                 None => Err(Miss::NoEffect(format!("\"{}\" has no {want}, only: {}", c.name, items[..items.len().min(14)].join(", ")))),
             };
         }
+        // Told so only while the list is open.
+        let feigned = self.snap.as_ref().map(|s| s.hwnd).filter(|&h| is_browser(h) && ground::say_active(h, true));
+        if feigned.is_some() {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let picked = self.pick_from_list(c, want);
+        if let Some(h) = feigned {
+            ground::say_active(h, false);
+        }
+        picked
+    }
+
+    fn pick_from_list(&mut self, c: &mut Control, want: &str) -> Result<String, Miss> {
         let read = Read { window: self.window, state: false };
         let had: Vec<String> = controls::read(read, self.extra_private)
             .map(|s| s.controls.iter().filter(|c| c.visible).map(|c| c.name.clone()).collect())
@@ -1004,6 +1568,9 @@ impl<'a> WinDesk<'a> {
         if offered.is_empty() && c.set_text(want) {
             return Ok(want.to_string());
         }
+        if offered.is_empty() {
+            return Err(Miss::NoEffect(format!("\"{}\" did not open", c.name)));
+        }
         Err(Miss::NoEffect(format!("\"{}\" has no {want}, only: {}", c.name, offered.join(", "))))
     }
 }
@@ -1014,28 +1581,102 @@ fn inside(combo: &Control, o: &Control) -> bool {
     b.l >= a.l - 24 && b.r <= a.r + 24 && b.w() > 2
 }
 
+/// A browser, or an app made of one: it stops drawing, and telling of, a page nobody can see.
+fn is_browser(hwnd: isize) -> bool {
+    ground::window_class(windows::Win32::Foundation::HWND(hwnd as *mut _)).starts_with("Chrome_WidgetWin")
+}
+
+/// What a window is for and what it says, for someone in another one: its pages, what can be
+/// filled in or pressed, then its words, those that speak of the task first.
+fn gist_of(snap: &controls::Snapshot, task: &str) -> String {
+    let rank = |k: Kind| match k {
+        Kind::Tab => 0,
+        Kind::Text | Kind::Combo => 1,
+        Kind::Button | Kind::Check | Kind::Radio => 2,
+        Kind::Link => 3,
+        _ => 9,
+    };
+    let mut names: Vec<(u8, &str)> = Vec::new();
+    for c in snap.controls.iter().filter(|c| c.visible && rank(c.kind) < 9 && !c.closes_window() && (2..=22).contains(&c.name.chars().count())) {
+        if !names.iter().any(|(_, n)| *n == c.name) && !CHROME.contains(&normalize_name(&c.name).as_str()) {
+            names.push((rank(c.kind), &c.name));
+        }
+    }
+    // the first links of a page are its other pages
+    names.iter_mut().filter(|n| n.0 == 3).take(5).for_each(|n| n.0 = 0);
+    names.sort_by_key(|n| n.0);
+    let names: Vec<String> = names.iter().take(7).map(|n| n.1.replace(['"', '(', ')'], " ")).collect();
+
+    let asked = stems(task);
+    let fits = |s: &str| stems(s).iter().filter(|w| asked.contains(w)).count();
+    let mut says: Vec<(usize, String)> = snap.headings.iter().chain(&snap.texts).map(|t| (fits(t), t.clone())).collect();
+    for c in snap.controls.iter().filter(|c| c.visible && matches!(c.kind, Kind::Link | Kind::ListItem)) {
+        match (&c.value, fits(&c.name)) {
+            (Some(v), n) => says.push((n, format!("{}: {v}", c.name))),
+            (None, 0) => {}
+            (None, n) => says.push((n, c.name.clone())),
+        }
+    }
+    says.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    let says: Vec<String> = says.iter().take(MAX_FACTS).map(|(_, t)| clip(&t.replace(['\r', '\n', '|', '"'], " "), 50)).collect();
+    let mut out = String::new();
+    if !names.is_empty() {
+        out.push_str(&format!(" ({})", names.join(", ")));
+    }
+    if !says.is_empty() {
+        out.push_str(&format!(". It says: {}", says.join(" | ")));
+    }
+    out
+}
+
+impl WinDesk<'_> {
+    /// Read once, and again whenever that window is worked in.
+    fn gist(&mut self, hwnd: isize, task: &str) -> String {
+        if let Some(g) = self.gists.get(&hwnd) {
+            return g.clone();
+        }
+        let g = controls::read(Read { window: Some(hwnd), state: true }, self.extra_private).map(|s| gist_of(&s, task)).unwrap_or_default();
+        self.gists.insert(hwnd, g.clone());
+        g
+    }
+}
+
 impl Desk for WinDesk<'_> {
     fn look(&mut self, task: &str) -> Option<View> {
+        // Once for each window it turns to: where the user puts it after that is theirs.
+        if !self.given.is_empty() && self.uncovered != self.window && !self.dry_run {
+            self.uncovered = self.window;
+            if let Some(h) = self.window
+                && is_browser(h)
+                && ground::uncover(h)
+            {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
         let t = Instant::now();
         let snap = controls::read(Read { window: self.window, state: true }, self.extra_private)?;
         let read_ms = t.elapsed().as_millis();
         if read_ms > 150 {
             note!("[plan] reading {} controls took {read_ms} ms", snap.controls.len());
         }
-        let others = if self.window.is_some() {
-            Vec::new()
+        let others = if !self.given.is_empty() {
+            ground::list_all_windows(self.extra_private)
+                .into_iter()
+                .filter(|w| w.hwnd != snap.hwnd && self.given.contains(&w.hwnd))
+                .map(|w| (clip(&w.title.replace('"', " "), 60), self.gist(w.hwnd, task)))
+                .collect()
         } else {
             let words = plain_words(task);
-            ground::list_windows(self.extra_private)
+            let named = |w: &ground::WinInfo| {
+                let own = plain_words(&format!("{} {}", w.title, w.process.trim_end_matches(".exe")));
+                words.iter().any(|x| x.len() > 3 && own.contains(x))
+            };
+            let open: Vec<_> = ground::list_windows(self.extra_private)
                 .into_iter()
-                .filter(|w| w.hwnd != snap.hwnd)
-                .filter(|w| {
-                    let own = plain_words(&format!("{} {}", w.title, w.process.trim_end_matches(".exe")));
-                    words.iter().any(|x| x.len() > 3 && own.contains(x))
-                })
-                .map(|w| clip(&w.title.replace('"', " "), 60))
-                .take(5)
-                .collect()
+                .filter(|w| w.hwnd != snap.hwnd && (named(w) || self.wider.contains(&w.hwnd)))
+                .take(4)
+                .collect();
+            open.into_iter().map(|w| (clip(&w.title.replace('"', " "), 60), self.gist(w.hwnd, task))).collect()
         };
         let rows = rows_of(&snap.controls, task);
         // A label beside its box says what the box's name does.
@@ -1047,6 +1688,7 @@ impl Desk for WinDesk<'_> {
             .map(|t| clip(&t.replace(['\r', '\n', '|'], " "), 50))
             .collect();
         let view = View { title: clip(&snap.title, 80), rows, page: clip(&snap.headings.join(", "), 80), texts, others };
+        self.gists.insert(snap.hwnd, gist_of(&snap, task));
         self.snap = Some(snap);
         Some(view)
     }
@@ -1060,7 +1702,7 @@ impl Desk for WinDesk<'_> {
             crate::gate::confirm_high_stakes(&c.name, &title, self.takeover).map_err(Miss::Stop)?;
         }
         let said = match &step.what {
-            Do::Press | Do::GoTo => format!("pressed \"{name}\""),
+            Do::Press | Do::GoTo | Do::Note => format!("pressed \"{name}\""),
             Do::Open => format!("opened \"{name}\""),
             Do::Turn(on) => format!("turned {} \"{name}\"", if *on { "on" } else { "off" }),
             Do::Type(t) => format!("typed \"{}\" in \"{name}\"", clip(t, 80)),
@@ -1072,7 +1714,7 @@ impl Desk for WinDesk<'_> {
             return Ok(said);
         }
         match &step.what {
-            Do::Press | Do::GoTo => {
+            Do::Press | Do::GoTo | Do::Note => {
                 self.press_it(&mut c, false)?;
             }
             Do::Open => self.press_it(&mut c, true)?,
@@ -1080,7 +1722,7 @@ impl Desk for WinDesk<'_> {
                 if !c.toggle() && !c.press() {
                     self.click(&mut c, 1)?;
                 }
-                let end = Instant::now() + Duration::from_millis(250);
+                let end = Instant::now() + Duration::from_millis(400 * self.patience());
                 while c.checked().is_some_and(|now| now != *on) {
                     if Instant::now() >= end {
                         return Err(Miss::NoEffect(format!("\"{name}\" did not change")));
@@ -1116,16 +1758,51 @@ impl Desk for WinDesk<'_> {
     }
 
     fn go_to(&mut self, name: &str) -> Result<String, Miss> {
-        if self.window.is_some() {
-            return Err(Miss::NoEffect("no other window here".into()));
+        if !self.given.is_empty() {
+            // The next steps simply go there; the keyboard stays where the user has it.
+            let all: Vec<_> =
+                ground::list_all_windows(self.extra_private).into_iter().filter(|w| self.given.contains(&w.hwnd)).collect();
+            let title = |w: &ground::WinInfo| clip(&w.title.replace('"', " "), 60);
+            let titles: Vec<String> = all.iter().map(title).collect();
+            let Some(i) = which(name, titles.iter().map(String::as_str)) else {
+                return Err(Miss::NoEffect(format!("no window \"{name}\"")));
+            };
+            self.window = Some(all[i].hwnd);
+            return Ok(format!("went to \"{}\"", titles[i]));
         }
-        let Some(w) = ground::find_window_to_focus(name, self.extra_private) else {
+        let Some(w) = ground::find_window_to_focus(name.trim_end_matches('\u{2026}'), self.extra_private) else {
             return Err(Miss::NoEffect(format!("no window \"{name}\"")));
         };
         if !self.dry_run && !ground::bring_to_front(w.h()) {
             return Err(Miss::NoEffect(format!("\"{name}\" did not come to the front")));
         }
         Ok(format!("went to \"{}\"", clip(&w.title, 60)))
+    }
+
+    fn look_wider(&mut self, task: &str) -> bool {
+        if !self.given.is_empty() || self.looked_wider {
+            return false;
+        }
+        self.looked_wider = true;
+        // Words that are on every window say nothing about where the task belongs.
+        const ANYWHERE: &[&str] = &["open", "clos", "sear", "menu", "back", "show", "turn", "make", "plea", "file", "edit", "view", "help", "more", "home", "wind"];
+        let asked: Vec<String> = stems(task).into_iter().filter(|w| !ANYWHERE.contains(&w.as_str())).collect();
+        let front = self.snap.as_ref().map(|s| s.hwnd);
+        for w in ground::list_windows(self.extra_private).into_iter().filter(|w| Some(w.hwnd) != front).take(6) {
+            let Some(s) = controls::read(Read { window: Some(w.hwnd), state: true }, self.extra_private) else { continue };
+            let has = |t: &str| stems(t).iter().any(|x| asked.contains(x));
+            if s.controls.iter().any(|c| c.visible && c.name.len() < 40 && has(&c.name)) || s.headings.iter().any(|h| has(h)) {
+                self.gists.insert(w.hwnd, gist_of(&s, task));
+                self.wider.push(w.hwnd);
+            }
+        }
+        !self.wider.is_empty()
+    }
+
+    /// A browser page behind another window is slowed down by the browser: about one look a second.
+    fn patience(&self) -> u64 {
+        let behind = self.snap.as_ref().is_some_and(|s| !self.given.is_empty() && is_browser(s.hwnd) && ground::is_covered(s.hwnd));
+        if behind { 4 } else { 1 }
     }
 
     fn heard(&mut self) -> Result<Option<String>, String> {
@@ -1168,18 +1845,22 @@ mod tests {
         pages: Vec<(&'static str, Vec<Row>)>,
         log: Vec<String>,
         steer: VecDeque<&'static str>,
+        /// A window behind this one, found by looking wider.
+        behind: Option<&'static str>,
+        found: bool,
     }
 
     impl Fake {
         fn new(pages: Vec<(&'static str, Vec<Row>)>) -> Self {
-            Self { page: pages[0].0, pages, log: vec![], steer: VecDeque::new() }
+            Self { page: pages[0].0, pages, log: vec![], steer: VecDeque::new(), behind: None, found: false }
         }
     }
 
     impl Desk for Fake {
         fn look(&mut self, _: &str) -> Option<View> {
             let rows = self.pages.iter().find(|p| p.0 == self.page)?.1.clone();
-            Some(View { title: self.page.into(), rows, page: String::new(), texts: vec![], others: vec![] })
+            let others = self.behind.filter(|_| self.found).map(|w| (w.to_string(), " (Tasks). It says: Total $79".to_string()));
+            Some(View { title: self.page.into(), rows, page: String::new(), texts: vec![], others: others.into_iter().collect() })
         }
         fn act(&mut self, step: &Step, row: &Row) -> Result<String, Miss> {
             let line = format!("{:?} {}", step.what, row.name);
@@ -1194,8 +1875,13 @@ mod tests {
             }
             Ok(line)
         }
-        fn go_to(&mut self, _: &str) -> Result<String, Miss> {
-            Err(Miss::NoEffect("none".into()))
+        fn go_to(&mut self, name: &str) -> Result<String, Miss> {
+            let Some(w) = self.behind.filter(|w| *w == name) else { return Err(Miss::NoEffect("none".into())) };
+            self.page = w;
+            Ok(format!("went to {w}"))
+        }
+        fn look_wider(&mut self, _: &str) -> bool {
+            self.behind.is_some() && !std::mem::replace(&mut self.found, true)
         }
         fn heard(&mut self) -> Result<Option<String>, String> {
             match self.steer.pop_front() {
@@ -1378,6 +2064,267 @@ mod tests {
     }
 
     #[test]
+    fn what_was_noted_in_one_window_may_be_typed_in_another() {
+        let (_, steps, _) = parse("need: the total\nnote: the total is $79210\ngo to \"Mail\"");
+        assert_eq!(steps[0], Step { what: Do::Note, name: "the total is $79210".into() });
+        let mut d = Fake::new(vec![("Mail", vec![row(Kind::Text, "Message"), row(Kind::Button, "Pay $79210")])]);
+        let answers = ["need: it\nnote: the total is $79210\ntype in \"Message\": $79210\ndone"];
+        let (out, _) = go("put the total in the mail", &mut d, &answers);
+        assert_eq!((out.end, d.log.len()), (End::Done, 1));
+        // the same number from nowhere is not typed
+        let mut d = Fake::new(vec![("Mail", vec![row(Kind::Text, "Message")])]);
+        go("put the total in the mail", &mut d, &["need: it\ntype in \"Message\": $79210\ndone", "need: it\ncant"]);
+        assert!(d.log.is_empty());
+    }
+
+    #[test]
+    fn what_a_step_did_not_find_is_told_where_it_was_and_not_forgotten() {
+        let pages = || {
+            vec![
+                ("Inbox", vec![row(Kind::Link, "Bank mail"), row(Kind::Button, "Star Bank mail"), row(Kind::Button, "Star Trip mail")]),
+                ("Bank mail", vec![row(Kind::Button, "Inbox"), row(Kind::Check, "Offers")]),
+            ]
+        };
+        let answers = [
+            "need: the star\nopen \"Bank mail\"\npress \"Star\"",
+            "need: offers\nturn off \"Offers\"\nturn on \"Offers\"\ndone",
+            "need: the star\npress \"Inbox\"\npress \"Star Bank mail\"\ndone",
+        ];
+        let mut d = Fake::new(pages());
+        let (out, asked) = go("star the bank mail and turn on the offers", &mut d, &answers);
+        assert!(asked[1].contains("go back to \"Inbox\" and use \"Star Bank mail\""), "{}", asked[1]);
+        assert!(asked[2].contains("\"Star\" was never done"), "{}", asked[2]);
+        assert_eq!((out.end, d.log.last().unwrap().as_str()), (End::Done, "Press Star Bank mail"));
+    }
+
+    #[test]
+    fn nothing_is_cancelled_that_the_task_wants_kept() {
+        assert!(not_asked_for("Cancel order 1038, Webcam", "add a task to return the webcam"));
+        assert!(!not_asked_for("Cancel order 1038, Webcam", "cancel the webcam order"));
+        assert!(!not_asked_for("Cancel", "add a task"));
+        let mut d = Fake::new(vec![("Orders", vec![row(Kind::Button, "Cancel order 1038"), row(Kind::Text, "New task")])]);
+        let answers = ["need: it\npress \"Cancel order 1038\"\ndone", "need: the task\ntype in \"New task\": return it\ndone"];
+        let (out, asked) = go("add a task to return it", &mut d, &answers);
+        assert!(asked[1].contains("is left alone"));
+        assert_eq!((out.end, d.log.len()), (End::Done, 1));
+    }
+
+    #[test]
+    fn another_window_is_looked_for_when_this_one_can_not_do_it() {
+        let pages = || vec![("Shop", vec![row(Kind::Button, "Buy"), row(Kind::Button, "Help")]), ("Desk", vec![row(Kind::Text, "New task"), row(Kind::Button, "Add")])];
+        let answers = ["need: tasks\ncant", "need: tasks\ngo to \"Desk\"\ntype in \"New task\": pay $79\npress \"Add\"\ndone"];
+        let mut d = Fake::new(pages());
+        d.behind = Some("Desk");
+        let (out, asked) = go("add a task to pay the total", &mut d, &answers);
+        assert!(!asked[0].contains("Other windows") && asked[1].contains("\"Desk\" (Tasks). It says: Total $79"));
+        assert_eq!((out.end, d.log.len()), (End::Done, 2));
+        let mut d = Fake::new(pages());
+        assert_eq!(go("add a task to pay the total", &mut d, &answers[..1]).0.end, End::Cant("tasks".into()));
+    }
+
+    #[test]
+    fn a_guess_on_the_way_is_skipped_when_the_goal_is_here() {
+        let mut d = Fake::new(vec![("Account", vec![row(Kind::Check, "Email me offers"), row(Kind::Link, "Contact us")])]);
+        d.pages[0].1[0].on = Some(true);
+        let (out, asked) = go("stop the offer emails", &mut d, &["need: it\npress \"Email preferences\"\nturn off \"Offer emails\"\ndone"]);
+        assert_eq!((out.end, d.log, asked.len()), (End::Done, vec!["Turn(false) Email me offers".to_string()], 1));
+    }
+
+    #[test]
+    fn it_does_not_undo_its_own_switch() {
+        let mut d = Fake::new(vec![("Tasks", vec![row(Kind::Check, "Renew passport"), row(Kind::Button, "Add")])]);
+        go("tick the passport off my list", &mut d, &["need: it\nturn off \"Renew passport\"", "need: it\nturn off \"Renew passport\"\ndone"]);
+        assert_eq!(d.log, ["Turn(true) Renew passport"]);
+    }
+
+    #[test]
+    fn giving_up_in_one_window_points_at_the_other() {
+        let view = View { others: vec![("Shop".into(), " (Cart, Account). It says: Lamp: $31".into())], ..View::default() };
+        assert!(look_further("dark theme", &view, &[], &[]).contains("in the other window, \"Shop\": behind Cart, Account."));
+        assert!(!look_further("dark theme", &view, &[], &["Shop".into()]).contains("Shop"));
+        assert_eq!(parse("need: it\nset \"Theme\" to \"Dark\" (if there is one)").1[0].what, Do::Set("Dark".into()));
+    }
+
+    #[test]
+    fn a_button_beside_the_link_needs_no_page() {
+        let rows = vec![row(Kind::Link, "Bank: Your statement is ready"), row(Kind::Button, "Star Your statement is ready"), row(Kind::Button, "Print")];
+        let mut d = Fake::new(vec![("Inbox", rows)]);
+        go("star it", &mut d, &["need: it\npress \"Bank: Your statement is ready\"\npress \"Star Your statement is ready\"\ndone"]);
+        assert_eq!(d.log, ["Press Star Your statement is ready"]);
+        // the second one too, after the first was pressed
+        let rows = ["Trip to Oslo", "New office keys"].iter().flat_map(|t| [row(Kind::Link, &format!("Nora: {t}")), row(Kind::Button, &format!("Star {t}"))]).collect();
+        let mut d = Fake::new(vec![("Inbox", rows)]);
+        let both = "need: both\npress \"Nora: Trip to Oslo\"\npress \"Star Trip to Oslo\"\npress \"Nora: New office keys\"\npress \"Star New office keys\"\ndone";
+        go("star both", &mut d, &[both]);
+        assert_eq!(d.log, ["Press Star Trip to Oslo", "Press Star New office keys"]);
+        // a toolbar's button is for whatever is open: the link first
+        let v = View { rows: vec![row(Kind::Link, "Bank: Your statement is ready"), row(Kind::Button, "Print")], ..View::default() };
+        assert!(!has_its_own_button("print the bank mail", &press("Bank: Your statement is ready"), Some(&press("Print")), &v));
+    }
+
+    #[test]
+    fn a_value_that_is_a_switch_is_turned_on() {
+        let v = View { rows: vec![row(Kind::Check, "Email me offers"), row(Kind::Check, "Dark theme")], ..View::default() };
+        let (step, _) = aim(&Step { what: Do::Set("Dark".into()), name: "Theme".into() }, &v).unwrap();
+        assert_eq!((step.what, step.name.as_str()), (Do::Turn(true), "Dark theme"));
+        assert!(near("Night mode", "make the shop dark", &v).contains("Dark theme"));
+    }
+
+    #[test]
+    fn what_is_deleted_is_checked_against_the_task() {
+        let page = || vec![("Dentist", vec![row(Kind::Button, "Delete event"), row(Kind::Button, "Save")])];
+        let answers = ["need: it\npress \"Delete event\"\ndone", "no", "need: it\npress \"Save\"\ndone"];
+        let mut d = Fake::new(page());
+        go("move the dentist to Friday and cancel the order", &mut d, &answers);
+        assert_eq!(d.log, ["Press Save"]);
+        let mut d = Fake::new(page());
+        go("delete the dentist", &mut d, &["need: it\npress \"Delete event\"\ndone", "yes", "yes"]);
+        assert_eq!(d.log, ["Press Delete event"]);
+    }
+
+    #[test]
+    fn other_words_for_the_same_button() {
+        assert_eq!(which("Remove", ["Save", "Delete event", "Close"].into_iter()), Some(1));
+        assert_eq!(which("Add to basket", ["Cart", "Add to cart"].into_iter()), Some(1));
+        assert_eq!(which("Offer emails", ["Email me offers", "Dark theme"].into_iter()), Some(0));
+        assert_eq!(which("Remove", ["Delete milk", "Delete bread"].into_iter()), None);
+        assert_eq!(which("Undo", ["Delete", "Redo"].into_iter()), None);
+    }
+
+    #[test]
+    fn a_rows_button_must_be_what_the_task_asks_for() {
+        let rows = vec![row(Kind::Link, "Bank: Your statement is ready"), row(Kind::Button, "Star Your statement is ready"), row(Kind::Button, "New message")];
+        let v = View { rows: rows.clone(), ..View::default() };
+        assert!(acts_on_another(&rows[1], &v) && !acts_on_another(&rows[2], &v));
+        let mut d = Fake::new(vec![("Inbox", rows)]);
+        go("delete the statement", &mut d, &["need: it\npress \"Star Your statement is ready\"\ndone", "no", "need: it\ncant"]);
+        assert!(d.log.is_empty());
+    }
+
+    #[test]
+    fn what_the_task_names_may_go() {
+        let task = "move the dentist to Friday, then cancel the webcam order";
+        assert!(named_to_go(task, "Cancel order 1038, Webcam", "Orders"));
+        assert!(named_to_go("cancel all of my orders", "Cancel order 1038, Webcam", "") && !named_to_go("cancel all of my orders", "Delete account", ""));
+        assert!(!named_to_go(task, "Delete event", "Dentist, Tuesday 09:00") && !named_to_go(task, "Delete dentist", ""));
+        assert!(named_to_go("delete the dentist from my calendar", "Delete event", "Dentist, Tuesday 09:00"));
+        assert!(!named_to_go("delete the note and keep the lamp", "Remove lamp", "Lamp"));
+    }
+
+    #[test]
+    fn settings_may_be_under_the_account() {
+        let v = View { rows: vec![row(Kind::Link, "Shop"), row(Kind::Link, "Account"), row(Kind::Text, "Account number")], ..View::default() };
+        assert_eq!(aim(&press("Settings"), &v).unwrap().0.name, "Account");
+        assert!(aim(&press("Print"), &v).is_none());
+    }
+
+    #[test]
+    fn words_that_found_no_box_are_not_forgotten() {
+        let mut d = Fake::new(vec![("New event", vec![row(Kind::Text, "Title"), row(Kind::Button, "Save")])]);
+        let answers = [
+            "need: it\ntype in \"Event name\": Lunch with Mia\npress \"Save\"\ndone",
+            "need: save\npress \"Save\"\ndone",
+            "need: the name\ntype in \"Title\": Lunch with Mia\npress \"Save\"\ndone",
+        ];
+        let (out, asked) = go("plan lunch with Mia", &mut d, &answers);
+        assert!(asked[1].contains("\"Lunch with Mia\" goes in one of these, \"Title\"") && asked[2].contains("\"Lunch with Mia\" was never put anywhere"));
+        assert_eq!((out.end, d.log.len()), (End::Done, 2));
+    }
+
+    #[test]
+    fn what_was_missed_is_matched_as_a_whole() {
+        let done = ["pressed \"Cart\"".to_string()];
+        assert!(left_undone("put a lamp in the cart", &done, &mut vec!["Add to basket".into()]).is_some());
+        let done = ["pressed \"Add to cart\"".to_string()];
+        assert!(left_undone("put a lamp in the cart", &done, &mut vec!["Add to basket".into()]).is_none());
+        let done = ["pressed \"Cancel order 1022, Keyboard\"".to_string()];
+        assert!(left_undone("cancel my keyboard order", &done, &mut vec!["Cancel".into()]).is_none());
+    }
+
+    #[test]
+    fn a_number_of_the_task_is_not_forgotten() {
+        let page = || vec![("Notebook", vec![row(Kind::Text, "Quantity"), row(Kind::Button, "Add to cart")])];
+        let page_of = |mut d: Fake| { d.pages.insert(0, ("Shop", vec![row(Kind::Link, "Notebook"), row(Kind::Button, "Help")])); d.page = "Shop"; d };
+        let answers = ["need: it\npress \"Add to cart\"\ndone", "need: two\ntype in \"Quantity\": 2\npress \"Add to cart\"\ndone"];
+        let mut d = page_of(Fake::new(page()));
+        let (_, asked) = go("add two notebooks to my cart", &mut d, &["need: it\npress \"Notebook\"", answers[0], answers[1]]);
+        assert!(asked[2].contains("put 2 in \"Quantity\" first"));
+        assert_eq!(d.log.len(), 3);
+        let mut d = Fake::new(vec![("Shop", vec![row(Kind::Link, "Notebook"), row(Kind::Button, "Help")]), page().remove(0)]);
+        let (_, asked) = go("put a notebook in my cart for Ida, 9 Hill Lane", &mut d, &["need: it\npress \"Notebook\"", answers[0]]);
+        assert_eq!((asked.len(), d.log.len()), (2, 2));
+        let mut d = Fake::new(page());
+        assert_eq!(go("add a notebook to my cart", &mut d, &answers[..1]).1.len(), 1);
+    }
+
+    #[test]
+    fn a_box_the_task_names_is_looked_for_elsewhere() {
+        let v = View { rows: vec![row(Kind::Text, "Message"), row(Kind::Tab, "Settings")], ..View::default() };
+        let step = |name: &str| Step { what: Do::Type("$79".into()), name: name.into() };
+        let said = |name: &str| not_here(&step(name), "write the total in the signature of my mails", &v, &[], &[], "");
+        assert!(said("Signature").contains("behind \"Settings\""), "{}", said("Signature"));
+        assert!(said("Body").contains("goes in one of these, \"Message\""));
+    }
+
+    #[test]
+    fn a_second_thing_goes_only_when_it_is_named() {
+        let page = || vec![("Standup", vec![row(Kind::Button, "Delete event"), row(Kind::Link, "Dentist")]), ("Dentist", vec![row(Kind::Button, "Delete event"), row(Kind::Button, "Save")])];
+        let mut d = Fake::new(page());
+        // the model would say yes to both
+        let answers = ["need: it\npress \"Delete event\"", "yes", "need: more\npress \"Dentist\"\npress \"Delete event\"", "need: it\ndone"];
+        go("cancel the standup but keep my orders", &mut d, &answers);
+        assert_eq!(d.log, ["Press Delete event", "Press Dentist"]);
+    }
+
+    #[test]
+    fn going_to_the_window_it_is_in_names_its_pages() {
+        let mut d = Fake::new(vec![("Shop", vec![row(Kind::Link, "Products"), row(Kind::Button, "Help")]), ("Products", vec![row(Kind::Button, "Lamp")])]);
+        let (_, asked) = go("get the lamp", &mut d, &["need: it\ngo to \"Shop\"", "need: it\ngo to \"Shop\"\npress \"Products\"\npress \"Lamp\"\ndone"]);
+        assert!(asked[1].contains("this is \"Shop\" already. Its pages: Products."));
+        assert_eq!(d.log, ["Press Products", "Press Lamp"]);
+    }
+
+    #[test]
+    fn a_plan_that_goes_back_and_forth_is_cut() {
+        let said = format!("need: it\n{}", "press \"Help\"\npress \"Shop\"\n".repeat(9));
+        assert_eq!(parse(&said).1, [press("Help"), press("Shop")]);
+    }
+
+    #[test]
+    fn what_the_task_names_is_opened_before_giving_up() {
+        let shop = || vec![("Shop", vec![row(Kind::Link, "Water bottle"), row(Kind::Link, "Desk lamp")]), ("Water bottle", vec![row(Kind::Combo, "Color"), row(Kind::Button, "Add to cart")])];
+        let mut d = Fake::new(shop());
+        go("add two water bottles, the steel ones", &mut d, &["need: steel\ncant", "need: it\nset \"Color\" to Steel\npress \"Add to cart\"\ndone"]);
+        assert_eq!(d.log[0], "Press Water bottle");
+        let mut d = Fake::new(shop());
+        assert!(matches!(go("book a flight", &mut d, &["need: flights\ncant", "need: flights\ncant"]).0.end, End::Cant(_)));
+        assert!(d.log.is_empty());
+    }
+
+    #[test]
+    fn a_thing_ticked_off_is_turned_on() {
+        let mut d = Fake::new(vec![("Tasks", vec![row(Kind::Check, "Renew passport"), row(Kind::Button, "Add")])]);
+        go("tick the passport off my list", &mut d, &["need: it\nturn off \"Renew passport\"\ndone"]);
+        assert_eq!(d.log, ["Turn(true) Renew passport"]);
+        assert!(ticks_off("mark the milk as done") && !ticks_off("turn off the sound"));
+    }
+
+    #[test]
+    fn a_switch_the_task_does_not_speak_of_is_asked_about() {
+        let mut d = Fake::new(vec![("Settings", vec![row(Kind::Check, "Sound"), row(Kind::Check, "Preview pane")])]);
+        d.pages[0].1[0].on = Some(true);
+        let answers = ["need: pane\nturn off \"Sound\"\nturn on \"Preview pane\"\ndone", "no", "need: pane\nturn on \"Preview pane\"\ndone"];
+        let (out, _) = go("show the preview pane", &mut d, &answers);
+        assert_eq!((out.end, d.log), (End::Done, vec!["Turn(true) Preview pane".to_string()]));
+    }
+
+    #[test]
+    fn a_note_of_nothing_is_no_note() {
+        assert!(says_nothing("the total is not shown here, so I can\u{2019}t proceed").is_some());
+        assert!(says_nothing("Seat 14, coach 3").is_none());
+    }
+
+    #[test]
     fn an_empty_search_is_said() {
         let view = |names: &[&str]| View { rows: names.iter().map(|n| row(Kind::Link, n)).collect(), ..View::default() };
         let all = view(&["Cart", "Wireless mouse", "Desk lamp"]);
@@ -1400,6 +2347,7 @@ mod tests {
         assert!(not_asked_for("Send", "open the draft to Bob"));
         assert!(!not_asked_for("Send", "email Bob that I am late"));
         assert!(!not_asked_for("Send", "tell Bob I am late"));
+        assert!(!not_asked_for("Send", "let bob@x.org know I am late"));
         assert!(!not_asked_for("Send", "write a message to Bob and send it"));
         assert!(not_asked_for("Send", "read my mail"));
         assert!(not_asked_for("Delete", "open the invoice"));
@@ -1423,18 +2371,20 @@ mod tests {
     #[test]
     fn addresses_and_numbers_are_never_invented() {
         let v = View { title: "Form".into(), rows: vec![Row { value: Some("call 555-0100".into()), ..row(Kind::Text, "Notes") }], page: String::new(), texts: vec![], others: vec![] };
-        let up = |text: &str, task: &str| made_up(text, task, &v, false);
+        let up = |text: &str, task: &str| made_up(text, task, &v, false).is_some();
         assert!(up("ann.lee@example.com", "order for Ann Lee"));
         assert!(!up("ann@lee.com", "email ann@lee.com"));
         assert!(up("1234567", "order for Ann"));
         assert!(!up("907-555-0142", "my number is 907 555 0142"));
         assert!(!up("555-0100", "copy the number"));
-        assert!(!up("I will be 10 minutes late", "tell Bob I am late"));
+        assert!(up("I will be 10 minutes late", "tell Bob I am late"));
+        assert!(!up("I will be 10 minutes late", "tell Bob I am ten minutes late"));
+        assert!(up("Pay $240 total", "make a task to pay the total"));
         assert!(!up("2", "two nights"));
         assert!(up("0", "empty the amount"));
         assert!(up("Kim", "remember who I am"));
         assert!(up("(leave blank)", "leave the name blank"));
-        assert!(!made_up("You are the best", "write mom something nice", &v, true));
+        assert!(made_up("You are the best", "write mom something nice", &v, true).is_none());
         assert!(!up("Request for Monday off", "ask for monday off"));
     }
 

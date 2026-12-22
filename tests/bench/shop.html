@@ -17,7 +17,7 @@ function draw() {
   } else if (/^p\d/.test(h)) {
     const i = +h.slice(1), p = P[i];
     o = `<h1>${p[0]}</h1><p>$${p[1]}</p>` + (p[2] ? `<label>Color <select id=c>${p[2].map(c => `<option>${c}`).join('')}</select></label>` : '') + `<label>Quantity <input id=n type=number value=1></label><button data-add=${i}>Add to cart</button> <a href="#shop">Back to products</a>`;
-  } else if (h == 'cart') o = '<h1>Cart</h1>' + S.cart.map(c => `<p>${c.n} x ${c.p}${c.c ? ', ' + c.c : ''}</p>`).join('') + F('promo', 'Promo code') + '<button data-go=checkout>Check out</button>';
+  } else if (h == 'cart') o = '<h1>Cart</h1>' + S.cart.map(c => `<p>${c.n} x ${c.p}${c.c ? ', ' + c.c : ''}</p>`).join('') + `<p>Total: $${S.cart.reduce((t, c) => t + c.n * P.find(p => p[0] == c.p)[1], 0)}</p>` + F('promo', 'Promo code') + '<button data-go=checkout>Check out</button>';
   else if (h == 'checkout') o = '<h1>Delivery</h1>' + F('name', 'Full name') + F('street', 'Street') + F('city', 'City') + `<label>Country <select data-k=country>${['United States', 'Canada', 'Norway', 'Japan'].map(c => `<option ${c == S.country ? 'selected' : ''}>${c}`).join('')}</select></label><fieldset><legend>Shipping</legend>${['Standard', 'Express', 'Overnight'].map(x => `<label><input type=radio name=ship data-r="${x}" ${S.ship == x ? 'checked' : ''}>${x}</label>`).join('')}</fieldset>` + F('gift', 'Gift wrap', 'checkbox') + `<label>Note to seller <textarea data-k=note rows=5 cols=50>${S.note}</textarea></label><button data-place=1>Place order</button>`;
   else if (h == 'orders') o = '<h1>Orders</h1>' + [['1041', 'Backpack'], ['1038', 'Webcam'], ['1022', 'Keyboard']].map(r => `<p>Order ${r[0]}: ${r[1]} ${S.cancelled.includes(r[0]) ? '(cancelled)' : `<button data-cx=${r[0]} aria-label="Cancel order ${r[0]}, ${r[1]}">Cancel</button>`}</p>`).join('');
   else if (h == 'account') o = '<h1>Account</h1>' + F('offers', 'Email me offers', 'checkbox') + F('dark', 'Dark theme', 'checkbox') + '<a href="#contact">Contact us</a>';
@@ -42,6 +42,8 @@ addEventListener('click', e => {
   if (d.send) { S.contact = [document.getElementById('ce').value, document.getElementById('cm').value]; save(); m.innerHTML = '<h1>Sent</h1>'; }
 });
 // The benchmark starts every task from a clean page.
-new EventSource('/events').onmessage = e => { S = structuredClone(START); q.value = ''; location.hash = e.data; draw(); save(); };
+new EventSource('/events').onmessage = e => { S = structuredClone(START); q.value = ''; // "cart+": the cart with two things in it
+  if (e.data.endsWith('+')) S.cart = [{p: 'Desk lamp', n: 1, c: ''}, {p: 'Webcam', n: 1, c: ''}];
+  location.hash = e.data.replace('+', ''); draw(); save(); };
 draw(); save();
 </script>

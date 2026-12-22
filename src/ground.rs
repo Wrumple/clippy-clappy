@@ -85,6 +85,75 @@ pub fn window_text(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// Tell a window that it is in use, or no longer, without it being so: a browser opens a
+/// drop-down only in a window that is. The keyboard stays with the user. False: it is in front.
+pub fn say_active(hwnd: isize, active: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, WM_ACTIVATE, WM_KILLFOCUS, WM_SETFOCUS};
+    use windows::Win32::Foundation::WPARAM;
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        if GetForegroundWindow() == h {
+            return false;
+        }
+        let (msg, focus) = if active { (1, WM_SETFOCUS) } else { (0, WM_KILLFOCUS) };
+        let _ = PostMessageW(Some(h), WM_ACTIVATE, WPARAM(msg), LPARAM(0));
+        let _ = PostMessageW(Some(h), focus, WPARAM(0), LPARAM(0));
+    }
+    true
+}
+
+/// Nothing of the window can be seen: others lie over all of it, or it is minimized.
+pub fn is_covered(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowRect, WindowFromPoint};
+    let h = HWND(hwnd as *mut _);
+    let mut r = windows::Win32::Foundation::RECT::default();
+    if unsafe { IsIconic(h) }.as_bool() || unsafe { GetWindowRect(h, &mut r) }.is_err() {
+        return true;
+    }
+    const N: i32 = 12;
+    let at = |a: i32, b: i32, i: i32| a + (b - a) * (2 * i + 1) / (2 * N);
+    !(0..N * N).any(|i| {
+        let p = windows::Win32::Foundation::POINT { x: at(r.left, r.right, i % N), y: at(r.top, r.bottom, i / N) };
+        let top = unsafe { WindowFromPoint(p) };
+        !top.is_invalid() && unsafe { GetAncestor(top, GA_ROOT) } == h
+    })
+}
+
+/// Bring a covered window out on top, without giving it the keyboard. Whether it had to.
+pub fn uncover(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_LOCATIONCHANGE, GWL_EXSTYLE, GetWindowLongW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WS_EX_TOPMOST,
+    };
+    if !is_covered(hwnd) {
+        return false;
+    }
+    let h = HWND(hwnd as *mut _);
+    let place = |after| {
+        let _ = unsafe { SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
+    };
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+        }
+        if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+            place(HWND_TOP);
+        } else {
+            // Windows keeps a plain "to the top" under the window in use; this way round it does not.
+            place(HWND_TOPMOST);
+            place(HWND_NOTOPMOST);
+        }
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    while is_covered(hwnd) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // A browser works out again whether its page can be seen when it hears of a window that
+    // moved; one that only came up over another says nothing by itself.
+    unsafe { windows::Win32::UI::Accessibility::NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, h, OBJID_WINDOW.0, 0) };
+    true
+}
+
 pub fn window_class(h: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut buf) };

@@ -42,7 +42,7 @@ VOICE & CONVERSATION:
   --speak              Read conversational replies and short action confirmations aloud
   --record-rl          Record non-private trajectories for offline RL under %LOCALAPPDATA%\\ClippyClappy\\rl-trajectories
   --rpc                JSON-lines stdin/stdout IPC mode (for Siege Vault and external UIs)
-  --window <n>         Do the task in this window (HWND), covered or not, without the pointer; with --once
+  --window <n>         Do the task in this window (HWND), covered or not, without the pointer; with --once. Again for each more
   --inspect-hwnd <n>   Inspect a specific window HWND (agent/terminal TLDR) and exit with --once
 
 LOCAL SERVER:
@@ -220,7 +220,7 @@ fn main() -> ExitCode {
                 let n = v.trim().trim_start_matches("0x");
                 let hex = n.len() != v.trim().len();
                 isize::from_str_radix(n, if hex { 16 } else { 10 })
-                    .map(|h| cfg.window = Some(h))
+                    .map(|h| cfg.windows.push(h))
                     .map_err(|_| format!("invalid --window {v:?}"))
             }),
             "--inspect-hwnd" => next(&mut i, a).and_then(|v| {

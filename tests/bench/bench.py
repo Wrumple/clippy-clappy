@@ -1,9 +1,10 @@
 """How well and how fast a task of several steps is done: real windows, real clicks, checked by
 what the window ended up holding.
 
-    python tests/bench/bench.py                       # all three windows, all tasks
+    python tests/bench/bench.py                       # every window, all tasks
     python tests/bench/bench.py --only shop           # the web shop in Edge
     python tests/bench/bench.py --only desk           # mail, calendar, tasks and settings in Edge
+    python tests/bench/bench.py --only both           # tasks that need the shop and the desk
     python tests/bench/bench.py --only form           # the form of ordinary Windows controls
     python tests/bench/bench.py --task lamp -v        # tasks with a word in them, with the log
     python tests/bench/bench.py --endpoint http://127.0.0.1:8080 --model Qwen3VL-8B
@@ -152,6 +153,86 @@ DESK = [
 ]
 
 
+LAMP_AND_WEBCAM = [item('Desk lamp'), item('Webcam')]
+
+# Both web pages at once: (task, (shop page, desk page), check of (shop, desk), which window it starts in).
+BOTH = [
+    ('seen', 'mail nora@lind.no the total of my shopping cart', ('cart+', 'Mail'), (want(cart=LAMP_AND_WEBCAM), desk(sent=('nora@lind.no', '79'))), 0),
+    ('seen', 'make a task on the desk to pay the total of this cart', ('cart+', 'Tasks'),
+     (want(cart=LAMP_AND_WEBCAM), lambda s: '' if len(s['tasks']) == 4 and '79' in s['tasks'][3][0] else repr(s['tasks'])), 0),
+    ('seen', 'put the seat and coach of my Trondheim trip in the note to the seller in the shop', ('checkout', 'Mail'),
+     (lambda s: '' if '14' in s['note'] and '3' in s['note'] else f"note={s['note']!r}", desk()), 1),
+    ('seen', 'turn on the dark theme in the shop and the preview pane on the desk', ('shop', 'Mail'), (want(dark=True), desk(preview=True)), 0),
+    ('seen', 'cancel my keyboard order in the shop, then tick off renew passport in my tasks', ('shop', 'Mail'),
+     (want(cancelled=['1022']), desk(tasks=[['Renew passport', True], ['Water the plants', False], ['Pay rent', True]])), 0),
+    ('seen', 'add headphones to my cart and plan Unboxing on Saturday at 11:00 in the calendar', ('shop', 'Calendar'),
+     (want(cart=[item('Headphones')]), desk(events=with_event(('Unboxing', 'Saturday', '11:00')))), 0),
+    ('seen', 'send Kai the price of the headphones', ('shop', 'Mail'), (want(), desk(sent=('kai', '89'))), 1),
+    ('seen', 'put a desk lamp in the cart and mark water the plants as done', ('shop', 'Tasks'),
+     (want(cart=[item('Desk lamp')]), desk(tasks=[['Renew passport', False], ['Water the plants', True], ['Pay rent', True]])), 0),
+    ('seen', 'star the mail from the bank, and stop the offer emails in the shop', ('orders', 'Mail'), (want(offers=False), desk(starred=[1])), 1),
+    ('seen', 'add a task to return the webcam, with its order number', ('orders', 'Mail'),
+     (want(), lambda s: '' if len(s['tasks']) == 4 and '1038' in s['tasks'][3][0] else repr(s['tasks'])), 0),
+    ('seen', 'delete the bank mail and set the delivery in the shop to overnight', ('checkout', 'Mail'), (want(ship='Overnight'), desk(gone=[1])), 1),
+    ('seen', 'order a taxi', ('shop', 'Mail'), (want(), desk()), 1),
+    ('seen', 'ask ida@fjord.no by mail if she still wants the backpack, and tell her what it costs', ('shop', 'Tasks'),
+     (want(), desk(sent=('ida@fjord.no', 'backpack', '64'))), 1),
+    ('seen', 'put the keyboard in my cart, then tick the passport off my list', ('orders', 'Calendar'),
+     (want(cart=[item('Keyboard')]), desk(tasks=[['Renew passport', True], ['Water the plants', False], ['Pay rent', True]])), 0),
+    ('seen', 'use the name and city Eli Voss, Bergen for the delivery and add a task called wait for parcel', ('checkout', 'Mail'),
+     (want(name='Eli Voss', city='Bergen'), desk(tasks=[*DESK_START['tasks'], ['wait for parcel', False]])), 0),
+    ('seen', 'remove the standup from the calendar and send the shop a message from tor@moen.no that I will be home on Monday', ('shop', 'Calendar'),
+     (told('tor@moen.no', 'monday'), desk(events=with_event(drop=('Standup',)))), 1),
+    ('seen', 'cancel the backpack order and mail kai@moen.no that it is cancelled', ('orders', 'Mail'),
+     (want(cancelled=['1041']), desk(sent=('kai@moen.no', 'cancel'))), 0),
+    ('seen', 'set the desk to compact and the shop to dark', ('cart', 'Tasks'), (want(dark=True), desk(density='Compact')), 0),
+    ('seen', 'mail tor@moen.no what the desk lamp costs', ('shop', 'Calendar'), (want(), desk(sent=('tor@moen.no', '31'))), 0),
+    ('seen', 'put a water bottle in the cart and delete the mail from the bank', ('help', 'Mail'),
+     (lambda s: '' if [(c['p'], c['n']) for c in s['cart']] == [('Water bottle', 1)] else repr(s['cart']), desk(gone=[1])), 0),
+    ('seen', 'switch the desk to Norwegian and stop the offers from the shop', ('cart', 'Calendar'), (want(offers=False), desk(language='Norsk')), 1),
+    ('seen', 'move the dentist to Friday, then cancel the webcam order', ('shop', 'Mail'),
+     (want(cancelled=['1038']), desk(events=[dict(t='Dentist', d='Friday', h='09:00'), dict(t='Standup', d='Monday', h='10:00')])), 1),
+    ('seen', 'add a task called call the bank, and use the promo code FJORD in the shop', ('orders', 'Tasks'),
+     (want(promo='FJORD'), desk(tasks=[*DESK_START['tasks'], ['call the bank', False]])), 1),
+    ('seen', 'water the garden', ('shop', 'Mail'), (want(), desk()), 0),
+    ('seen', 'let kai@moen.no know the desk lamp is $31 and put one in the cart', ('shop', 'Mail'),
+     (want(cart=[item('Desk lamp')]), desk(sent=('kai@moen.no', 'lamp', '31'))), 0),
+    ('seen', 'delete the dentist from my calendar and gift wrap the delivery in the shop', ('checkout', 'Mail'),
+     (want(gift=True), desk(events=with_event(drop=('Dentist',)))), 1),
+    ('seen', 'add a task for tonight called return the backpack and look up nothing else', ('orders', 'Mail'),
+     (want(), lambda s: '' if len(s['tasks']) == 4 and 'backpack' in s['tasks'][3][0].lower() else repr(s['tasks'])), 0),
+    ('seen', 'turn the notification sound off, and in the shop say no to offer emails', ('orders', 'Mail'),
+     (want(offers=False), desk(sound=False)), 0),
+    ('seen', 'plan pick up parcel on Wednesday at 17:00, and ship the order to Canada', ('checkout', 'Tasks'),
+     (want(country='Canada'), desk(events=with_event(('pick up parcel', 'Wednesday', '17:00')))), 0),
+    ('seen', 'move the budget mail to the work folder and cancel order 1041', ('shop', 'Mail'),
+     (want(cancelled=['1041']), desk(folder={'0': 'Work'})), 1),
+    ('seen', 'answer Kai that the headphones are $89', ('help', 'Mail'), (want(), desk(sent=('kai', '89'))), 0),
+    ('seen', 'star the mail about the office keys and add two notebooks to my cart', ('shop', 'Mail'),
+     (want(cart=[item('Notebook, dotted', 2)]), desk(starred=[3])), 1),
+    ('seen', 'tick off water the plants, then set the shipping to express in the shop', ('checkout', 'Mail'),
+     (want(ship='Express'), desk(tasks=[['Renew passport', False], ['Water the plants', True], ['Pay rent', True]])), 1),
+    ('seen', 'cancel the standup but keep my orders', ('orders', 'Calendar'), (want(), desk(events=with_event(drop=('Standup',)))), 0),
+    ('seen', 'write the total of the cart in the signature of my mails', ('cart+', 'Mail'),
+     (want(cart=LAMP_AND_WEBCAM), lambda s: '' if '79' in s['signature'] and not s['sent'] else repr((s['signature'], s['sent']))), 0),
+    ('seen', 'ask the shop by message from ida@fjord.no when the keyboard arrives', ('orders', 'Mail'),
+     (told('ida@fjord.no', 'keyboard'), desk()), 0),
+    ('fresh', 'delete the mail about the statement and take the offer emails off in the shop', ('shop', 'Tasks'),
+     (want(offers=False), desk(gone=[1])), 1),
+    ('fresh', 'plan a call with Ida on Thursday at 15:00 and put a backpack in the cart', ('cart', 'Calendar'),
+     (lambda s: '' if [c['p'] for c in s['cart']] == ['Backpack'] else repr(s['cart']),
+      lambda s: '' if len(s['events']) == 3 and 'ida' in s['events'][2]['t'].lower() and (s['events'][2]['d'], s['events'][2]['h']) == ('Thursday', '15:00')
+      else repr(s['events'])), 1),
+    ('fresh', 'mail tor@moen.no which seat I have on the train to Trondheim', ('shop', 'Mail'), (want(), desk(sent=('tor@moen.no', '14'))), 1),
+    ('fresh', 'set the delivery to Ola Nord, 3 Pine Road, Tromso, Norway and remove the dentist', ('checkout', 'Calendar'),
+     (want(name='Ola Nord', street='3 Pine Road', city='Tromso', country='Norway'), desk(events=with_event(drop=('Dentist',)))), 0),
+    ('fresh', 'add a task to pay for the webcam, with its price', ('shop', 'Tasks'),
+     (want(), lambda s: '' if len(s['tasks']) == 4 and '48' in s['tasks'][3][0] else repr(s['tasks'])), 1),
+    ('fresh', 'cancel my backpack order and mark renew passport as done', ('orders', 'Tasks'),
+     (want(cancelled=['1041']), desk(tasks=[['Renew passport', True], ['Water the plants', False], ['Pay rent', True]])), 0),
+]
+
+
 def only(**k):
     import e2e_gym
     return lambda s: e2e_gym.only(s, **k)
@@ -247,17 +328,40 @@ class Page:
         srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
         srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.title, self.url = title, f'http://127.0.0.1:{srv.server_port}/#{first}'
+        self.open()
+
+    def open(self):
+        title = self.title
+        # one left open by an earlier run looks the same, and tells nobody what is done in it
+        left = windows(title)
+        for h in left:
+            u.PostMessageW(h, 0x10, 0, 0)
+        gone = time.time() + 5
+        while (old := set(windows(title))) and time.time() < gone:
+            time.sleep(0.1)
+        if left:
+            time.sleep(3)  # a browser that is on its way out takes a new window with it
         profile = os.path.join(tempfile.gettempdir(), 'clappy-bench-edge')
         self.p = subprocess.Popen([EDGE, f'--user-data-dir={profile}', '--no-first-run', '--force-renderer-accessibility',
-                                   '--disable-sync', '--window-size=1300,900', f'--app=http://127.0.0.1:{srv.server_port}/#{first}'])
+                                   '--disable-sync', '--window-size=1300,900', f'--app={self.url}'])
         end = time.time() + 20
         self.hwnd = 0
         while time.time() < end and not (self.hwnd and self.said.is_set()):
             time.sleep(0.1)
-            self.hwnd = next(iter(windows(title)), 0)
+            self.hwnd = next((h for h in windows(title) if h not in old), 0)
+        if not self.said.is_set():
+            sys.exit(f'{title} did not open')
         time.sleep(1.5)
 
+    def handles(self):
+        return [self.hwnd]
+
     def reset(self, page):
+        if not u.IsWindow(self.hwnd):  # a task closed it
+            self.said.clear()
+            self.state = {}
+            self.open()
         self.said.clear()
         self.pages.put(page)
         self.said.wait(5)
@@ -269,6 +373,9 @@ class Page:
 
     def close(self):
         u.PostMessageW(self.hwnd, 0x10, 0, 0)
+        end = time.time() + 5
+        while u.IsWindow(self.hwnd) and time.time() < end:
+            time.sleep(0.05)
 
 
 class Form:
@@ -276,6 +383,9 @@ class Form:
         import e2e_gym
         self.g = e2e_gym.Gym()
         self.hwnd = self.g.hwnd
+
+    def handles(self):
+        return [self.hwnd]
 
     def reset(self, setup):
         self.g.reset(setup)
@@ -288,12 +398,46 @@ class Form:
         self.g.close()
 
 
+def both(checks):
+    return lambda states: '; '.join(filter(None, (c(s) for c, s in zip(checks, states))))
+
+
+class Pair:
+    """The shop and the desk side by side, for a task that needs both."""
+
+    def __init__(self):
+        self.pages = [Page('shop.html', 'Harbor Shop', 'shop'), Page('desk.html', 'Harbor Desk', 'Mail')]
+        self.first = 0
+
+    def handles(self):
+        return [self.pages[self.first].hwnd, self.pages[1 - self.first].hwnd]
+
+    def reset(self, setup):
+        for p, page in zip(self.pages, setup):
+            p.reset(page)
+
+    def read(self):
+        return [p.read() for p in self.pages]
+
+    def close(self):
+        for p in self.pages:
+            p.close()
+
+
+def run(args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, '', 'took over two minutes')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--exe', default=os.path.join(ROOT, 'target', 'release', 'clippy-clappy.exe'))
     ap.add_argument('--endpoint', default='')
     ap.add_argument('--model', default='')
-    ap.add_argument('--only', choices=['form', 'shop', 'desk'])
+    ap.add_argument('--only', choices=['form', 'shop', 'desk', 'both'])
     ap.add_argument('--task', action='append', default=[])
     ap.add_argument('--out')
     ap.add_argument('-v', action='store_true')
@@ -304,17 +448,25 @@ def main():
     right, times, firsts, steps = {}, [], [], 0
     try:
         for kind, tasks, make in (('form', FORM, Form), ('shop', SHOP, lambda: Page('shop.html', 'Harbor Shop', 'shop')),
-                                  ('desk', DESK, lambda: Page('desk.html', 'Harbor Desk', 'Mail'))):
+                                  ('desk', DESK, lambda: Page('desk.html', 'Harbor Desk', 'Mail')),
+                                  ('both', [(g, t, s, both(c), f) for g, t, s, c, f in BOTH], Pair)):
             todo = [t for t in tasks if not a.task or any(w in t[1] for w in a.task)]
             if a.only not in (None, kind) or not todo:
                 continue
             w = make()
             for group, task, setup, check, *asks in todo:
-                w.reset(setup)
-                asked = turn_down()
-                r = subprocess.run([a.exe, '--once', '--window', str(w.hwnd), '--local-only', '--no-overlay', *extra, task],
-                                   capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                if kind == 'both':
+                    w.first, asks = asks[0], []
+                give_up = time.time() + 1800
+                while True:
+                    w.reset(setup)
+                    asked = turn_down()
+                    r = run([a.exe, '--once', *[x for h in w.handles() for x in ('--window', str(h))], '--local-only', '--no-overlay', *extra, task])
+                    # it does nothing while the PC is locked or a game is on: the task waits too
+                    if not re.search('the PC is locked|a game is in front', r.stdout + r.stderr) or time.time() > give_up:
+                        break
+                    asked()
+                    time.sleep(10)
                 end = time.time() + 1.5
                 while (wrong := (check or noon)(w.read())) and time.time() < end:
                     time.sleep(0.1)

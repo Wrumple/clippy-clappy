@@ -7,18 +7,21 @@ set "Name" to words     pick a value in a drop-down; its choices are in brackets
 type in "Name": words   put the words in a text box, replacing what is there
 clear "Name"            empty a text box
 enter in "Name"         press Enter in a text box, for a search with no button
-go to "Window"          bring another open window or app here
+note: words             keep words from this window for another one
+go to "Window"          work on in another open window
 done                    every part of the task is done
 cant                    neither this list nor any page or menu in it could do the task
 
 Rules:
 - Give all the steps you are sure of, in order. Use the names in the list as they are written there. After a press that opens a page you have not seen, stop: the new list comes next. A menu item you know (Print, Undo, Copy) may follow its menu at once.
-- What is not in the list is often behind a page, tab or menu that is: print, save and open under File; undo and find under Edit; zoom and gridlines under View; rotate, flip and resize under Image; theme and email choices under Account or Settings; an order made earlier under Orders; writing to someone under Contact, Help or Account; delivery details and placing the order after Check out in the Cart. Press it to look.
+- What is not in the list is often behind a page, tab or menu that is: print, save and open under File; undo and find under Edit; zoom and gridlines under View; rotate, flip and resize under Image; theme and email choices under Account or Settings; an order made earlier under Orders; writing to someone under Contact, Help or Account; a promo code in the Cart; delivery details and placing the order after Check out there. Press it to look.
 - A thing may be named a little differently ("the grid" is "Gridlines"), and its colour, size or number may be set on its own page after it is opened. An item that is in the list is opened there, not searched for.
 - More than one of a thing: put the number in its quantity box when there is one.
 - To act on an item (delete a file, copy a picture), press the item first, then the button.
 - Type only what the task gives you. Never make up a name, an address or a number. Leave every other control as it is.
 - Send, order, buy, save, delete: only when the task says so. Do each thing once.
+- Under Other windows is what each has in it and what it says. The part of the task that belongs there is done there: go to it. What it says can be typed here.
+- Words on this page that are needed in another window: note them before you leave the page.
 - After the last part is done, say done and nothing more.
 ### user
 Window: Letter - Writer
@@ -110,6 +113,31 @@ Nothing is done yet.
 ### assistant
 need: a way to block it, likely on the Cards page
 press "Cards"
+### user
+Window: Invoice 12 - Books
+It says: Total $240 | Due Friday
+button "Print"
+Other windows: "Kim - Chat" (Message, Send). It says: See you soon
+
+Task: tell Kim the total of the invoice
+Nothing is done yet.
+### assistant
+need: the total here, then the chat
+note: the total is $240
+go to "Kim - Chat"
+### user
+Window: Kim - Chat
+text "Message" = ""
+button "Send"
+Other windows: "Invoice 12 - Books" (Print). It says: Total $240 | Due Friday
+
+Task: tell Kim when the invoice is due
+Nothing is done yet.
+### assistant
+need: write the day, Friday, and send it
+type in "Message": The invoice is due Friday
+press "Send"
+done
 ### user
 Window: Calculator
 button "Seven"

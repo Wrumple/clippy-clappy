@@ -66,6 +66,7 @@ set an API key for a cloud one.
 | "close notepad", "quit spotify", "close all chrome windows" | **No model.** The app's own windows, as their X button would (the app still asks to save) | about 20 ms |
 | "fill in the delivery for Ann Lee, 12 Elm Road, Bergen, Norway, with express shipping and gift wrap" | **Model** (Qwen3-VL-8B). It reads the window's controls and writes the steps, and they are done without the pointer | 0.9 to 2.4 s for the six fields, thinking included |
 | "move the dentist to Thursday at 14:30", "answer Kai that I am in on Sunday" | **Model** (Qwen3-VL-8B). Page by page, reading each one as it opens | 1 to 5 s a task |
+| "mail Nora the total of my shopping cart", "delete the bank mail and set the shop's delivery to overnight" | **Model** (Qwen3-VL-8B). A task over two open windows: what one says is carried to the other | 2 to 10 s a task |
 | "click the red circle" | **Model.** What has no control is found in a picture of the screen | 1.4 to 3.8 s a step |
 | "what does this say?" | **Model.** The front window's text and a picture | one reply |
 | "show me the camera", "place my name over my head", "play rock paper scissors" | **Model** for the game. A camera window, a label that follows your face, a round it referees from the picture | about 3 s a read |
@@ -247,17 +248,17 @@ GUI-Owl-1.5-4B Q4_K_M with the f16 mmproj on llama-server.
 | Pointing at 28 things on three crowded test pages, pictures 960 px wide | 23 of 28 right, 0.4 s each (640 px: 18 of 28) |
 | Model speed there, a 380-token text answered in 200 tokens | 168 tokens/s writing, 1.0 to 1.2 s in all |
 
-**Whole tasks** (`tests/bench/bench.py`, Qwen3-VL-8B Q4_K_M on the desktop's RX 7900 XT, while
-other jobs kept the PC busy). 57 tasks in three windows, each checked by what the window ended up
-holding, not by what the program said:
+**Whole tasks** (`tests/bench/bench.py`, Qwen3-VL-8B Q4_K_M on the desktop's RX 7900 XT, with a 30B
+model at work on the same card for part of the run). 99 tasks, each checked by what the window
+ended up holding, not by what the program said:
 
 | | |
 |---|---|
-| Right, the last three runs before this release (small fixes between them) | 54, 56 and 56 of 57 |
-| First run ever on a window it was not made with (mail, calendar, tasks, settings) | 15 of 16 |
-| A whole task, thinking included | 1.3, 1.5 and 2.1 s median; the last with a 30B model at work on the same card |
-| Steps carried out | 95, 85 and 59 a minute, thinking included |
-| One question to the model | 0.2 to 0.6 s |
+| In one window (a form, a web shop, a mail and calendar page) | 56 of 57 right |
+| Over two windows, what one says carried to the other | 34 of 42 right |
+| Of those, the last six, written after the work was done | 4 of 6 right |
+| A whole task, thinking included | 1.1 s median in one window, 7.4 s over two |
+| One question to the model | 0.2 to 0.6 s with the card to itself |
 
 Cloud assistants that work a computer publish other numbers for other tasks, and none of them was
 run on these. What can be said: this one runs on your PC, sends nothing out, and leaves your
@@ -266,7 +267,8 @@ mouse alone.
 **Where it is weak.** A thing with no control behind it ("click the red icon", a drawing, a game)
 is found in the picture, and that is much less reliable: with the reflexes and the planner off
 (`--no-reflex`) the 4B model alone gets 15 of 45 practice-form tasks right. The planner sometimes
-adds one too many, and a task over several apps is little tested. The camera games are tested on pictures,
+adds one too many, and a task over two windows still goes wrong more often than one in a single
+window. The camera games are tested on pictures,
 not yet on a person at a webcam. A bigger or a cloud model does better and costs more.
 
 ## Safety: what it does, and where it stops
@@ -317,7 +319,7 @@ git clone https://github.com/Wrumple/clippy-clappy
 cd clippy-clappy
 cargo build --release                        # the program lands in target\release
 cargo test                                   # unit tests, a few seconds, nothing on screen
-python tests\bench\bench.py                  # 57 real tasks in their own windows, scored; needs the 8B model
+python tests\bench\bench.py                  # 99 real tasks in their own windows, scored; needs the 8B model
 cargo clippy --all-targets -- -D warnings    # the Rust linter, no relation
 ```
 

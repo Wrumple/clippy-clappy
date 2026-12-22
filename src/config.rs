@@ -118,8 +118,9 @@ pub struct RunConfig {
     pub initial_prompt: Option<String>,
     /// Optional explicit window handle (`--inspect-hwnd <N>`) to inspect and TLDR directly.
     pub inspect_hwnd: Option<isize>,
-    /// Do the task in this window (`--window <hwnd>`), covered or not, without the pointer.
-    pub window: Option<isize>,
+    /// Do the task in these windows and no other (`--window <hwnd>`, more than once for a task
+    /// over several), covered or not, without the pointer. It starts in the first.
+    pub windows: Vec<isize>,
     /// What the caller has picked on the screen, for "circle this" (`--rpc`: `"rect"`).
     pub pick: Option<crate::capture::Rect>,
 }
@@ -153,7 +154,7 @@ impl Default for RunConfig {
             once: false,
             initial_prompt: None,
             inspect_hwnd: None,
-            window: None,
+            windows: Vec::new(),
             pick: None,
         }
     }

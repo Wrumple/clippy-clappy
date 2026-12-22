@@ -167,7 +167,7 @@ pub fn stop_local_server() -> Result<(), String> {
 /// cloud vision model and runs the hybrid Magnetic-Snap + Zoom-Refine control loop.
 pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     if cfg.once
-        && cfg.window.is_some()
+        && !cfg.windows.is_empty()
         && let Some(prompt) = &cfg.initial_prompt
     {
         return run_in_window(&cfg, prompt);
@@ -1970,9 +1970,9 @@ fn run_planner(
         tk.arm_hands_off();
         out.stopped.map_or(Ok(()), Err)
     };
-    let background = cfg.window.is_some();
+    let background = !cfg.windows.is_empty();
     let mut desk = planner::WinDesk::new(
-        cfg.window,
+        &cfg.windows,
         tk,
         &cfg.extra_private,
         cfg.dry_run,

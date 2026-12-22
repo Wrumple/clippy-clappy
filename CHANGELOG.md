@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.19.0
+
+One task over several windows.
+
+- **"mail Nora the total of my shopping cart", "delete the bank mail and set the shop's delivery to
+  overnight".** While it works in one window it is told what the others hold and say, so a price, a
+  seat or a date is carried over without asking you. When the window in front can't do the task it
+  looks for one that can, and only among windows that have words of the task in them.
+- **`--window` can be given more than once.** The task stays in those windows and starts in the
+  first; your pointer and keyboard are left alone.
+- **A browser behind other windows no longer answers late.** A browser stops drawing a page nobody
+  can see, and its controls go stale with it. When a step needs such a window it is brought out from
+  under the others, without the keyboard focus.
+- **Prices belong to their products.** Words under or beside a link are read with it. Before, a list
+  of ten products and ten prices was two lists, and it could name the wrong price.
+- **It takes away only what you said.** "move the dentist to Friday, then cancel the webcam order"
+  could delete the dentist, since the task did say "cancel". Each delete or cancel is now checked
+  against the very thing it is about. The X of a window is pressed only when you ask to close
+  something, and a switch or a star you did not speak of is left alone.
+- **It does not forget a part.** A step whose control was not there is told where that control was
+  seen, and "done" is not taken for an answer while such a step or its words are still open.
+- **"tick it off" turns it on,** and a switch it has set for you is not set back.
+- **Other names are understood.** "Remove" finds "Delete event", "basket" finds "cart", "Settings"
+  finds the account page.
+- **Drop-downs on a web page work in the background.** A browser opens one only in the window that is
+  in use, so in any other the choice was never made. The keyboard still stays where you have it.
+- **Amounts are set before the button is pressed:** "two notebooks" no longer puts one in the cart.
+- **Benchmark:** 42 tasks that need two windows, 99 in all.
+
 ## 0.18.0
 
 Whole tasks. It works out the steps itself and does them without your mouse.

@@ -113,13 +113,25 @@ pub struct Control {
     /// On screen with a real size (a closed menu's items are listed but not visible).
     pub visible: bool,
     pub enabled: bool,
-    /// What a text box or drop-down holds, when it was read ([`Read::state`]).
+    /// What a text box or drop-down holds, when it was read ([`Read::state`]). A link or a list
+    /// item: the words that stand with it (its price, its date).
     pub value: Option<String>,
     /// A switch or box: on. An option, row or tab: picked. Only with [`Read::state`].
     pub on: Option<bool>,
     /// Has an on/off state of its own (a switch drawn as a button too). With [`Read::state`].
     pub toggles: bool,
+    /// The window it was read in.
+    top: isize,
     el: IUIAutomationElement,
+}
+
+/// Words that come right after a link or a list item and stand under it or in its line are
+/// about it: the price of a product, the date of a mail.
+fn stands_with(c: &Control, text: &windows::Win32::Foundation::RECT) -> bool {
+    let (r, h) = (c.rect, c.rect.h().max(12));
+    let under = (text.left - r.l).abs() <= h && (-4..=h).contains(&(text.top - r.b));
+    let in_line = text.top < r.b && text.bottom > r.t && (0..=h * 12).contains(&(text.left - r.r + 4));
+    matches!(c.kind, Kind::Link | Kind::ListItem) && c.visible && (under || in_line)
 }
 
 /// Carries a UI Automation object to another thread of the same multithreaded apartment.
@@ -140,6 +152,16 @@ fn bounded(what: impl FnOnce() -> bool + Send + 'static) -> bool {
 }
 
 impl Control {
+    /// The X in the corner of its window: it ends the window, whatever a page calls "Close".
+    pub fn closes_window(&self) -> bool {
+        let mut w = windows::Win32::Foundation::RECT::default();
+        self.kind == Kind::Button
+            && self.name.to_ascii_lowercase().starts_with("close")
+            && unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(self.top as *mut _), &mut w) }.is_ok()
+            && (w.right - self.rect.r).abs() < 24
+            && (self.rect.t - w.top).abs() < 24
+    }
+
     pub fn center(&self) -> (i32, i32) {
         ((self.rect.l + self.rect.r) / 2, (self.rect.t + self.rect.b) / 2)
     }
@@ -340,7 +362,7 @@ impl Control {
             if bounded(move || {
                 let far = far;
                 unsafe { far.0.SetValue(&windows::core::BSTR::from(want.as_str())) }.is_ok()
-            }) && holds(120)
+            }) && holds(if ground::window_class(HWND(self.top as *mut _)).starts_with("Chrome_WidgetWin") { 1_500 } else { 120 })
             {
                 return true;
             }
@@ -637,7 +659,8 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
     let find_ms = t0.elapsed().as_millis();
     let uia = automation()?;
     let mut controls: Vec<Control> = Vec::new();
-    let mut texts: Vec<(String, windows::Win32::Foundation::RECT)> = Vec::new();
+    // with how many controls came before it
+    let mut texts: Vec<(String, windows::Win32::Foundation::RECT, usize)> = Vec::new();
     let mut headings: Vec<String> = Vec::new();
     unsafe {
         let cache = uia.CreateCacheRequest().ok()?;
@@ -723,7 +746,7 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
                         if heading && headings.len() < 3 && !headings.contains(&text) {
                             headings.push(text.clone());
                         }
-                        texts.push((text, el.CachedBoundingRectangle().unwrap_or_default()));
+                        texts.push((text, el.CachedBoundingRectangle().unwrap_or_default(), controls.len()));
                     }
                     continue;
                 }
@@ -763,7 +786,7 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
                             .map(|b| b.to_string());
                     }
                 }
-                controls.push(Control { name, kind, rect, visible, enabled, value, on, toggles, el });
+                controls.push(Control { name, kind, rect, visible, enabled, value, on, toggles, top: fg.hwnd, el });
             }
         }
     }
@@ -790,10 +813,21 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
         })
     };
     let mut words: Vec<String> = Vec::new();
-    for (t, r) in texts {
-        if !on_a_control(&r) && !headings.contains(&t) && !words.contains(&t) {
-            words.push(t);
+    let mut beside: Vec<(usize, String)> = Vec::new();
+    for (t, r, before) in texts {
+        if on_a_control(&r) || headings.contains(&t) {
+            continue;
         }
+        let owner = before.checked_sub(1).filter(|&i| stands_with(&controls[i], &r) && beside.iter().filter(|b| b.0 == i).count() < 2);
+        match owner {
+            Some(i) => beside.push((i, t)),
+            None if !words.contains(&t) => words.push(t),
+            None => {}
+        }
+    }
+    for (i, t) in beside {
+        let held = &mut controls[i].value;
+        *held = Some(held.take().map_or(t.clone(), |v| format!("{v}, {t}")));
     }
     Some(Snapshot { controls, title: fg.title, process: fg.process, hwnd: fg.hwnd, texts: words, headings })
 }
