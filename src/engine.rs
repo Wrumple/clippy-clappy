@@ -457,11 +457,9 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
 
     let (steer_tx, steer_rx) = mpsc::channel::<String>();
     let _composer = if !cfg.once && cfg.use_composer {
-        Some(FloatingComposer::start(
-            monitor.rect,
-            monitor.scale,
-            steer_tx.clone(),
-        ))
+        // Started without a terminal (at sign-in), nobody reads what is printed.
+        let ov_bar = ov.clone();
+        Some(FloatingComposer::start(monitor.rect, monitor.scale, steer_tx.clone(), move |line| ov_bar.set_caption(line)))
     } else {
         None
     };

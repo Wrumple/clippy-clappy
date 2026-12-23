@@ -276,6 +276,11 @@ struct Asked {
     of: Option<(usize, String)>,
 }
 
+/// How long after the first window a second one of the same double click may come.
+fn second_window(first_took: Duration) -> Duration {
+    (first_took * 3 / 2 + Duration::from_millis(800)).min(Duration::from_secs(10))
+}
+
 fn newest(dir: &Path, deep: u32) -> Option<SystemTime> {
     let own = std::fs::metadata(dir).ok()?.modified().ok();
     let inside = std::fs::read_dir(dir).ok()?.flatten().take(400).filter_map(|e| {
@@ -410,6 +415,10 @@ impl Hunt {
         Ok(())
     }
 
+    fn asked_to_pause(&self) -> bool {
+        self.opt.pause_while.as_ref().is_some_and(|f| f.exists())
+    }
+
     fn told_to_stop(&self) -> bool {
         self.dir.join("STOP").exists() || app::left_alone()
     }
@@ -465,7 +474,9 @@ impl Hunt {
                 return Ok(if code == 0 { After::Ended } else { After::Crashed(crash) });
             }
             let seen = Seen::new(&app);
-            if seen.front.is_some() && !seen.things.is_empty() {
+            // The frame is there first; what a web view shows comes later.
+            let bare = end - Instant::now().min(end) > Duration::from_secs(32) && seen.is_bare();
+            if seen.front.is_some() && !seen.things.is_empty() && !bare {
                 if last.as_ref().is_some_and(|l| l.keys() == seen.keys()) {
                     break seen;
                 }
@@ -706,6 +717,8 @@ impl Hunt {
         let mut t = Instant::now();
         let mut again = matches!(step, Step::Press(p) if p.kind != Kind::MenuItem);
         let mut last: Option<Seen> = None;
+        let tops = |s: &Seen| s.windows.iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        let (mut open, mut opened) = (tops(&before), t);
         let (after, changed) = loop {
             std::thread::sleep(Duration::from_millis(110));
             let seen = match self.look() {
@@ -724,8 +737,15 @@ impl Hunt {
             let empty = seen.front.is_some() && seen.things.is_empty() && seen.labels.is_empty() && t.elapsed() < Duration::from_secs(6);
             let stands = !empty && last.as_ref().is_some_and(|l| differs(l, &seen, &self.book.restless).is_empty());
             let waited = t.elapsed();
-            // The second of two clicks may still be on its way to a second window.
-            let quiet = Duration::from_millis(if matches!(step, Step::Twice(_)) { 2_200 } else { 330 });
+            if tops(&seen) != open {
+                (open, opened) = (tops(&seen), Instant::now());
+            }
+            // The second of two clicks may still be on its way to a second window. A program that
+            // asks for something before it opens one does so twice, one after the other: the wait
+            // for the second is as long again as the first took.
+            let twice = matches!(step, Step::Twice(_));
+            let quiet = Duration::from_millis(if twice { 2_200 } else { 330 });
+            let stands = stands && (!twice || opened == t || opened.elapsed() > second_window(opened - t));
             if stands && ((changed && !busy && waited > quiet) || (!changed && !busy && waited > Duration::from_millis(2_500)) || waited > Duration::from_secs(20)) {
                 // Nothing came of a click: before it is called dead it is told to press itself.
                 if !changed
@@ -942,9 +962,19 @@ impl Hunt {
     /// Everything to try on the screen as it is.
     fn choices(&self, i: usize) -> Vec<Try> {
         let s = &self.book.screens[i];
+        let opens: HashSet<String> = s
+            .ways
+            .iter()
+            .filter_map(|(steps, _)| match &steps[..] {
+                [Step::Press(p)] => self.now.find(p).map(|(x, _)| format!("twice|{}", x.key())),
+                _ => None,
+            })
+            .collect();
         let held = |t: &Thing| !s.vetted.contains(&t.key()) || s.held.contains_key(&t.key());
         let mut all = tries(&self.now, &held);
         all.extend(pairs(&self.now, &s.stays, &held));
+        // A button that opened a window is pressed twice next: a short hunt gets to it too.
+        all.sort_by_key(|t| !opens.contains(&t.id));
         all
     }
 
@@ -1122,11 +1152,12 @@ impl Hunt {
             }
         }
         // Whoever fixes it, and every replay after, is spared the steps that do not matter.
+        let mut cut = Ok(());
         if let Some(p) = &mut proof
             && p.steps.len() > 2
         {
             let steps = p.steps.clone();
-            step::fewer(steps, 10, |less| {
+            cut = step::fewer(steps, 10, |less| {
                 if self.over() {
                     return Ok(None);
                 }
@@ -1141,7 +1172,8 @@ impl Hunt {
                         None
                     }
                 })
-            })?;
+            })
+            .map(|_| ());
         }
         let (state, steps, tree, trace) = match proof {
             Some(p) => (State::Proven, p.steps, p.tree, p.trace),
@@ -1151,7 +1183,8 @@ impl Hunt {
         self.keep(f, steps, tree, trace, state);
         self.app = None;
         self.at = None;
-        Ok(())
+        // Proven is proven, also when the hunt has to end in the middle of the shortening.
+        cut
     }
 
     fn keep(&mut self, f: Found, steps: Vec<Step>, tree: String, trace: String, state: State) {
@@ -1274,7 +1307,7 @@ impl Hunt {
         {
             self.receive(work.bug, answer)?;
         }
-        if self.work.is_none() && self.may_send() {
+        if self.work.is_none() && self.may_send() && !self.asked_to_pause() {
             self.send()?;
         }
         Ok(())
@@ -1546,7 +1579,17 @@ impl Hunt {
         self.say("The rest waits for the agent; the next hunt builds and tries what it made.");
         let resting = self.dir.join(RESTING);
         std::fs::write(&resting, std::process::id().to_string()).map_err(|e| e.to_string())?;
+        let mut free = Instant::now();
         while !self.told_to_stop() && w.since.elapsed() < Duration::from_secs(1_260) {
+            if !self.asked_to_pause() {
+                free = Instant::now();
+            } else if self.opt.yield_after.is_some_and(|most| free.elapsed() > most) {
+                // It goes with this process. A try that was cut off is none.
+                let b = &mut self.book.bugs[w.bug];
+                (b.sent, b.state) = (b.sent.saturating_sub(1), State::Proven);
+                self.say("The agent was ended to make room as well; the next hunt sends the bug again.");
+                break;
+            }
             if let Some(answer) = w.done() {
                 if let Ok(said) = answer {
                     let sent = self.book.bugs[w.bug].sent;
@@ -1565,17 +1608,16 @@ impl Hunt {
             self.app = None;
             return Ok(None);
         };
-        let tried = &self.book.screens[at].tried;
-        if let Some(t) = self.choices(at).into_iter().find(|t| !tried.contains(&t.id)) {
+        if let Some(t) = self.choices(at).into_iter().find(|t| !self.book.done(at, &t.id)) {
             return Ok(Some(t));
         }
         // What was listed once and is not to be had now (greyed out since) is not waited for.
+        let rest: Vec<String> = self.book.screens[at].todo.iter().filter(|id| !self.book.done(at, id)).cloned().collect();
         let s = &mut self.book.screens[at];
-        let rest: Vec<String> = s.todo.difference(&s.tried).cloned().collect();
         if !rest.is_empty() {
             s.lost += 1;
             if s.lost >= 3 {
-                s.tried.extend(rest);
+                s.missed.extend(rest);
             }
         }
         if let Some(way) = self.book.way_to_work(at) {
@@ -1841,6 +1883,14 @@ fn end_process(pid: u32) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_second_window_is_waited_for_as_long_as_the_first_took_and_no_minute() {
+        let ms = Duration::from_millis;
+        assert!(second_window(ms(1_500)) > ms(1_500 + 800), "asked for one after the other");
+        assert!(second_window(ms(100)) < ms(1_000));
+        assert_eq!(second_window(ms(60_000)), ms(10_000));
+    }
 
     #[test]
     fn a_spec_says_what_is_wrong_with_it() {

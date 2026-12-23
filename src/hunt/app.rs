@@ -145,6 +145,11 @@ pub struct Win {
     pub captioned: bool,
 }
 
+/// The browser Windows lends a program to draw its own window with: part of the program.
+fn draws_it(process: &str) -> bool {
+    process.eq_ignore_ascii_case("msedgewebview2.exe")
+}
+
 /// What starts it.
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
@@ -275,7 +280,7 @@ impl App {
         self.pids()
             .into_iter()
             .filter_map(|p| Some((p, process_name(p)?)))
-            .filter(|(p, n)| *p != self.child.id() && n.to_lowercase() != own)
+            .filter(|(p, n)| *p != self.child.id() && n.to_lowercase() != own && !draws_it(n))
             .collect()
     }
 
@@ -484,6 +489,12 @@ mod tests {
         assert_eq!(quoted(r"C:\a b\"), r#""C:\a b\\""#);
         assert_eq!(quoted(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quoted(""), "\"\"");
+    }
+
+    #[test]
+    fn a_web_view_is_part_of_the_program_and_a_browser_is_not() {
+        assert!(draws_it("msedgewebview2.exe") && draws_it("MSEdgeWebView2.exe"));
+        assert!(!draws_it("msedge.exe") && !draws_it("explorer.exe"));
     }
 
     #[test]

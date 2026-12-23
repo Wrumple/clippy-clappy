@@ -319,6 +319,15 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
+/// What the user has to know about the command bar's key: nothing when it is the usual one.
+fn hotkey_line(bound: Option<&str>, usual: &str) -> Option<String> {
+    match bound {
+        Some(key) if key == usual => None,
+        Some(key) => Some(format!("Command bar: {key}")),
+        None => Some("Command bar: no free hotkey".into()),
+    }
+}
+
 pub struct FloatingComposer {
     hwnd_raw: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     last_target: std::sync::Arc<std::sync::atomic::AtomicIsize>,
@@ -331,7 +340,8 @@ impl FloatingComposer {
         self.last_target.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub fn start(monitor: Rect, dpi_scale_pct: u32, tx: mpsc::Sender<String>) -> Self {
+    /// `tell` gets a line for the user when the usual hotkey is another program's.
+    pub fn start(monitor: Rect, dpi_scale_pct: u32, tx: mpsc::Sender<String>, tell: impl Fn(String) + Send + 'static) -> Self {
         let hwnd_raw = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let last_target = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -474,6 +484,9 @@ impl FloatingComposer {
                         Some(label) => eprintln!("[composer] ready ({label})"),
                         None => eprintln!("[composer] all command-bar hotkeys are already registered by other apps"),
                     }
+                    if let Some(line) = hotkey_line(bound, candidates[0].2) {
+                        tell(line);
+                    }
                     h2.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
                     if s2.load(std::sync::atomic::Ordering::SeqCst) {
                         let _ = DestroyWindow(hwnd);
@@ -524,6 +537,13 @@ impl Drop for FloatingComposer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_key_that_is_not_the_usual_one_is_told() {
+        assert_eq!(hotkey_line(Some("Ctrl+Alt+Space"), "Ctrl+Alt+Space"), None);
+        assert_eq!(hotkey_line(Some("Ctrl+Alt+K"), "Ctrl+Alt+Space").as_deref(), Some("Command bar: Ctrl+Alt+K"));
+        assert_eq!(hotkey_line(None, "Ctrl+Alt+Space").as_deref(), Some("Command bar: no free hotkey"));
+    }
+
     /// The real bar, driven by its own messages: `cargo test --lib composer_live -- --ignored`
     /// with `CLAPPY_SHOT=<dir>` writes what it looks like. Run it on a hidden desktop: the bar
     /// takes the keyboard while it is shown.
@@ -535,7 +555,7 @@ mod tests {
             windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
         };
         let (tx, rx) = mpsc::channel();
-        let bar = FloatingComposer::start(Rect::new(0, 0, 1280, 720), 100, tx);
+        let bar = FloatingComposer::start(Rect::new(0, 0, 1280, 720), 100, tx, |_| {});
         let t0 = Instant::now();
         while bar.hwnd_raw.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             assert!(t0.elapsed() < Duration::from_secs(3), "no window");

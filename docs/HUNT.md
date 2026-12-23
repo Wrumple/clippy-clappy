@@ -45,7 +45,8 @@ far it goes. One agent works at a time, and has three tries at a bug.
 On a PC that others use too, run it in short pieces: every hunt goes on where the last one ended.
 `--yield-after 20` ends it when the `--pause-while` file has been there for 20 seconds, and does not keep
 the PC busy for an agent: the program is closed, the agent finishes, and the next hunt builds and tries
-what it made.
+what it made. While the file is there no agent is started, and one that works is ended after the same time;
+the bug is sent again later.
 
 ## What it finds
 
@@ -93,6 +94,12 @@ reads the code are listed in the report, and Claude writes checks for them like 
 `%LOCALAPPDATA%\ClippyClappy\hunts\<name>` (or `--hunt-dir`): `report.md` with the numbers, the bugs and
 what was tried on each screen; `bugs\<n>` with the steps, the window's controls, a picture when the
 program has one on a hidden desktop, the prompts, the answers and the changes; `log.txt`.
+
+## Measured
+
+`python tests/hunt/planted.py` hunts a small Windows Forms program with 12 bugs put in on purpose and one
+button that deletes. Version 0.26.3, without Claude, in three short pieces: 12 of 12 found and shown again,
+no false alarm, the button left alone, 293 steps, 7 minutes of testing.
 
 ## Where it is weak
 

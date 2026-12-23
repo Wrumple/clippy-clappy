@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.26.4
+
+- **`--yield-after` ends a fix agent too** when the file stays, and none is started while it is there. The bug is sent again later, and the lost try is not counted.
+- **`--hunt` leaves folders alone.** A window that picks a folder was not known for a file window: "New folder" in it could have been pressed among your own. Any window that shows Windows' folder view now only gets Cancel, unless it asks for a file name.
+- **`--hunt` waits for a second window that takes its time.** A program that asks for something before it opens a window opens the second one of a double click later than it was looked for. The wait is now as long again as the first window took, and a button that opened a window is pressed twice right away.
+- **`--hunt` tests programs that draw with a web view** (Wails, Tauri, WebView2). The view's own processes were taken for a program it had started, and ended.
+- **`--hunt` knows the views of one window apart.** In a program with a bar of buttons down its side, "Settings" and "Library" were one screen to it, and what only one of them has was given up. Now three controls of its own make a view a screen, the bar is tried once and not again in each view, and what could not be reached a second time is counted as not tried.
+- **The command bar's key is shown when it is not Ctrl+Alt+Space**, or when no key was free. It was only printed, and a start at sign-in has nowhere to print.
+
 ## 0.26.3
 
 - **`--hunt` in short pieces, for a PC that others use too.** Every hunt goes on where the last one ended: the settings it tried, its checks, the build it is on, and what it was in the middle of. `--yield-after 20` ends it when the `--pause-while` file has been there for 20 seconds, and closes the program while an agent still works; the next hunt builds and tries what the agent made.

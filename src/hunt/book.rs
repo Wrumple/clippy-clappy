@@ -25,6 +25,8 @@ pub struct Screen {
     /// What there is to try, and what of it was.
     pub todo: BTreeSet<String>,
     pub tried: BTreeSet<String>,
+    /// What was listed here once and was not to be had again.
+    pub missed: BTreeSet<String>,
     /// Controls left alone, and why.
     pub held: BTreeMap<String, String>,
     /// Claude has been asked what to leave alone, for these controls.
@@ -135,6 +137,17 @@ impl Bug {
     }
 }
 
+fn is_message(s: &Screen) -> bool {
+    s.keys.iter().any(|k| k.starts_with("says|"))
+}
+
+/// A control that belongs to one view: a check box or a row may be one more of a growing list.
+fn is_own(key: &str) -> bool {
+    use crate::controls::Kind;
+    let kind = key.split('|').next().and_then(Kind::named);
+    matches!(kind, Some(Kind::Button | Kind::Text | Kind::Combo | Kind::Radio | Kind::Tab | Kind::Link))
+}
+
 /// Numbers a report is made of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -173,6 +186,9 @@ impl Book {
         let (window, keys) = (seen.window_key(), seen.keys());
         let best = (0..self.screens.len())
             .filter(|&i| self.screens[i].window == window)
+            // One window with a bar of buttons down its side shows many screens: a few controls
+            // of its own make a view another one, however much of the bar is the same.
+            .filter(|&i| keys.difference(&self.screens[i].keys).filter(|k| is_own(k)).count() < 3)
             .map(|i| (i, alike(&self.screens[i].keys, &keys)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .filter(|(_, a)| *a >= 0.7);
@@ -208,7 +224,15 @@ impl Book {
     }
 
     pub fn left(&self, screen: usize) -> usize {
-        self.screens[screen].todo.difference(&self.screens[screen].tried).count()
+        self.screens[screen].todo.iter().filter(|id| !self.done(screen, id)).count()
+    }
+
+    /// It was tried here, or in another state of the same window. Not so for the rows of a list
+    /// and the buttons of a message: those are other ones each time.
+    pub fn done(&self, screen: usize, id: &str) -> bool {
+        let s = &self.screens[screen];
+        let shared = || !id.starts_with("press|row") && !is_message(s) && self.screens.iter().any(|o| o.window == s.window && !is_message(o) && o.tried.contains(id));
+        s.tried.contains(id) || s.missed.contains(id) || shared()
     }
 
     /// The first step of the shortest way from a screen to one where something is left to try.
@@ -242,6 +266,7 @@ impl Book {
         (self.settled, self.rounds, self.pass_build) = (0, 0, self.build);
         for s in &mut self.screens {
             s.tried.clear();
+            s.missed.clear();
             s.lost = 0;
         }
     }
@@ -262,7 +287,7 @@ impl Book {
             .iter()
             .map(|s| {
                 let ways: Vec<Value> = s.ways.iter().map(|(steps, to)| json!({"steps": list_json(steps), "to": to})).collect();
-                json!({"title": s.title, "window": s.window, "keys": set(&s.keys), "route": list_json(&s.route), "todo": set(&s.todo), "tried": set(&s.tried), "held": s.held,
+                json!({"title": s.title, "window": s.window, "keys": set(&s.keys), "route": list_json(&s.route), "todo": set(&s.todo), "tried": set(&s.tried), "missed": set(&s.missed), "held": s.held,
                     "vetted": set(&s.vetted), "stays": set(&s.stays), "alive": set(&s.alive), "ways": ways, "first": s.first.as_ref().map(|r| list_json(r)), "lost": s.lost, "tree": s.tree})
             })
             .collect();
@@ -294,6 +319,7 @@ impl Book {
                 first: list_from(&s["first"]),
                 todo: set(&s["todo"]),
                 tried: set(&s["tried"]),
+                missed: set(&s["missed"]),
                 held: s["held"].as_object()?.iter().map(|(k, v)| (k.clone(), text(v))).collect(),
                 vetted: set(&s["vetted"]),
                 stays: set(&s["stays"]),
@@ -363,9 +389,28 @@ impl Book {
         self.bugs.iter().filter(|b| b.state == state).count()
     }
 
+    /// Things tried, things there are, and things that were not to be had again. What several
+    /// states of a window share counts once.
+    pub fn tally(&self) -> (usize, usize, usize) {
+        let mut all: BTreeMap<(String, &String), bool> = BTreeMap::new();
+        let mut missed: BTreeSet<(String, &String)> = BTreeSet::new();
+        for (i, s) in self.screens.iter().enumerate() {
+            for id in &s.todo {
+                let own = id.starts_with("press|row") || is_message(s);
+                let key = (if own { i.to_string() } else { s.window.clone() }, id);
+                *all.entry(key.clone()).or_default() |= s.tried.contains(id);
+                if s.missed.contains(id) {
+                    missed.insert(key);
+                }
+            }
+        }
+        missed.retain(|k| !all[k]);
+        (all.values().filter(|t| **t).count(), all.len(), missed.len())
+    }
+
     pub fn summary(&self, name: &str, branch: Option<&str>) -> String {
         let c = &self.counts;
-        let (todo, left) = self.screens.iter().enumerate().fold((0, 0), |a, (i, s)| (a.0 + s.todo.len(), a.1 + self.left(i)));
+        let (tried, todo, missed) = self.tally();
         let held: BTreeSet<&String> = self.screens.iter().flat_map(|s| s.held.iter()).filter(|h| h.1 != FRAME).map(|h| h.0).collect();
         let mut out = format!(
             "# Hunt: {name}\n\n{} screens, {} steps in {} starts, {} min. {} of {todo} things tried in this pass, {} controls left alone.\n\
@@ -374,7 +419,7 @@ impl Book {
             c.steps,
             c.starts,
             c.seconds / 60,
-            todo - left,
+            tried,
             held.len(),
             self.bugs.len(),
             self.count(State::Fixed),
@@ -386,6 +431,9 @@ impl Book {
             c.prompts,
             c.replays
         );
+        if missed > 0 {
+            out.push_str(&format!("{missed} things could not be reached a second time and were not tried.\n"));
+        }
         if let Some(b) = branch.filter(|_| self.count(State::Fixed) > 0) {
             out.push_str(&format!("The fixes are on the branch {b}.\n"));
         }
@@ -404,7 +452,7 @@ impl Book {
         out.push_str("\n| Screen | Tried | Left alone |\n|---|---|---|\n");
         for (i, s) in self.screens.iter().enumerate() {
             let held: Vec<String> = s.held.iter().filter(|h| h.1 != FRAME).map(|(k, why)| format!("{} ({why})", k.split('|').rfind(|p| !p.is_empty()).unwrap_or(k).replace('|', "/"))).collect();
-            out.push_str(&format!("| {} | {} of {} | {} |\n", s.title.replace('|', "/"), s.todo.len() - self.left(i), s.todo.len(), held.join(", ")));
+            out.push_str(&format!("| {} | {} of {} | {} |\n", s.title.replace('|', "/"), s.todo.len() - self.left(i) - s.missed.difference(&s.tried).count(), s.todo.len(), held.join(", ")));
         }
         out
     }
@@ -440,6 +488,30 @@ mod tests {
         assert_eq!(b.next_screen(), Some(1), "a new build is tried again");
         b.screens[1].lost = 3;
         assert_eq!(b.next_screen(), None, "a screen that can't be reached is not waited for");
+    }
+
+    #[test]
+    fn views_of_one_window_are_screens_of_their_own_and_share_its_bar() {
+        let bar = ["Library", "Search", "Players", "Teams", "Compare", "Report", "Settings", "About", "Heatmap", "Tendencies", "Add folder", "Match one", "Match two", "Match three"];
+        let view = |own: &[(Kind, &str)]| {
+            let all = bar.iter().map(|n| (Kind::Button, *n)).chain(own.iter().copied()).map(|(k, n)| thing(k, n, (0, 0))).collect();
+            screen("App", all)
+        };
+        let mut b = Book::default();
+        assert_eq!(b.place(&view(&[]), &[]), (0, true));
+        assert_eq!(b.place(&view(&[(Kind::Button, "Undo")]), &[]), (0, false), "one more button is the same view");
+        assert_eq!(b.place(&view(&[(Kind::Check, "a.exe"), (Kind::Check, "b.exe"), (Kind::Check, "c.exe")]), &[]), (0, false), "a list grew");
+        assert_eq!(b.place(&view(&[(Kind::Text, "Trade window"), (Kind::Button, "Import folder"), (Kind::Button, "Import zip")]), &[]), (1, true));
+        b.screens[0].tried = BTreeSet::from(["press|button||search".into(), "press|row 1|".into()]);
+        b.screens[1].todo = BTreeSet::from(["press|button||search".into(), "press|row 1|".into(), "press|button||import zip".into()]);
+        assert_eq!(b.left(1), 2, "the bar was tried; the rows are other rows");
+        b.screens[1].missed.insert("press|button||import zip".into());
+        assert_eq!((b.left(1), b.left(0)), (1, 0));
+        b.screens[1].keys.insert("says|gone".into());
+        assert_eq!(b.left(1), 2, "a message is answered each time");
+        b.screens[1].keys.remove("says|gone");
+        b.screens[0].todo = b.screens[0].tried.clone();
+        assert_eq!(b.tally(), (2, 4, 1), "the search button once, a row of each view, and one out of reach");
     }
 
     #[test]

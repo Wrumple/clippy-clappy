@@ -102,6 +102,27 @@ pub struct Seen {
     live: Vec<Control>,
 }
 
+/// It shows folders of the PC, as the windows that pick a file or a folder do. Those are the
+/// user's own, and "New folder" in it makes a real one: nothing in it is pressed but Cancel.
+fn lists_folders(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::core::BOOL;
+    unsafe extern "system" fn visit(h: HWND, found: LPARAM) -> BOOL {
+        let yes = is_folder_view(&crate::ground::window_class(h));
+        if yes {
+            unsafe { *(found.0 as *mut bool) = true };
+        }
+        BOOL(i32::from(!yes))
+    }
+    let mut found = false;
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::EnumChildWindows(Some(HWND(hwnd as *mut _)), Some(visit), LPARAM((&raw mut found) as isize)) };
+    found
+}
+
+fn is_folder_view(class: &str) -> bool {
+    ["SHELLDLL_DefView", "DUIViewWndClassName", "SHBrowseForFolder ShellNameSpace Control"].contains(&class)
+}
+
 /// Longest list of rows that is tried: the rest of a list is more of the same.
 const ROWS: usize = 3;
 
@@ -120,7 +141,7 @@ impl Seen {
             out.labels = snap.labels;
         }
         out.files = w.class == "#32770"
-            && out.live.iter().any(|c| c.id == "FileNameControlHost" || (c.kind == Kind::Text && c.name.to_lowercase().starts_with("file name")));
+            && (out.live.iter().any(|c| c.id == "FileNameControlHost" || (c.kind == Kind::Text && c.name.to_lowercase().starts_with("file name"))) || lists_folders(w.hwnd));
         if out.files {
             out.labels.clear();
             out.live.retain(|c| match c.kind {
@@ -158,6 +179,11 @@ impl Seen {
             out.extend(self.labels.iter().map(|l| format!("says|{}", plain(&l.text))));
         }
         out
+    }
+
+    /// Nothing but its frame and an empty page.
+    pub fn is_bare(&self) -> bool {
+        self.labels.is_empty() && self.things.iter().zip(&self.live).all(|(t, c)| (t.kind == Kind::Text && t.value.as_deref().unwrap_or_default().is_empty()) || c.is_fitting() || c.closes_window())
     }
 
     /// Where a step's control is, and the live object to act on.
@@ -382,10 +408,12 @@ pub fn tries(seen: &Seen, held: &dyn Fn(&Thing) -> bool) -> Vec<Try> {
     let mut out: Vec<Try> = Vec::new();
     let mut rows = 0;
     if seen.files {
-        return vec![
-            Try { id: "files|save".into(), steps: vec![Step::File(true)] },
-            Try { id: "files|cancel".into(), steps: vec![Step::File(false)] },
-        ];
+        let cancel = Try { id: "files|cancel".into(), steps: vec![Step::File(false)] };
+        // One that picks a folder has no file name.
+        if !seen.things.iter().any(|t| t.kind == Kind::Text) {
+            return vec![cancel];
+        }
+        return vec![Try { id: "files|save".into(), steps: vec![Step::File(true)] }, cancel];
     }
     let add = |out: &mut Vec<Try>, id: String, steps: Vec<Step>| {
         if !out.iter().any(|t| t.id == id) {
@@ -564,9 +592,17 @@ pub mod tests {
 
     #[test]
     fn a_file_window_offers_two_things_and_keeps_no_names() {
-        let mut s = screen("Save As", vec![thing(Kind::Button, "Save", (0, 0))]);
+        let mut s = screen("Save As", vec![thing(Kind::Button, "Save", (0, 0)), thing(Kind::Text, "File name:", (0, 40))]);
         s.files = true;
         assert_eq!(tries(&s, &|_| false).iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["files|save", "files|cancel"]);
+    }
+
+    #[test]
+    fn a_window_that_picks_a_folder_is_only_cancelled() {
+        let mut s = screen("Select Folder", vec![thing(Kind::Button, "Select Folder", (0, 0))]);
+        s.files = true;
+        assert_eq!(tries(&s, &|_| false).iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["files|cancel"]);
+        assert!(is_folder_view("SHELLDLL_DefView") && !is_folder_view("SysListView32"), "a list of the program's own is its own");
     }
 
     #[test]
