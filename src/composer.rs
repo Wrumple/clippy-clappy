@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, RegisterHotKey, SetFocus, UnregisterHotKey, VK_ESCAPE,
-    VK_DOWN, VK_RETURN, VK_SPACE, VK_UP,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, SetFocus,
+    UnregisterHotKey, VK_DOWN, VK_ESCAPE, VK_K, VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
@@ -457,17 +457,22 @@ impl FloatingComposer {
                     let ptr = Box::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
-                    if RegisterHotKey(
-                        Some(hwnd),
-                        HOTKEY_ID,
-                        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
-                        u32::from(VK_SPACE.0),
-                    )
-                    .is_err()
-                    {
-                        eprintln!("[composer] Ctrl+Alt+Space hotkey already registered by another app");
-                    } else {
-                        eprintln!("[composer] ready (Ctrl+Alt+Space)");
+                    let candidates: &[(HOT_KEY_MODIFIERS, u32, &str)] = &[
+                        (HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), u32::from(VK_SPACE.0), "Ctrl+Alt+Space"),
+                        (HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0), u32::from(VK_SPACE.0), "Ctrl+Shift+Space"),
+                        (HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0), u32::from(VK_SPACE.0), "Alt+Shift+Space"),
+                        (HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), u32::from(VK_K.0), "Ctrl+Alt+K"),
+                    ];
+                    let mut bound = None;
+                    for &(mods, vk, label) in candidates {
+                        if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, vk).is_ok() {
+                            bound = Some(label);
+                            break;
+                        }
+                    }
+                    match bound {
+                        Some(label) => eprintln!("[composer] ready ({label})"),
+                        None => eprintln!("[composer] all command-bar hotkeys are already registered by other apps"),
                     }
                     h2.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
                     if s2.load(std::sync::atomic::Ordering::SeqCst) {

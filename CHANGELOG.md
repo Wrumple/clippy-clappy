@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.23.1
+
+Automatic floating command-bar hotkey fallback so the pop-up bar still works when another app owns `Ctrl+Alt+Space`.
+
+- **Command-bar hotkey fallback.** [composer.rs](src/composer.rs) now falls back cleanly through `Ctrl+Alt+Space` -> `Ctrl+Shift+Space` -> `Alt+Shift+Space` -> `Ctrl+Alt+K` instead of giving up when `Ctrl+Alt+Space` is taken.
+
 ## 0.23.0
 
 RL Round 2 (`clappy-gui-owl-1.5-4b-lora.gguf` v2) trained with strict verb-to-control-kind verification, active-mining online GRPO, and Windows WDDM TDR guards, validated on a new 500-task headless stress benchmark (**495/500 = 99.0%**).
