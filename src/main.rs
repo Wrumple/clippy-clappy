@@ -59,6 +59,21 @@ LOCAL SERVER:
                        names a card or cpu)
   --server-stop        End that server: its card memory is free at once
 
+TEST A PROGRAM:
+  --hunt <what>        Use a program until something breaks, on a hidden desktop: a spec file (see
+                       docs/HUNT.md) or the path of an .exe. With a repo in the spec, Claude Code fixes
+                       each bug on a branch and the steps are done again on the new build
+  --minutes <n>        How long (default: 30)
+  --passes <n>         Times everything is tried, once per new build (default: 4)
+  --prompts <n>        Bugs sent to an agent at most (default: 12)
+  --no-fix             Find and prove bugs, send no prompts
+  --no-judge           Ask Claude nothing: rules and known words only
+  --pause-while <file> Do nothing while this file exists
+  --hunt-dir <folder>  Where its reports go (default: %LOCALAPPDATA%\\ClippyClappy\\hunts)
+  --fresh              Forget what earlier hunts of it found
+  --agent <model>      The model that fixes (default: the one --ask-claude uses)
+  --hunt-stop <what>   End a running hunt; the next one goes on from there
+
 SAFETY & CONTROL:
   --private <proc>     Extra process name to black out & block input on (repeatable)
   --dry-run            Plan and show ripples without sending real clicks/keys
@@ -90,6 +105,9 @@ fn main() -> ExitCode {
     let mut rpc_mode = false;
     let mut render_overlay: Option<PathBuf> = None;
     let mut read_hands: Option<PathBuf> = None;
+    let mut hunt: Option<String> = None;
+    let mut hunt_stop: Option<String> = None;
+    let mut hunting = clippy_clappy::hunt::Options::default();
     let mut prompt_parts: Vec<String> = Vec::new();
 
     let mut i = 0usize;
@@ -290,6 +308,32 @@ fn main() -> ExitCode {
                 benchmark = true;
                 Ok(())
             }
+            "--hunt" => next(&mut i, a).map(|v| hunt = Some(v)),
+            "--hunt-stop" => next(&mut i, a).map(|v| hunt_stop = Some(v)),
+            "--minutes" | "--passes" | "--prompts" => next(&mut i, a).and_then(|v| {
+                let n = v.parse::<u64>().map_err(|_| format!("invalid {a} {v:?}"))?;
+                match a {
+                    "--minutes" => hunting.minutes = n.clamp(1, 24 * 60),
+                    "--passes" => hunting.passes = n.clamp(1, 100),
+                    _ => hunting.prompts = n,
+                }
+                Ok(())
+            }),
+            "--no-fix" => {
+                hunting.fix = false;
+                Ok(())
+            }
+            "--no-judge" => {
+                hunting.judge = false;
+                Ok(())
+            }
+            "--fresh" => {
+                hunting.fresh = true;
+                Ok(())
+            }
+            "--pause-while" => next(&mut i, a).map(|v| hunting.pause_while = Some(PathBuf::from(v))),
+            "--hunt-dir" => next(&mut i, a).map(|v| hunting.dir = Some(PathBuf::from(v))),
+            "--agent" => next(&mut i, a).map(|v| hunting.agent = v),
             "--read-hands" => next(&mut i, a).map(|v| read_hands = Some(PathBuf::from(v))),
             "--render-overlay" => next(&mut i, a).map(|v| render_overlay = Some(PathBuf::from(v))),
             other if other.starts_with('-') => Err(format!("unknown flag {other:?} (try --help)")),
@@ -311,6 +355,15 @@ fn main() -> ExitCode {
 
     let res = if let Some(path) = render_overlay {
         overlay::render_preview_png(&path).map(|()| println!("wrote {}", path.display()))
+    } else if let Some(what) = hunt_stop {
+        clippy_clappy::hunt::stop(&what, &hunting)
+    } else if let Some(what) = hunt {
+        // What goes to Claude leaves the PC: `--local-only` alone forbids both.
+        if cfg.local_only && !cfg.ask_claude {
+            (hunting.judge, hunting.fix) = (false, false);
+        }
+        hunting.model.clone_from(&cfg.escalate_model);
+        clippy_clappy::hunt::run(&what, &hunting, &args)
     } else if rpc_mode {
         rpc::run(cfg)
     } else if server_stop {

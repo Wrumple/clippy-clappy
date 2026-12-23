@@ -16,6 +16,7 @@ pub mod gate;
 pub mod ground;
 pub mod hear;
 pub mod history;
+pub mod hunt;
 pub mod ink;
 pub mod local_server;
 pub mod marks;

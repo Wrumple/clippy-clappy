@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.26.0
+
+Clippy tests a program by using it, and has the bugs it proves fixed.
+
+- **`--hunt <program or spec>`** works through every window and control of a program on a hidden desktop: presses, double clicks, wrong and extreme text, file windows, the smallest size, a restart. Fifteen rules say what a bug is (crash, hang, a dead control, input or a setting lost, a dialog opened twice, a save that saves nothing, controls out of reach, raw text such as `NaN`); each find is shown a second time from a fresh start with the shortest steps that do it. What is known is kept, so a stopped hunt goes on. [docs/HUNT.md](docs/HUNT.md).
+- **It has them fixed.** With the program's repo in the spec, each proven bug goes to Claude Code as a prompt, one at a time, in a worktree and on a branch of its own, where it can edit files and run nothing. The hunt goes on testing meanwhile, builds what came of it and does the steps again twice: gone means fixed and committed, else the agent is told what was seen, three tries at most.
+- **It leaves alone** what its words, the spec or Claude say could delete, pay, send, sign out, change the PC or leave the program; and it gives the program folders of its own.
+- **`tests/hunt/planted.py`** counts what a hunt finds in a small program with bugs put in on purpose.
+
 ## 0.25.2
 
 What a read of the whole program turned up. Each has a test that fails without the fix.

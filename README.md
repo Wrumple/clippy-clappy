@@ -134,6 +134,18 @@ What is sent: your sentence, the names and texts of the window it works in, and 
 screen when those are not enough. Private windows are never read and are black in the picture.
 Claude only says what it would do: the steps go through the same checks and Yes / No boxes.
 
+## Testing a program
+
+```powershell
+clippy-clappy --hunt C:\path\app.exe
+```
+
+It uses the program the way a patient tester does, on a hidden desktop: every window and control,
+wrong input, double clicks, a restart. A bug counts when it shows a second time from a fresh start,
+and comes with its steps. Give it the program's code and it has Claude Code fix each bug on a branch
+of its own, goes on testing meanwhile, and does the steps again on the new build.
+[How it works, and what it leaves alone](docs/HUNT.md).
+
 ## The local model
 
 It runs on llama.cpp and ships and downloads no model. Multi-step planning works with any local
@@ -364,6 +376,7 @@ git clone https://github.com/Wrumple/clippy-clappy
 cd clippy-clappy
 cargo build --release                        # the program lands in target\release
 cargo test                                   # unit tests, a few seconds, nothing on screen
+python tests\hunt\planted.py                 # a hunt through a program with bugs put in on purpose
 python tests\bench\bench.py                  # 99 real tasks in their own windows, scored; needs the 8B model
 cargo clippy --all-targets -- -D warnings    # the Rust linter, no relation
 ```
