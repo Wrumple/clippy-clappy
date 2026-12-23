@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 # rule and a word of its title
 PLANTED = [('crash', 'Double it'), ('dead control', 'Refresh list'), ('raw text', 'NaN'), ('opens twice', 'Options'), ('nothing saved', 'Save'),
-           ('hang', 'Sort'), ('input lost', 'Quiet'), ('Esc does nothing', 'Options'), ('setting forgotten', 'Dark'), ('nameless control', 'Options'),
+           ('hang', 'Sort'), ('input lost', 'Quiet'), ('Esc does nothing', 'Options'), ('setting forgotten', 'Dark'), ('setting forgotten', 'text field'), ('nameless control', 'Options'),
            ('out of reach', 'Advanced')]
 
 

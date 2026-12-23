@@ -84,7 +84,7 @@ static class Planted
         var sound = new CheckBox { Text = "Sound", Left = 10, Top = 10, Checked = kept.Contains("Sound") };
         var dark = new CheckBox { Text = "Dark", Left = 10, Top = 40, Checked = kept.Contains("Dark") };   // BUG: not kept
         d.Controls.Add(sound); d.Controls.Add(dark);
-        d.Controls.Add(new TextBox { Left = 10, Top = 75, Width = 100 });   // BUG: no name
+        d.Controls.Add(new TextBox { Left = 10, Top = 75, Width = 100 });   // BUG: no name, and not kept
         Put(d, "Save", 10, 120, delegate
         {
             if (sound.Checked) kept.Add("Sound"); else kept.Remove("Sound");

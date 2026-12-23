@@ -7,9 +7,11 @@ use super::step::{Expect, Step, Target};
 use crate::controls::Kind;
 use crate::providers::claude_cli::ClaudeCliSession;
 use serde_json::Value;
+use std::sync::mpsc::{Receiver, channel};
 
 pub struct Judge {
     claude: ClaudeCliSession,
+    model: Option<String>,
     /// What the program is, as its owner says it.
     about: String,
     pub asked: u32,
@@ -77,7 +79,7 @@ pub struct Doubt {
 impl Judge {
     pub fn new(model: Option<&str>, name: &str, about: &str) -> Self {
         let about = if about.trim().is_empty() { format!("The program is called {name}.") } else { format!("The program is called {name}. {about}") };
-        Self { claude: ClaudeCliSession::new(model), about, asked: 0, failed: 0 }
+        Self { claude: ClaudeCliSession::new(model), model: model.map(str::to_string), about, asked: 0, failed: 0 }
     }
 
     fn ask(&mut self, question: &str) -> Option<Value> {
@@ -115,20 +117,29 @@ impl Judge {
         Some(all.iter().filter_map(|v| Some((*which.get(v["n"].as_u64()? as usize)?, v["why"].as_str().unwrap_or("Claude said to leave it").to_string()))).collect())
     }
 
-    /// What is plainly wrong in what a step led to: only words that are on the screen count.
-    pub fn doubts(&mut self, step: &str, before: &str, after: &Seen) -> Vec<Doubt> {
-        let tree = after.tree();
-        let said = self.ask(&format!(
-            "A tester did this: {step}\n\nThe window before:\n<window>\n{before}</window>\n\nThe window after:\n<window>\n{tree}</window>\n\n\
+    /// What is plainly wrong in what a step led to. Asked beside the testing, which goes on:
+    /// the answer comes through the channel.
+    pub fn doubts(&mut self, step: &str, before: &str, tree: &str) -> Receiver<Vec<Doubt>> {
+        self.asked += 1;
+        let question = format!(
+            "{}\n\nA tester did this: {step}\n\nThe window before:\n<window>\n{before}</window>\n\nThe window after:\n<window>\n{tree}</window>\n\n\
              Does the window after say something that is plainly false, contradicts itself or what was done, or is a spelling or grammar mistake its author would correct? \
              Judge only by what is listed. Measurements that vary, taste, missing features and layout are not it. Most windows have nothing wrong: answer [] then.\n\
-             Answer at most two: [{{\"quote\": \"the exact wrong words from the window after\", \"expected\": \"what it should say or be\", \"why\": \"the proof, from the lists above\"}}]"
-        ));
+             Answer at most two: [{{\"quote\": \"the exact wrong words from the window after\", \"expected\": \"what it should say or be\", \"why\": \"the proof, from the lists above\"}}]",
+            self.about
+        );
         let one = |v: &Value| {
             let text = |k: &str| v[k].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             Some(Doubt { quote: text("quote")?, expected: text("expected")?, why: text("why")? })
         };
-        said.and_then(|v| v.as_array().map(|a| a.iter().filter_map(one).filter(|d| says(after, &d.quote)).take(2).collect())).unwrap_or_default()
+        let (tx, rx) = channel();
+        let model = self.model.clone();
+        std::thread::spawn(move || {
+            let said = ClaudeCliSession::new(model.as_deref()).judge(&question, None);
+            let all = said.ok().and_then(|s| json_in(&s)).and_then(|v| v.as_array().map(|a| a.iter().filter_map(one).take(2).collect()));
+            let _ = tx.send(all.unwrap_or_default());
+        });
+        rx
     }
 
     /// Checks written from what the screens say, over the controls that may be used.

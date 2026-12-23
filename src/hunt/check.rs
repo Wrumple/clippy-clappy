@@ -365,7 +365,7 @@ pub fn unmet(e: &Expect, seen: &Seen) -> Option<Found> {
         Expect::NoText(s) => (!says(s), format!("\"{}\" still says it.", seen.title())),
         Expect::Window(s) => (open(s), format!("The open windows: {}.", titles())),
         Expect::NoWindow(s) => (!open(s), format!("The open windows: {}.", titles())),
-        Expect::Holds(t, want) => {
+        Expect::Holds(t, want) | Expect::Kept(t, want) => {
             let now = seen.find(t).map(|(x, _)| x.clone()).or_else(|| seen.things.iter().find(|x| x.kind == t.kind && x.id == t.id && x.name == t.name).cloned());
             let holds = now.as_ref().map(held);
             (holds.as_deref().is_some_and(|h| h.trim() == want.trim()), format!("It holds \"{}\".", short(holds.as_deref().unwrap_or("(it is not there)"), 200)))
@@ -373,7 +373,7 @@ pub fn unmet(e: &Expect, seen: &Seen) -> Option<Found> {
     };
     let what = Step::Expect(e.clone()).words();
     (!ok).then(|| Found {
-        rule: Rule::Unmet,
+        rule: if matches!(e, Expect::Kept(..)) { Rule::Forgotten } else { Rule::Unmet },
         about: plain(&what),
         title: format!("Not so: {}", what.trim_end_matches('.')),
         expected: what,

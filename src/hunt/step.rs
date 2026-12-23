@@ -31,6 +31,8 @@ pub enum Expect {
     Window(String),
     NoWindow(String),
     Holds(Target, String),
+    /// The same after a restart: a setting that is kept.
+    Kept(Target, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +79,7 @@ impl Step {
                 Expect::Window(s) => json!({"do": "expect", "window": s}),
                 Expect::NoWindow(s) => json!({"do": "expect", "no window": s}),
                 Expect::Holds(t, s) => json!({"do": "expect", "on": target_json(t), "holds": s}),
+                Expect::Kept(t, s) => json!({"do": "expect", "on": target_json(t), "kept": s}),
             },
         }
     }
@@ -101,6 +104,8 @@ impl Step {
                 Expect::Window(s)
             } else if let Some(s) = text("no window") {
                 Expect::NoWindow(s)
+            } else if let Some(s) = text("kept") {
+                Expect::Kept(on()?, s)
             } else {
                 Expect::Holds(on()?, text("holds")?)
             }),
@@ -128,6 +133,7 @@ impl Step {
                 Expect::Window(s) => format!("A window \"{s}\" has to be open."),
                 Expect::NoWindow(s) => format!("No window \"{s}\" may be open."),
                 Expect::Holds(t, s) => format!("{} has to hold \"{}\".", t.called(), short(s, 60)),
+                Expect::Kept(t, s) => format!("{} still has to hold \"{}\".", t.called(), short(s, 60)),
             },
         }
     }
@@ -169,7 +175,8 @@ mod tests {
             Step::Expect(Expect::NoText("x".into())),
             Step::Expect(Expect::Window("x".into())),
             Step::Expect(Expect::NoWindow("x".into())),
-            Step::Expect(Expect::Holds(t, "1".into())),
+            Step::Expect(Expect::Holds(t.clone(), "1".into())),
+            Step::Expect(Expect::Kept(t, "1".into())),
         ];
         let text = list_json(&all).to_string();
         assert_eq!(list_from(&serde_json::from_str(&text).unwrap()), Some(all));

@@ -241,6 +241,14 @@ struct Hunt {
     /// The user's real settings folders for a program of this name, as they were.
     real: Vec<(PathBuf, Option<SystemTime>)>,
     prompts_before: u64,
+    /// Windows Claude is looking at, with the steps that led there.
+    asked: Vec<Asked>,
+}
+
+struct Asked {
+    answer: std::sync::mpsc::Receiver<Vec<judge::Doubt>>,
+    ways: Vec<Vec<Step>>,
+    after: Seen,
 }
 
 fn newest(dir: &Path, deep: u32) -> Option<SystemTime> {
@@ -306,6 +314,7 @@ impl Hunt {
             dice: 0x9E37_79B9_7F4A_7C15 ^ u64::from(std::process::id()),
             real,
             prompts_before,
+            asked: Vec::new(),
         };
         out.prepare()?;
         Ok(out)
@@ -618,11 +627,19 @@ impl Hunt {
             Step::Expect(e) => {
                 let end = Instant::now() + Duration::from_secs(4);
                 loop {
+                    // The moment before counts as well.
+                    if matches!(e, Expect::NoText(_))
+                        && let Some(bad) = check::unmet(e, &before)
+                    {
+                        return Ok(Acted { after: After::Seen(Box::new(before)), found: vec![bad], changed: false });
+                    }
                     match self.look() {
                         After::Seen(s) => {
                             self.now = *s;
                             let bad = check::unmet(e, &self.now);
-                            if bad.is_none() || Instant::now() > end {
+                            // What must not be said must not be said at any moment; what has to
+                            // come is given the time to.
+                            if bad.is_none() == !matches!(e, Expect::NoText(_)) || Instant::now() > end {
                                 found.extend(bad);
                                 return Ok(Acted { after: After::Seen(Box::new(self.now.clone())), found, changed: false });
                             }
@@ -658,7 +675,9 @@ impl Hunt {
             let empty = seen.front.is_some() && seen.things.is_empty() && seen.labels.is_empty() && t.elapsed() < Duration::from_secs(6);
             let stands = !empty && last.as_ref().is_some_and(|l| differs(l, &seen, &self.book.restless).is_empty());
             let waited = t.elapsed();
-            if stands && ((changed && !busy && waited > Duration::from_millis(330)) || (!changed && !busy && waited > Duration::from_millis(2_500)) || waited > Duration::from_secs(20)) {
+            // The second of two clicks may still be on its way to a second window.
+            let quiet = Duration::from_millis(if matches!(step, Step::Twice(_)) { 2_200 } else { 330 });
+            if stands && ((changed && !busy && waited > quiet) || (!changed && !busy && waited > Duration::from_millis(2_500)) || waited > Duration::from_secs(20)) {
                 // Nothing came of a click: before it is called dead it is told to press itself.
                 if !changed
                     && std::mem::take(&mut again)
@@ -983,11 +1002,37 @@ impl Hunt {
             }
         }
         // What nobody has a rule for: words that are wrong for what was done.
-        let asked = self.judge.as_ref().is_some_and(|j| j.asked < QUESTIONS);
-        if fresh && changed && asked && after.front.is_some() && !after.files && !t.id.starts_with("random") {
-            let words: Vec<String> = t.steps.iter().map(Step::words).collect();
-            let doubts = self.judge.as_mut().map(|j| j.doubts(&words.join(" Then: "), &before.tree(), &after)).unwrap_or_default();
-            for d in doubts {
+        // Only where words came or went: a box that holds what was typed says nothing new.
+        let words = |s: &Seen| s.labels.iter().filter(|l| !self.book.restless.contains(&see::label_slot(l))).map(|l| l.text.clone()).chain(s.windows.iter().map(|w| w.title.clone())).collect::<Vec<_>>();
+        let spoke = fresh && changed && after.front.is_some() && !after.files && !t.id.starts_with("random") && words(&before) != words(&after);
+        if spoke
+            && let Some(judge) = self.judge.as_mut().filter(|j| j.asked < QUESTIONS && self.asked.len() < 4)
+        {
+            let did: Vec<String> = t.steps.iter().map(Step::words).collect();
+            let answer = judge.doubts(&did.join(" Then: "), &before.tree(), &after.tree());
+            self.asked.push(Asked { answer, ways: vec![steps, trail], after });
+        }
+        Ok(())
+    }
+
+    /// What Claude found wrong meanwhile: words that are on the window, shown again like any other
+    /// find. `wait`: for all that is still being looked at.
+    fn hear_doubts(&mut self, wait: bool) -> Result<(), String> {
+        let mut i = 0;
+        while i < self.asked.len() {
+            use std::sync::mpsc::TryRecvError;
+            let heard = match self.asked[i].answer.try_recv() {
+                Ok(d) => Some(d),
+                Err(TryRecvError::Empty) if wait => Some(self.asked[i].answer.recv().unwrap_or_default()),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Vec::new()),
+            };
+            let Some(doubts) = heard else {
+                i += 1;
+                continue;
+            };
+            let Asked { ways, after, .. } = self.asked.remove(i);
+            for d in doubts.into_iter().filter(|d| judge::says(&after, &d.quote)) {
                 let expect = Step::Expect(Expect::NoText(d.quote.clone()));
                 let Step::Expect(e) = &expect else { continue };
                 let Some(mut f) = check::unmet(e, &after) else { continue };
@@ -995,8 +1040,8 @@ impl Hunt {
                 f.expected = d.expected;
                 f.seen = format!("It says \"{}\". {}", d.quote, d.why);
                 if self.book.known(&f).is_none() {
-                    let with = |s: &[Step]| s.iter().cloned().chain([expect.clone()]).collect::<Vec<_>>();
-                    self.weigh_by(f, vec![with(&steps), with(&trail)])?;
+                    let ways = ways.iter().map(|s| s.iter().cloned().chain([expect.clone()]).collect()).collect();
+                    self.weigh_by(f, ways)?;
                 }
             }
         }
@@ -1315,6 +1360,7 @@ impl Hunt {
         let mut failed_starts = 0;
         while !self.over() {
             self.tend()?;
+            self.hear_doubts(false)?;
             if self.over() {
                 break;
             }
@@ -1350,6 +1396,11 @@ impl Hunt {
             if self.judge.is_some() && checked < 2 {
                 checked += 1;
                 self.run_checks()?;
+                self.app = None;
+                continue;
+            }
+            if !self.asked.is_empty() {
+                self.hear_doubts(true)?;
                 self.app = None;
                 continue;
             }
@@ -1513,7 +1564,7 @@ impl Hunt {
                 continue;
             }
             for (t, new, told) in check::forgotten(&window, &set, &self.now) {
-                let e = Expect::Holds(t, new);
+                let e = Expect::Kept(t, new);
                 let Some(mut f) = check::unmet(&e, &self.now) else { continue };
                 (f.title, f.expected, f.seen) = (told.title, told.expected, told.seen);
                 if self.book.known(&f).is_none() {

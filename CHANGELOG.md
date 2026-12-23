@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.26.1
+
+What the first hunts of `--hunt` turned up in itself.
+
+- **The hunt no longer waits for Claude's look at a window.** Up to four windows are looked at beside the testing, only where words came or went, and what is found is shown again like any other find.
+- **A second window that comes late is seen.** After a double click it waits for longer, so a dialog opened twice is found where the program first goes and asks for something.
+- **A setting that is not kept is called that** when it is shown again, where it went by "does not do what it says" and could be counted twice.
+- **A white page in a dark frame is no picture.** Programs that draw with the graphics card got empty pictures as evidence.
+
 ## 0.26.0
 
 Clippy tests a program by using it, and has the bugs it proves fixed.

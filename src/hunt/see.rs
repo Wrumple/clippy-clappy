@@ -206,10 +206,7 @@ impl Seen {
             put(t.key(), format!("{} {} {:?} {:?} {}", t.visible, t.enabled, t.on, t.value, t.name));
         }
         for l in &self.labels {
-            // A text whose program names it is a place that says different things; any other is its words.
-            let id = lasting_id(&l.id);
-            let slot = if id.is_empty() { plain(&l.text) } else { format!("#{id}") };
-            put(format!("text|{slot}"), l.text.clone());
+            put(label_slot(l), l.text.clone());
         }
         out
     }
@@ -258,6 +255,12 @@ impl Seen {
     }
 }
 
+/// A text whose program names it is a place that says different things; any other is its words.
+pub fn label_slot(l: &Label) -> String {
+    let id = lasting_id(&l.id);
+    if id.is_empty() { format!("text|{}", plain(&l.text)) } else { format!("text|#{id}") }
+}
+
 /// What differs between two readings, but for the places in `restless`, which change by
 /// themselves: (place, before, after).
 pub fn differs(a: &Seen, b: &Seen, restless: &HashSet<String>) -> Vec<(String, String, String)> {
@@ -275,20 +278,20 @@ pub fn slot_of(s: &str) -> &str {
     s.rsplit_once('~').map_or(s, |(a, _)| a)
 }
 
-/// Nearly all of the picture under the title bar is one colour: a program that draws with the
+/// Nearly all of the picture inside the frame is one colour: a program that draws with the
 /// graphics card has no picture on a hidden desktop.
 pub fn is_blank(img: &Image) -> bool {
-    let from = (img.w as usize) * 40 * 4;
-    if img.px.len() <= from + 4 {
-        return true;
-    }
+    let (w, h) = (img.w as usize, img.h as usize);
     let mut counts: std::collections::HashMap<[u8; 3], usize> = std::collections::HashMap::new();
     let mut all = 0usize;
-    for p in img.px[from..].as_chunks::<4>().0.iter().step_by(7) {
-        *counts.entry([p[0], p[1], p[2]]).or_default() += 1;
-        all += 1;
+    for y in (40..h.saturating_sub(12)).step_by(2) {
+        for x in (12..w.saturating_sub(12)).step_by(3) {
+            let p = &img.px[(y * w + x) * 4..][..3];
+            *counts.entry([p[0], p[1], p[2]]).or_default() += 1;
+            all += 1;
+        }
     }
-    counts.values().max().is_none_or(|m| m * 1000 >= all * 995)
+    counts.values().max().is_none_or(|m| m * 1000 >= all * 998)
 }
 
 /// Why a hunt does not press what these words name on its own accord, or `None`. The words are
@@ -570,6 +573,9 @@ pub mod tests {
     fn one_colour_under_the_title_is_no_picture() {
         let mut img = Image::new(100, 100);
         assert!(is_blank(&img));
+        img.fill(Rect::new(0, 0, 100, 30), [240, 240, 240]);
+        img.fill(Rect::new(3, 30, 97, 97), [255, 255, 255]);
+        assert!(is_blank(&img), "a white page in a black frame");
         img.fill(Rect::new(10, 50, 60, 90), [200, 10, 10]);
         assert!(!is_blank(&img));
     }
