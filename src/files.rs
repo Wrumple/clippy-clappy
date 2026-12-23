@@ -4,7 +4,7 @@
 
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSIDFromProgID, CoCreateInstance, DISPATCH_FLAGS, DISPATCH_METHOD,
-    DISPATCH_PROPERTYGET, DISPPARAMS, IDispatch,
+    DISPATCH_PROPERTYGET, DISPPARAMS, EXCEPINFO, IDispatch,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, GUID, HSTRING, PCWSTR};
@@ -233,7 +233,10 @@ fn invoke(obj: &IDispatch, name: &str, flags: DISPATCH_FLAGS, args: &[VARIANT]) 
             ..Default::default()
         };
         let mut out = VARIANT::default();
-        obj.Invoke(id, &GUID::zeroed(), 0x0400, flags, &params, Some(&mut out), None, None)?;
+        let mut why = EXCEPINFO::default();
+        // What went wrong inside the object is in `why`; the call itself says only "exception".
+        obj.Invoke(id, &GUID::zeroed(), 0x0400, flags, &params, Some(&mut out), Some(&mut why), None)
+            .map_err(|e| if why.scode < 0 { windows::core::Error::from(windows::core::HRESULT(why.scode)) } else { e })?;
         Ok(out)
     }
 }
@@ -244,6 +247,9 @@ fn invoke(obj: &IDispatch, name: &str, flags: DISPATCH_FLAGS, args: &[VARIANT]) 
 struct Link(IDispatch);
 unsafe impl Send for Link {}
 static LINK: std::sync::Mutex<Option<Link>> = std::sync::Mutex::new(None);
+
+/// What a query comes back with while the Windows Search service does not run.
+const SEARCH_OFF: windows::core::HRESULT = windows::core::HRESULT(0x8004_1820_u32 as i32);
 
 fn fail(what: &str, e: windows::core::Error) -> String {
     let msg = e.message();
@@ -285,7 +291,7 @@ fn query(sql: &str) -> Result<Vec<String>, String> {
 fn query_on(conn: &IDispatch, sql: &str) -> Result<Vec<String>, String> {
     {
         let rows = invoke(conn, "Execute", DISPATCH_METHOD, &[VARIANT::from(sql)])
-            .map_err(|e| fail("Windows Search refused the query", e));
+            .map_err(|e| if e.code() == SEARCH_OFF { "Windows Search is turned off".into() } else { fail("Windows Search refused the query", e) });
         rows.and_then(|rows| {
             let rs = IDispatch::try_from(&rows).map_err(|e| fail("Windows Search gave no result set", e))?;
             let at_end = invoke(&rs, "EOF", DISPATCH_PROPERTYGET, &[])

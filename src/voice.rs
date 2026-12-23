@@ -1,33 +1,21 @@
-//! Pure-Rust local conversational voice I/O (zero downloads, zero cloud):
-//! - Instant `< 40 ms` Text-to-Speech via Windows SAPI `ISpVoice` with barge-in cancellation
-//! - Offline continuous Speech-to-Text via Windows SAPI 5.4 `SpInprocRecognizer` + default mic.
+//! Replies read aloud (`--speak`): instant `< 40 ms` Text-to-Speech via Windows SAPI `ISpVoice`,
+//! cut off by [`SpeakerHandle::stop`]. Hearing is [`crate::ears`].
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Media::Speech::{
-    ISpObjectToken, ISpObjectTokenCategory, ISpRecoResult, ISpRecognizer, ISpVoice,
-    SPCAT_AUDIOIN, SPCAT_RECOGNIZERS, SPCAT_VOICES, SPEI_END_SR_STREAM, SPEI_HYPOTHESIS,
-    SPEI_RECOGNITION, SPET_LPARAM_IS_OBJECT, SPET_LPARAM_IS_POINTER, SPET_LPARAM_IS_STRING,
-    SPET_LPARAM_IS_TOKEN, SPEVENT, SPLO_STATIC, SPRS_ACTIVE, SPRS_INACTIVE, SPVOICESTATUS,
-    SpInprocRecognizer, SpObjectToken, SpObjectTokenCategory, SpVoice,
-};
+use windows::Win32::Media::Speech::{ISpObjectTokenCategory, ISpVoice, SPCAT_VOICES, SPVOICESTATUS, SpObjectTokenCategory, SpVoice};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::Win32::System::Threading::WaitForSingleObject;
-use windows::core::{IUnknown, Interface, PCWSTR, PWSTR, w};
+use windows::core::PCWSTR;
 
 /// `SPF_ASYNC | SPF_PURGEBEFORESPEAK`
 const SPF_ASYNC_PURGE: u32 = 1 | 2;
-/// `SPFEI_FLAGCHECK`
-const SPFEI_FLAGCHECK: u64 = (1 << 30) | (1 << 33);
-const SP_GETWHOLEPHRASE: u32 = u32::MAX;
 
 /// Sanitize assistant output into crisp plain spoken text (strips tool tags, code blocks, URLs).
 pub fn clean_for_speech(raw: &str) -> String {
@@ -244,172 +232,6 @@ impl Drop for Speaker {
             g.quit = true;
         }
         self.handle.slot.1.notify_all();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum VoiceEvent {
-    Ready,
-    Partial(String),
-    Final(String),
-    Error(String),
-}
-
-unsafe fn default_sapi_token(category_id: PCWSTR) -> Result<ISpObjectToken, String> {
-    unsafe {
-        let cat: ISpObjectTokenCategory =
-            CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL)
-                .map_err(|e| format!("SAPI category failed: 0x{:08X}", e.code().0 as u32))?;
-        cat.SetId(category_id, false)
-            .map_err(|_| "Windows Speech category unavailable".to_string())?;
-        let id = cat
-            .GetDefaultTokenId()
-            .map_err(|_| "no default Windows Speech device or engine".to_string())?;
-        let tok: ISpObjectToken = CoCreateInstance(&SpObjectToken, None, CLSCTX_ALL)
-            .map_err(|e| format!("SpObjectToken failed: 0x{:08X}", e.code().0 as u32))?;
-        let ok = tok.SetId(PCWSTR::null(), PCWSTR(id.0), false).is_ok();
-        CoTaskMemFree(Some(id.0 as *const c_void));
-        if ok {
-            Ok(tok)
-        } else {
-            Err("failed to bind SAPI token".into())
-        }
-    }
-}
-
-unsafe fn extract_phrase(result: &ISpRecoResult) -> Option<String> {
-    let mut text = PWSTR::null();
-    unsafe {
-        result
-            .GetText(SP_GETWHOLEPHRASE, SP_GETWHOLEPHRASE, true, &mut text, None)
-            .ok()?;
-        if text.is_null() {
-            return None;
-        }
-        let out = text.to_string().ok();
-        CoTaskMemFree(Some(text.0 as *const c_void));
-        out
-    }
-}
-
-/// Offline continuous microphone speech listener using Windows SAPI 5.4 desktop recognizer.
-pub struct VoiceListener {
-    stop_flag: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl VoiceListener {
-    pub fn start(tx: mpsc::Sender<VoiceEvent>) -> Self {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop2 = stop_flag.clone();
-        let thread = std::thread::Builder::new()
-            .name("clappy-stt".into())
-            .spawn(move || {
-                let _com = ComMta::enter();
-                let res = unsafe { Self::run_loop(&stop2, &tx) };
-                if let Err(e) = res {
-                    let _ = tx.send(VoiceEvent::Error(e));
-                }
-            })
-            .ok();
-        Self { stop_flag, thread }
-    }
-
-    unsafe fn run_loop(stop: &AtomicBool, tx: &mpsc::Sender<VoiceEvent>) -> Result<(), String> {
-        unsafe {
-            let reco_tok = default_sapi_token(SPCAT_RECOGNIZERS)?;
-            let audio_tok = default_sapi_token(SPCAT_AUDIOIN)?;
-            let recognizer: ISpRecognizer = CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_ALL)
-                .map_err(|e| format!("SpInprocRecognizer failed: 0x{:08X}", e.code().0 as u32))?;
-            recognizer
-                .SetRecognizer(&reco_tok)
-                .map_err(|e| format!("SetRecognizer failed: 0x{:08X}", e.code().0 as u32))?;
-            let _ = recognizer.SetPropertyNum(w!("AdaptationOn"), 0);
-            recognizer
-                .SetInput(&audio_tok, true)
-                .map_err(|e| format!("SetInput(mic) failed: 0x{:08X}", e.code().0 as u32))?;
-            let ctx = recognizer
-                .CreateRecoContext()
-                .map_err(|e| format!("CreateRecoContext failed: 0x{:08X}", e.code().0 as u32))?;
-            let interest = SPFEI_FLAGCHECK
-                | (1u64 << SPEI_HYPOTHESIS.0)
-                | (1u64 << SPEI_RECOGNITION.0)
-                | (1u64 << SPEI_END_SR_STREAM.0);
-            ctx.SetInterest(interest, interest)
-                .map_err(|e| format!("SetInterest failed: 0x{:08X}", e.code().0 as u32))?;
-            ctx.SetNotifyWin32Event()
-                .map_err(|e| format!("SetNotifyWin32Event failed: 0x{:08X}", e.code().0 as u32))?;
-            let ev_handle = ctx.GetNotifyEventHandle();
-            let grammar = ctx
-                .CreateGrammar(0)
-                .map_err(|e| format!("CreateGrammar failed: 0x{:08X}", e.code().0 as u32))?;
-            grammar
-                .LoadDictation(PCWSTR::null(), SPLO_STATIC)
-                .map_err(|e| format!("LoadDictation failed: 0x{:08X}", e.code().0 as u32))?;
-            grammar
-                .SetDictationState(SPRS_ACTIVE)
-                .map_err(|e| format!("SetDictationState failed: 0x{:08X}", e.code().0 as u32))?;
-
-            let _ = tx.send(VoiceEvent::Ready);
-
-            while !stop.load(Ordering::Acquire) {
-                let w = WaitForSingleObject(HANDLE(ev_handle.0), 120);
-                if w != WAIT_OBJECT_0 {
-                    continue;
-                }
-                loop {
-                    let mut ev = SPEVENT::default();
-                    let mut fetched = 0u32;
-                    if ctx.GetEvents(1, &mut ev, &mut fetched).is_err() || fetched == 0 {
-                        break;
-                    }
-                    let id = ev._bitfield & 0xFFFF;
-                    let kind = (ev._bitfield >> 16) & 0xFFFF;
-                    let ptr = ev.lParam.0 as *mut c_void;
-                    if (kind == SPET_LPARAM_IS_OBJECT.0 || kind == SPET_LPARAM_IS_TOKEN.0)
-                        && !ptr.is_null()
-                    {
-                        let obj = IUnknown::from_raw(ptr);
-                        if (id == SPEI_HYPOTHESIS.0 || id == SPEI_RECOGNITION.0)
-                            && let Ok(res) = obj.cast::<ISpRecoResult>()
-                            && let Some(phrase) = extract_phrase(&res)
-                        {
-                            let trimmed = phrase.trim().to_string();
-                            if !trimmed.is_empty() {
-                                let msg = if id == SPEI_HYPOTHESIS.0 {
-                                    VoiceEvent::Partial(trimmed)
-                                } else {
-                                    VoiceEvent::Final(trimmed)
-                                };
-                                if tx.send(msg).is_err() {
-                                    let _ = grammar.SetDictationState(SPRS_INACTIVE);
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    } else if (kind == SPET_LPARAM_IS_POINTER.0 || kind == SPET_LPARAM_IS_STRING.0)
-                        && !ptr.is_null()
-                    {
-                        CoTaskMemFree(Some(ptr));
-                    }
-                    if id == SPEI_END_SR_STREAM.0 {
-                        let _ = grammar.SetDictationState(SPRS_INACTIVE);
-                        return Ok(());
-                    }
-                }
-            }
-            let _ = grammar.SetDictationState(SPRS_INACTIVE);
-            Ok(())
-        }
-    }
-}
-
-impl Drop for VoiceListener {
-    fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

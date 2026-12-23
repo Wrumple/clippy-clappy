@@ -593,6 +593,12 @@ fn clause_cuts(low: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// The window in front is asked before the reflex: it may have the field the words are for, or
+/// a dark mode of its own.
+fn window_first(plan: &reflex::ReflexPlan) -> bool {
+    plan.actions.iter().any(|a| matches!(a, Action::Type { .. } | Action::DarkMode(_)))
+}
+
 /// A plain reflex (hotkey phrase, scroll, focus) used as one link of a chain.
 fn reflex_link(text: &str) -> Option<(Step, Verb)> {
     let plan = reflex::try_match(text)?;
@@ -702,7 +708,7 @@ pub fn next_step(text: &str, prev: Option<Verb>, ui: &dyn Ui) -> Option<(Step, V
     // A phrase the key reflexes own ("select all", "open the start menu") stays theirs.
     if prev.is_none()
         && let Some(plan) = reflex::try_match(&s)
-        && !plan.actions.iter().any(|a| matches!(a, Action::Type { .. }))
+        && !window_first(&plan)
     {
         return None;
     }
@@ -973,7 +979,7 @@ pub fn run(text: &str, x: &mut Exec<'_>) -> Outcome {
     let names_menu = [" menu", " tab", " dropdown", " drop-down"].iter().any(|w| low.contains(w));
     if !names_menu
         && let Ok(Some(plan)) = reflex::plan(text)
-        && !plan.actions.iter().any(|a| matches!(a, Action::Type { .. }))
+        && !window_first(&plan)
     {
         return out;
     }

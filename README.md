@@ -78,7 +78,7 @@ weak spots.
 
 Press **Ctrl+Alt+Space** for the command bar. Type while a task runs to steer it. Up and Down
 bring back earlier commands. `--voice`
-listens through the microphone with Windows' offline speech recognition; `--speak` reads replies
+[listens for its name](#talking-to-it); `--speak` reads replies
 aloud. `--dry-run` shows what it would do and sends no clicks or keys.
 
 <p align="center">
@@ -99,8 +99,31 @@ aloud. `--dry-run` shows what it would do and sends no clicks or keys.
     `OPENROUTER_API_KEY`.
 - A graphics card with Vulkan for the local model at the speeds below. With none, or with a
   card that is full, the model runs on the CPU, slower.
-- File search uses the Windows Search index. The camera view needs a webcam. `--voice` needs a
-  Windows speech language installed.
+- File search uses the Windows Search index. The camera view needs a webcam. `--voice` needs
+  [Whisper](#talking-to-it).
+
+## Talking to it
+
+With `--voice` it hears "Clippy, open YouTube", "scroll down, Clippy", or "Hey Clippy" and then the
+command. "Stop" needs no name. Whatever else is said in the room is dropped: not carried out, not
+saved. The words are read on this PC by [Whisper](https://github.com/SYSTRAN/faster-whisper), on
+the CPU, about a second after you stop talking. It needs a Python with two packages, and the model
+(0.49 GB) in `%LOCALAPPDATA%\ClippyClappy\models\faster-whisper-small.en`:
+
+```powershell
+pip install faster-whisper sounddevice
+$to = "$env:LOCALAPPDATA\ClippyClappy\models\faster-whisper-small.en"
+New-Item -ItemType Directory -Force $to | Out-Null
+foreach ($f in "model.bin", "config.json", "tokenizer.json", "vocabulary.txt") {
+  curl.exe -L -o "$to\$f" "https://huggingface.co/Systran/faster-whisper-small.en/resolve/main/$f"
+}
+```
+
+A model folder another program keeps can be a line in `models\elsewhere.txt` instead.
+`CLIPPY_CLAPPY_PYTHON` names the `python.exe` when it is not found by itself.
+
+Commands and what came of them are kept in `%LOCALAPPDATA%\ClippyClappy\history.jsonl`, on this PC
+only and without anything it typed for you, so one that went wrong can be looked up.
 
 ## The local model
 

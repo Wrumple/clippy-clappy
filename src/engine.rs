@@ -24,7 +24,8 @@ use crate::reflex::{self, Intent};
 use crate::rl;
 use crate::takeover::{TakeoverEvent, TakeoverHandle, TakeoverWatch};
 use crate::tools::{ToolCall, execute_tool};
-use crate::voice::{Speaker, SpeakerHandle, VoiceEvent, VoiceListener};
+use crate::ears::{Attention, Said, VoiceEvent, VoiceListener};
+use crate::voice::{Speaker, SpeakerHandle};
 use crate::watcher::ActivityWatcher;
 use crate::wincmd;
 use serde_json::{Value, json};
@@ -432,7 +433,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         cfg.local_only
     );
 
-    let speaker = if cfg.speak_replies || cfg.use_voice {
+    let speaker = if cfg.speak_replies {
         Some(Speaker::start())
     } else {
         None
@@ -457,28 +458,31 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         std::thread::Builder::new()
             .name("clappy-voice-bridge".into())
             .spawn(move || {
+                let mut attention = Attention::default();
                 while let Ok(ev) = vrx.recv() {
                     match ev {
-                        VoiceEvent::Ready => eprintln!("[voice] listening (offline SAPI mic)"),
-                        VoiceEvent::Partial(p) => {
-                            if let Some(s) = &spk_v
-                                && s.is_speaking()
-                            {
-                                s.stop();
-                            }
-                            ov_v.set_caption(&p);
-                        }
+                        VoiceEvent::Ready => eprintln!("[voice] listening for \"Clippy, ...\""),
                         VoiceEvent::Final(f) => {
+                            let said = attention.hear(&f, Instant::now());
+                            if said == Said::NotToMe {
+                                continue;
+                            }
                             if let Some(s) = &spk_v {
                                 s.stop();
                             }
-                            eprintln!("[heard] {f}");
-                            if tx_voice.send(f).is_err() {
+                            let Said::Command(c) = said else {
+                                ov_v.set_caption("Listening");
+                                continue;
+                            };
+                            eprintln!("[heard] {c}");
+                            ov_v.set_caption(&c);
+                            if tx_voice.send(c).is_err() {
                                 break;
                             }
                         }
                         VoiceEvent::Error(e) => {
                             eprintln!("[voice] error: {e}");
+                            ov_v.set_caption(format!("Not listening: {e}"));
                             break;
                         }
                     }
@@ -578,7 +582,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
             continue;
         }
         // "stop" with nothing running: hush the voice, do not hand "stop" to the model as a task.
-        if cmd.eq_ignore_ascii_case("stop") || cmd.eq_ignore_ascii_case("cancel") {
+        if reflex::is_stop(cmd) {
             if let Some(sp) = spk.as_ref() {
                 sp.stop();
             }
@@ -588,7 +592,11 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         if tk.is_paused() {
             tk.resume();
         }
-        let mut sink = |_ev: TaskEvent| {};
+        let mut sink = |ev: TaskEvent| {
+            if !cfg.dry_run {
+                note_history(cmd, &ev);
+            }
+        };
         let last_hwnd = _composer
             .as_ref()
             .map_or(0, FloatingComposer::last_target_hwnd);
@@ -612,6 +620,15 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// What came of a command, for the history on this PC.
+pub fn note_history(asked: &str, ev: &TaskEvent) {
+    match ev {
+        TaskEvent::Action { text, tier, .. } | TaskEvent::Reply { text, tier, .. } => crate::history::note(asked, tier, text),
+        TaskEvent::Blocked(why) => crate::history::note(asked, "blocked", why),
+        TaskEvent::Status(_) | TaskEvent::Token(_) => {}
+    }
 }
 
 fn max_settle(speed: Speed) -> Duration {
@@ -768,6 +785,7 @@ pub fn execute_task_events(
     on_event: &mut dyn FnMut(TaskEvent),
 ) -> Result<(), String> {
     let monitor_rect = stream.monitor().rect;
+    let as_said = prompt.trim();
 
     // "draw a cat", "circle the save button": looked up and drawn, never a click.
     if cfg.use_reflexes
@@ -859,6 +877,22 @@ pub fn execute_task_events(
                 Err(why)
             }
         };
+    }
+
+    // The clock knows, a model makes it up ("It's 3:17 PM", at 21:42).
+    if cfg.use_reflexes
+        && let Some(text) = reflex::clock_answer(prompt)
+    {
+        ov.set_status(StatusMode::Listening, session.label());
+        ov.set_caption(&text);
+        if echo_stdout {
+            println!("[clock] {text}");
+        }
+        if let Some(sp) = speaker {
+            sp.speak(&text);
+        }
+        on_event(TaskEvent::Reply { text, ms: 0, tier: "clock" });
+        return Ok(());
     }
 
     // 0. Conversational & Active-Agent Inspection Fast-Paths
@@ -1095,6 +1129,9 @@ pub fn execute_task_events(
         }
     }
     let prompt: &str = rest_of_task.as_deref().unwrap_or(prompt);
+    // "turn on bluetooth", and the window in front has no such switch: Windows' own page does.
+    let in_settings = if cfg.use_reflexes { reflex::settings_task(prompt) } else { None };
+    let prompt: &str = in_settings.as_deref().unwrap_or(prompt);
 
     let reflex_plan = if cfg.use_reflexes {
         match reflex::plan(prompt) {
@@ -1538,6 +1575,8 @@ pub fn execute_task_events(
         }
     }
     let mut clicked_once = false;
+    // Something was done to the PC in this task.
+    let mut acted = false;
 
     for step_idx in 1..=cfg.max_steps {
         // Non-blocking mid-task user steering (OpenDive pattern): type anytime while running!
@@ -1547,7 +1586,7 @@ pub fn execute_task_events(
                 if s.is_empty() {
                     continue;
                 }
-                if s.eq_ignore_ascii_case("stop") || s.eq_ignore_ascii_case("cancel") {
+                if reflex::is_stop(s) {
                     ov.set_status(StatusMode::Listening, session.label());
                     return Err("stopped by user".into());
                 }
@@ -1650,6 +1689,9 @@ pub fn execute_task_events(
 
         if turn.tool_calls.is_empty() {
             let reply_clean = crate::voice::clean_for_speech(&turn.text);
+            if reply_clean.is_empty() && !acted {
+                return Err(say(format!("Couldn't do \"{as_said}\""), on_event));
+            }
             if !reply_clean.is_empty() {
                 if let Some(sp) = speaker {
                     sp.speak(&reply_clean);
@@ -1842,7 +1884,12 @@ pub fn execute_task_events(
             if out.mutated_screen {
                 mutated = true;
             }
+            acted |= out.result["completed"].as_u64().is_some_and(|n| n > 0) || refined.name == "annotate";
             if out.finished {
+                // "Open Netflix", says a small model, and calls it done without a single step.
+                if !acted && !asks_to_know(as_said) {
+                    return Err(say(format!("Couldn't do \"{as_said}\""), on_event));
+                }
                 finished = true;
                 if let Some(sum) = out.final_summary {
                     if echo_stdout {
@@ -1938,6 +1985,16 @@ pub fn execute_task_events(
 
     ov.set_status(StatusMode::Listening, session.label());
     Err(format!("reached max steps ({})", cfg.max_steps))
+}
+
+/// The task is after an answer, so ending it with words alone is no empty claim.
+fn asks_to_know(task: &str) -> bool {
+    const ASKS: &[&str] = &[
+        "what", "what's", "whats", "who", "when", "where", "why", "how", "which", "is", "are", "does", "did", "do", "check", "tell",
+        "read", "find", "see", "count", "look", "describe", "summarize", "explain", "compare", "make sure",
+    ];
+    let low = reflex::strip_conversational_wrappers(task).to_lowercase();
+    low.split_whitespace().next().is_some_and(|w| ASKS.contains(&w)) || task.trim_end().ends_with('?')
 }
 
 /// Words that say what a thing looks like or where it is: only a look finds it.
@@ -2091,7 +2148,7 @@ fn run_planner(
         for line in steer_rx.into_iter().flat_map(|rx| rx.try_iter()) {
             match line.trim() {
                 "" => {}
-                s if ["stop", "cancel"].iter().any(|w| s.eq_ignore_ascii_case(w)) => return Err("stopped by user".into()),
+                s if reflex::is_stop(s) => return Err("stopped by user".into()),
                 s if ["quit", "exit"].iter().any(|w| s.eq_ignore_ascii_case(w)) => {
                     tk.kill("user quit");
                     return Err("stopped by user".into());

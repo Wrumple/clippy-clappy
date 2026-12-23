@@ -85,6 +85,7 @@ pub fn strip_conversational_wrappers(raw: &str) -> String {
         "i need you to",
         "i'd like you to",
         "i want to",
+        "i wanna",
         "i need to",
         "i'd like to",
         "i would like to",
@@ -140,6 +141,206 @@ pub fn strip_conversational_wrappers(raw: &str) -> String {
         }
     }
     s
+}
+
+/// "Stop", in the words people use for it: ends what is running and quiets the voice.
+pub fn is_stop(text: &str) -> bool {
+    let low = strip_conversational_wrappers(text).trim_end_matches(['.', '!', '?', ',']).trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "stop" | "cancel" | "stop it" | "stop that" | "never mind" | "nevermind" | "forget it" | "be quiet" | "quiet" | "shut up"
+            | "stop talking" | "cancel that"
+    )
+}
+
+/// The time and the date, from the PC's clock.
+pub fn clock_answer(prompt: &str) -> Option<String> {
+    let low = strip_conversational_wrappers(prompt).trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase();
+    let low = low.strip_prefix("tell me ").unwrap_or(&low);
+    let time = matches!(low, "what time is it" | "what time is it now" | "what's the time" | "whats the time" | "what is the time" | "the time" | "time");
+    let date = matches!(
+        low,
+        "what day is it" | "what day is it today" | "what day is today" | "what's the date" | "whats the date" | "what is the date"
+            | "what's the date today" | "what's today's date" | "whats todays date" | "what is today's date" | "the date" | "date"
+            | "what's today" | "what is today"
+    );
+    if !time && !date {
+        return None;
+    }
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    Some(if time { clock_time(now.wHour, now.wMinute) } else { clock_date(now.wDayOfWeek, now.wMonth, now.wDay) })
+}
+
+fn clock_time(hour: u16, minute: u16) -> String {
+    format!("{}:{minute:02} {}", if hour.is_multiple_of(12) { 12 } else { hour % 12 }, if hour < 12 { "AM" } else { "PM" })
+}
+
+fn clock_date(weekday: u16, month: u16, day: u16) -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    ];
+    format!("{}, {} {day}", DAYS[usize::from(weekday) % 7], MONTHS[usize::from(month.max(1) - 1) % 12])
+}
+
+/// A switch of Windows' own ("turn on bluetooth", "set a timer for 5 minutes") as the page or
+/// app that has it, then the step there.
+pub fn settings_task(prompt: &str) -> Option<String> {
+    let clean = strip_conversational_wrappers(prompt);
+    let said = clean.trim().trim_end_matches(['.', '!', '?']).trim();
+    let low = said.to_ascii_lowercase();
+    if ["set a timer ", "set timer ", "start a timer ", "set an alarm ", "set alarm "].iter().any(|v| low.starts_with(v)) {
+        return Some(format!("open clock and {said}"));
+    }
+    let of = |on: &str, off: &str| -> Option<(bool, String)> {
+        low.strip_prefix(on).map(|x| (true, x.to_string())).or_else(|| low.strip_prefix(off).map(|x| (false, x.to_string())))
+    };
+    let (on, what) = of("turn on ", "turn off ").or_else(|| of("enable ", "disable ")).or_else(|| of("switch on ", "switch off ")).or_else(|| {
+        let x = low.strip_prefix("turn ")?;
+        x.strip_suffix(" on").map(|x| (true, x.to_string())).or_else(|| x.strip_suffix(" off").map(|x| (false, x.to_string())))
+    })?;
+    let page = match what.trim_start_matches("the ").trim_start_matches("my ") {
+        "bluetooth" => "bluetooth",
+        "wifi" | "wi-fi" => "wifi",
+        "airplane mode" => "airplane mode",
+        "night light" => "night light",
+        "do not disturb" => "do not disturb",
+        _ => return None,
+    };
+    Some(format!("open {page} settings and turn {} {page}", if on { "on" } else { "off" }))
+}
+
+/// Volume, music, zoom, windows and the PC itself, in the words people use for them.
+fn everyday(lower: &str) -> Option<ReflexPlan> {
+    // "a bit" is a nudge, "a lot" a shove.
+    let (said, much) = [(" a little bit", 0), (" a little", 0), (" a bit", 0), (" slightly", 0), (" a lot", 2)]
+        .iter()
+        .find_map(|(tail, much)| lower.strip_suffix(tail).map(|s| (s, *much)))
+        .unwrap_or((lower, 1));
+    let is = |list: &[&str]| list.contains(&said);
+    let keys = |summary: &str, combo: &str, times: usize| {
+        Some(ReflexPlan { summary: summary.into(), actions: vec![Action::Keys { combo: combo.into() }; times] })
+    };
+    let one = |summary: &str, action: Action| Some(ReflexPlan { summary: summary.into(), actions: vec![action] });
+    // a press is 2 %
+    let volume = [2, 5, 15][much];
+    let up_down = |up: &[&str], down: &[&str], things: &[&str]| -> Option<bool> {
+        let named = |verbs: &[&str]| {
+            verbs.iter().any(|v| {
+                things.iter().any(|t| ["", "the "].iter().any(|the| said == format!("{v} {the}{t}") || v.split_once(' ').is_some_and(|(a, b)| said == format!("{a} {the}{t} {b}"))))
+            })
+        };
+        if named(up) { Some(true) } else { named(down).then_some(false) }
+    };
+    let louder = up_down(&["turn up", "raise", "increase", "bring up"], &["turn down", "lower", "decrease", "reduce", "bring down"], &["volume", "sound", "music", "audio"]);
+    if louder == Some(true) || is(&["volume up", "louder", "make it louder", "turn it up", "a louder"]) {
+        return keys("Volume up", "volumeup", volume);
+    }
+    if louder == Some(false) || is(&["volume down", "quieter", "make it quieter", "turn it down", "softer"]) {
+        return keys("Volume down", "volumedown", volume);
+    }
+    if is(&["scroll down", "scroll up"]) && much != 1 {
+        let (dy, down) = ([3, 6, 18][much], said.ends_with("down"));
+        return one(if down { "Scrolled down" } else { "Scrolled up" }, Action::ScrollFront { dy: if down { -dy } else { dy }, dx: 0 });
+    }
+    if is(&["make the text bigger", "make it bigger", "make the font bigger", "make everything bigger", "make this bigger", "bigger text"]) {
+        return keys("Zoomed in", "ctrl+plus", [1, 2, 4][much]);
+    }
+    if is(&["make the text smaller", "make it smaller", "make the font smaller", "make everything smaller", "make this smaller", "smaller text"]) {
+        return keys("Zoomed out", "ctrl+minus", [1, 2, 4][much]);
+    }
+    if lower != said {
+        return None;
+    }
+    if is(&[
+        "play", "pause", "play pause", "resume media", "pause media", "unpause", "resume", "pause it", "pause this", "pause that", "pause music",
+        "pause the music", "pause the song", "pause the video", "pause this video", "stop the music", "stop music", "stop the video", "play music",
+        "play the music", "play the video", "resume the music", "resume the video", "resume music", "keep playing",
+    ]) {
+        return keys("Toggled playback", "mediaplay", 1);
+    }
+    if is(&["next track", "next song", "skip track", "skip song", "skip", "skip this", "skip it", "skip this song", "skip the song", "skip this one", "play the next song"]) {
+        return keys("Next track", "medianext", 1);
+    }
+    if is(&["previous track", "prev track", "previous song", "last song", "go back a song", "play the last song", "play the previous song"]) {
+        return keys("Previous track", "mediaprev", 1);
+    }
+    for (side, combo, summary) in [("left", "win+left", "Snapped left"), ("right", "win+right", "Snapped right")] {
+        let whole = said.strip_suffix(side).map(str::trim_end).unwrap_or("");
+        let verb = ["on the", "to the", "on", "to", ""].iter().find_map(|j| whole.strip_suffix(j)).unwrap_or(whole).trim_end();
+        if ["put", "move", "snap"].iter().any(|v| ["this", "it", "this window", "the window"].iter().any(|w| verb == format!("{v} {w}"))) {
+            return keys(summary, combo, 1);
+        }
+    }
+    if is(&["close this window", "close the window", "close this app", "close the app"]) {
+        return keys("Closed window", "alt+f4", 1);
+    }
+    if is(&["show my desktop", "show the desktop", "show me my desktop", "show me the desktop"]) {
+        return keys("Toggled desktop", "win+d", 1);
+    }
+    if is(&["last tab", "go to the last tab", "switch to the last tab"]) {
+        return keys("Last tab", "ctrl+9", 1);
+    }
+    if is(&["first tab", "go to the first tab", "switch to the first tab"]) {
+        return keys("First tab", "ctrl+1", 1);
+    }
+    if is(&["go to the next tab", "switch to the next tab"]) {
+        return keys("Next tab", "ctrl+tab", 1);
+    }
+    if is(&["go to the previous tab", "switch to the previous tab"]) {
+        return keys("Previous tab", "ctrl+shift+tab", 1);
+    }
+    if is(&["make this full screen", "make this fullscreen", "make it fullscreen", "make this window full screen"]) {
+        return keys("Toggled full screen", "f11", 1);
+    }
+    if is(&["select all and copy", "select all and copy it", "copy everything", "copy all", "copy it all", "copy all of it"]) {
+        let combos = ["ctrl+a", "ctrl+c"].map(|c| Action::Keys { combo: c.into() });
+        return Some(ReflexPlan { summary: "Copied all".into(), actions: combos.into() });
+    }
+    if ["lock", "lock up"].iter().any(|v| ["my computer", "the computer", "my pc", "the pc", "this pc", "my screen", "the screen", "windows"].iter().any(|w| said == format!("{v} {w}"))) {
+        return one("Locked", Action::Lock);
+    }
+    if is(&["dark mode", "dark mode on", "turn on dark mode", "turn dark mode on", "switch to dark mode", "enable dark mode", "go dark", "turn off light mode"]) {
+        return one("Dark mode", Action::DarkMode(true));
+    }
+    if is(&["light mode", "light mode on", "turn on light mode", "turn light mode on", "switch to light mode", "enable light mode", "turn off dark mode", "turn dark mode off", "disable dark mode"]) {
+        return one("Light mode", Action::DarkMode(false));
+    }
+    if up_down(&["turn up", "raise", "increase"], &["turn down", "lower", "decrease", "reduce"], &["brightness", "screen brightness"]).is_some() {
+        return one("Opened Display settings", Action::OpenApp { target: "ms-settings:display".into() });
+    }
+    None
+}
+
+/// A question about today's world, which no model on this PC knows the answer to.
+fn is_live_question(lower: &str) -> bool {
+    const LIVE: &[&str] = &["weather", "forecast", "temperature outside", "score", "stock price", "price of ", "news", "exchange rate", "going to rain", "going to snow", "open today"];
+    const HERE: &[&str] = &["this", "that", "here", "screen", "page", "window"];
+    ["what", "how", "is it", "when", "who", "tell me", "will it"].iter().any(|q| lower.starts_with(q))
+        && LIVE.iter().any(|w| lower.contains(w))
+        && !lower.split(|c: char| !c.is_alphanumeric()).any(|w| HERE.contains(&w))
+}
+
+/// "watch netflix", "play some lofi", "listen to jazz": the place, or a search on YouTube.
+fn media_request(prompt: &str) -> Option<Result<String, String>> {
+    let clean = strip_conversational_wrappers(prompt);
+    let said = clean.trim().trim_end_matches(['.', '!', '?']).trim();
+    let low = said.to_ascii_lowercase();
+    if low.len() != said.len() || several_steps(&low) {
+        return None;
+    }
+    let verb = ["watch ", "play ", "listen to ", "put on "].iter().find(|v| low.starts_with(**v))?;
+    let what = &low[verb.len()..];
+    if known_site_url(what).is_some() {
+        return Some(Ok(what.to_string()));
+    }
+    let some = what.strip_prefix("some ");
+    let words: Vec<&str> = what.split_whitespace().collect();
+    let on_screen = words.iter().any(|w| ON_SCREEN_WORDS.contains(w)) || ["the", "my", "for", "me", "a"].contains(&words.first().copied().unwrap_or("the"));
+    if on_screen || words.len() > 8 || (*verb == "put on " && some.is_none()) || what.contains(" on ") {
+        return None;
+    }
+    Some(Err(said[said.len() - some.unwrap_or(what).len()..].to_string()))
 }
 
 /// Classify whether a spoken/typed message is pure conversational chat (~300 ms text-only),
@@ -368,6 +569,7 @@ fn settings_page(name: &str) -> Option<(&'static str, &'static str)> {
         "bluetooth" | "bluetooth and devices" | "devices" => Some(("Bluetooth", "ms-settings:bluetooth")),
         "display" | "screen" | "monitor" | "brightness" => Some(("Display", "ms-settings:display")),
         "wifi" | "wi-fi" | "wireless" => Some(("Wi-Fi", "ms-settings:network-wifi")),
+        "airplane mode" | "airplane" | "flight mode" => Some(("Airplane mode", "ms-settings:network-airplanemode")),
         "network" | "internet" | "network and internet" => Some(("Network", "ms-settings:network")),
         "vpn" => Some(("VPN", "ms-settings:network-vpn")),
         "sound" | "audio" | "volume" => Some(("Sound", "ms-settings:sound")),
@@ -675,6 +877,10 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         .trim()
         .to_ascii_lowercase();
 
+    if let Some(p) = everyday(&lower) {
+        return Some(p);
+    }
+
     // Never hijack multi-step instructions ("open settings and turn on dark mode").
     for sep in [" and ", " then ", ", ", "; "] {
         if lower.contains(sep) {
@@ -742,21 +948,8 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         "open clipboard history" | "clipboard history" => Some(("Opened clipboard history", "win+v")),
         "open file" | "open a file" => Some(("Opened file picker", "ctrl+o")),
         "close window" | "close app" => Some(("Closed window", "alt+f4")),
-        "mute" | "unmute" | "toggle mute" | "mute the sound" | "mute sound" | "mute audio"
-        | "mute the volume" | "unmute the sound" => Some(("Toggled mute", "volumemute")),
-        "volume up" | "louder" | "turn it up" | "turn the volume up" | "turn up the volume"
-        | "turn volume up" | "raise the volume" | "increase volume" | "increase the volume" => {
-            Some(("Volume up", "volumeup"))
-        }
-        "volume down" | "quieter" | "turn it down" | "turn the volume down" | "turn down the volume"
-        | "turn volume down" | "lower the volume" | "decrease volume" | "decrease the volume" => {
-            Some(("Volume down", "volumedown"))
-        }
-        "play" | "pause" | "play pause" | "resume media" | "pause media" => {
-            Some(("Toggled playback", "mediaplay"))
-        }
-        "next track" | "next song" | "skip track" => Some(("Next track", "medianext")),
-        "previous track" | "prev track" | "previous song" => Some(("Previous track", "mediaprev")),
+        "mute" | "unmute" | "toggle mute" | "mute the sound" | "mute sound" | "mute audio" | "mute it"
+        | "mute the volume" | "unmute the sound" | "mute my computer" | "mute the computer" => Some(("Toggled mute", "volumemute")),
         _ => None,
     };
     if let Some((summary, combo)) = simple_hotkey {
@@ -841,9 +1034,20 @@ pub fn try_match(prompt: &str) -> Option<ReflexPlan> {
         ("search for ", "Google", "https://www.google.com/search?q="),
         ("google ", "Google", "https://www.google.com/search?q="),
         ("web search ", "Google", "https://www.google.com/search?q="),
+        ("search the web for ", "Google", "https://www.google.com/search?q="),
+        ("search google for ", "Google", "https://www.google.com/search?q="),
+        ("look up ", "Google", "https://www.google.com/search?q="),
     ];
+    if is_live_question(&lower) {
+        return Some(ReflexPlan {
+            summary: format!("Searched Google for {lower:?}"),
+            actions: vec![Action::OpenApp { target: format!("https://www.google.com/search?q={}", encode_query(&lower)) }],
+        });
+    }
+    // "look up the invoice in my mail" is a job for the window, not the web.
+    let in_an_app = lower.starts_with("look up ") && [" in ", " on ", " here"].iter().any(|w| lower.contains(w));
     for (prefix, site, base) in SITE_SEARCHES {
-        if let Some(rest) = lower.strip_prefix(prefix) {
+        if let Some(rest) = lower.strip_prefix(prefix).filter(|_| !in_an_app) {
             let q = raw[prefix.len()..].trim().trim_end_matches(['.', '!', '?']);
             if !q.is_empty() && !rest.is_empty() {
                 let url = format!("{base}{}", encode_query(q));
@@ -1171,6 +1375,11 @@ pub fn plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
     }
     if let Some(p) = try_match(prompt) {
         return Ok(Some(p));
+    }
+    match media_request(prompt) {
+        Some(Ok(place)) => return plan(&format!("open {place}")),
+        Some(Err(what)) => return plan(&format!("search youtube for {what}")),
+        None => {}
     }
     if let Some(p) = close_plan(prompt)? {
         return Ok(Some(p));
@@ -1526,6 +1735,63 @@ mod tests {
         for other in ["open penguin", "open the door", "open this link", "open the last email", "penguin", "and then he said", "go to bed"] {
             assert!(matches!(plan(other), Ok(None)), "{other}: {:?}", plan(other));
         }
+    }
+
+    /// Said to it for real, or meant the same: none of these needs a model, and the model got
+    /// most of them wrong ("Open Netflix", it answered, and opened nothing).
+    #[test]
+    fn everyday_commands_need_no_model() {
+        let does = |said: &str| match plan(said) {
+            Ok(Some(p)) => match &p.actions[0] {
+                Action::Keys { combo } => format!("{combo} x{}", p.actions.len()),
+                Action::OpenApp { target } => target.clone(),
+                other => format!("{other:?}"),
+            },
+            other => format!("{other:?}"),
+        };
+        for (said, meant) in [
+            ("turn the volume down", "volumedown x5"),
+            ("Turn it up a bit.", "volumeup x2"),
+            ("make it louder", "volumeup x5"),
+            ("turn the music down a lot", "volumedown x15"),
+            ("raise the volume", "volumeup x5"),
+            ("pause the music", "mediaplay x1"),
+            ("skip this song", "medianext x1"),
+            ("scroll down a bit", "ScrollFront { dy: -3, dx: 0 }"),
+            ("make the text bigger", "ctrl+plus x2"),
+            ("put this window on the left", "win+left x1"),
+            ("move this to the right", "win+right x1"),
+            ("make this full screen", "f11 x1"),
+            ("close this window", "alt+f4 x1"),
+            ("show me my desktop", "win+d x1"),
+            ("go to the last tab", "ctrl+9 x1"),
+            ("select all and copy it", "ctrl+a x2"),
+            ("lock my computer", "Lock"),
+            ("turn on dark mode", "DarkMode(true)"),
+            ("turn the brightness down", "ms-settings:display"),
+            ("I want to watch Netflix", "https://www.netflix.com"),
+            ("play some lofi", "https://www.youtube.com/results?search_query=lofi"),
+            ("look up flights to seattle", "https://www.google.com/search?q=flights+to+seattle"),
+            ("what's the weather", "https://www.google.com/search?q=what%27s+the+weather"),
+        ] {
+            assert_eq!(does(said), meant, "{said}");
+            assert_eq!(classify_intent(said), Intent::Action, "{said}");
+        }
+        for other in ["play the first video", "watch this", "put on a hat", "look up the invoice in my mail", "what is this page about", "make it a list"] {
+            assert_eq!(plan(other), Ok(None), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_clock_and_windows_switches_are_known() {
+        assert_eq!((clock_time(0, 5), clock_time(12, 0), clock_time(21, 42)), ("12:05 AM".into(), "12:00 PM".into(), "9:42 PM".into()));
+        assert_eq!(clock_date(2, 12, 22), "Tuesday, December 22");
+        assert!(clock_answer("Hey Clippy, what time is it?").is_some() && clock_answer("what time is the meeting").is_none());
+        assert_eq!(settings_task("Turn on Bluetooth.").as_deref(), Some("open bluetooth settings and turn on bluetooth"));
+        assert_eq!(settings_task("turn the wifi off").as_deref(), Some("open wifi settings and turn off wifi"));
+        assert_eq!(settings_task("set a timer for 5 minutes").as_deref(), Some("open clock and set a timer for 5 minutes"));
+        assert_eq!(settings_task("turn on the preview pane"), None);
+        assert!(is_stop("Never mind.") && is_stop("Clippy, stop!") && !is_stop("stop the music"));
     }
 
     #[test]

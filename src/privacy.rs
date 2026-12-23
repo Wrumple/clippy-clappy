@@ -299,7 +299,7 @@ impl PrivacyGuard {
     pub fn check_foreground(&mut self) -> Result<(), String> {
         let fg = unsafe { GetForegroundWindow() };
         if self.is_hwnd_private(fg) {
-            return Err("refused: foreground window is a private/password-manager app".into());
+            return Err("refused: the window in front is private, click another one first".into());
         }
         Ok(())
     }

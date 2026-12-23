@@ -43,7 +43,7 @@ SPEED & VISION OPTIONS:
   --no-overlay         Disable click-through DPI-aware status pill & annotations
 
 VOICE & CONVERSATION:
-  --voice              Hands-free local microphone listening (offline SAPI + instant barge-in)
+  --voice              Listen through the microphone: 'Clippy, open YouTube' (offline Whisper, see the README)
   --speak              Read conversational replies and short action confirmations aloud
   --record-rl          Record non-private trajectories for offline RL under %LOCALAPPDATA%\\ClippyClappy\\rl-trajectories
   --rpc                JSON-lines stdin/stdout IPC mode (for Siege Vault and external UIs)
@@ -217,7 +217,6 @@ fn main() -> ExitCode {
             }
             "--voice" => {
                 cfg.use_voice = true;
-                cfg.speak_replies = true;
                 Ok(())
             }
             "--speak" => {

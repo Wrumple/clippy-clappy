@@ -8,7 +8,8 @@ use crate::engine::{self, TaskEvent};
 use crate::overlay::{ClappyOverlay, StatusMode};
 use crate::providers::{self, VisionModelSession, lazy::LazySession};
 use crate::takeover::{TakeoverEvent, TakeoverWatch};
-use crate::voice::{Speaker, VoiceEvent, VoiceListener};
+use crate::ears::{Attention, Said, VoiceEvent, VoiceListener};
+use crate::voice::Speaker;
 use crate::watcher::ActivityWatcher;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -93,6 +94,9 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
             .ok();
         VoiceListener::start(vtx)
     };
+    // `--voice` listens all day, so to its name. A program that turns the microphone on (its
+    // user pressed a key to talk) gets every sentence, unless it asks for `"wake": true`.
+    let mut attention = cfg.use_voice.then(Attention::default);
     if cfg.use_voice {
         voice_listener = Some(start_voice(&msg_tx));
     }
@@ -165,16 +169,19 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                 VoiceEvent::Ready => {
                     emit(json!({"ev": "voice_state", "on": true}));
                 }
-                VoiceEvent::Partial(text) => {
-                    // Instant barge-in: cut TTS the millisecond the user starts speaking.
-                    if spk.is_speaking() {
-                        spk.stop();
-                    }
-                    ov.set_caption(&text);
-                    emit(json!({"ev": "heard", "final": false, "text": text}));
-                }
                 VoiceEvent::Final(text) => {
+                    let text = match attention.as_mut().map(|a| a.hear(&text, std::time::Instant::now())) {
+                        None => text,
+                        Some(Said::Command(c)) => c,
+                        Some(Said::NameOnly) => {
+                            spk.stop();
+                            ov.set_caption("Listening");
+                            continue;
+                        }
+                        Some(Said::NotToMe) => continue,
+                    };
                     spk.stop();
+                    ov.set_caption(&text);
                     emit(json!({"ev": "heard", "final": true, "text": text}));
                     if tk.is_paused() {
                         tk.resume();
@@ -213,6 +220,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                     "voice" => {
                         let on = v["on"].as_bool().unwrap_or(false);
                         cfg.use_voice = on;
+                        attention = (on && v["wake"].as_bool() == Some(true)).then(Attention::default);
                         if on && voice_listener.is_none() {
                             voice_listener = Some(start_voice(&msg_tx));
                         } else if !on {
@@ -335,15 +343,20 @@ fn run_rpc_prompt(
     steer_rx: &mpsc::Receiver<String>,
 ) {
     emit(json!({"ev": "turn_start", "prompt": prompt}));
-    let mut on_ev = |ev: TaskEvent| match ev {
-        TaskEvent::Status(s) => emit(json!({"ev": "status_note", "text": s})),
-        TaskEvent::Token(t) => emit(json!({"ev": "token", "text": t})),
-        TaskEvent::Action { text, ms, tier } => {
-            emit(json!({"ev": "action", "text": text, "ms": ms, "tier": tier}));
+    let mut on_ev = |ev: TaskEvent| {
+        if !cfg.dry_run {
+            engine::note_history(prompt, &ev);
         }
-        TaskEvent::Blocked(why) => emit(json!({"ev": "blocked", "text": why})),
-        TaskEvent::Reply { text, ms, tier } => {
-            emit(json!({"ev": "reply", "text": text, "ms": ms, "tier": tier}));
+        match ev {
+            TaskEvent::Status(s) => emit(json!({"ev": "status_note", "text": s})),
+            TaskEvent::Token(t) => emit(json!({"ev": "token", "text": t})),
+            TaskEvent::Action { text, ms, tier } => {
+                emit(json!({"ev": "action", "text": text, "ms": ms, "tier": tier}));
+            }
+            TaskEvent::Blocked(why) => emit(json!({"ev": "blocked", "text": why})),
+            TaskEvent::Reply { text, ms, tier } => {
+                emit(json!({"ev": "reply", "text": text, "ms": ms, "tier": tier}));
+            }
         }
     };
     let res = engine::execute_task_events(

@@ -91,6 +91,10 @@ pub enum Action {
         app: String,
         all: bool,
     },
+    /// Lock Windows. Only the reflex planner builds this, and the one below.
+    Lock,
+    /// Windows' and the apps' dark (`true`) or light mode.
+    DarkMode(bool),
 }
 
 pub fn resolve_point(x: i32, y: i32, normalized: bool, monitor: Rect) -> (i32, i32) {
@@ -1008,6 +1012,33 @@ pub fn spoken_combo(said: &str) -> Option<String> {
     is_valid_key_combo(&combo).then_some(combo)
 }
 
+/// Keys that Windows itself takes, whatever window is in front: a private one gets nothing.
+fn reaches_no_window(combo: &str) -> bool {
+    matches!(
+        combo.trim().to_ascii_lowercase().as_str(),
+        "volumeup" | "volumedown" | "volumemute" | "mediaplay" | "medianext" | "mediaprev" | "mediastop" | "win+d" | "win+m"
+    )
+}
+
+fn set_dark_mode(on: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
+    use windows::core::w;
+    let light = u32::from(!on);
+    for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
+        let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_DWORD.0, Some((&raw const light).cast()), 4) }
+            .ok()
+            .map_err(|e| format!("Windows kept its colors: {}", e.message()))?;
+    }
+    let what = w!("ImmersiveColorSet");
+    unsafe {
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(what.as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
+    }
+    Ok(())
+}
+
 fn do_keys(combo: &str) -> Result<(), String> {
     let c = combo.trim();
     let parts: Vec<&str> = if c == "+" {
@@ -1311,6 +1342,16 @@ pub fn run_batch(
                     Ok(format!("typed {} chars", text.chars().count()))
                 }
             }),
+            Action::Lock if dry_run => Ok("dry-run lock".to_string()),
+            Action::Lock => unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
+                .map(|()| "locked".to_string())
+                .map_err(|e| format!("Windows did not lock: {}", e.message())),
+            Action::DarkMode(on) if dry_run => Ok(format!("dry-run dark mode {on}")),
+            Action::DarkMode(on) => set_dark_mode(*on).map(|()| format!("dark mode {on}")),
+            Action::Keys { combo } if reaches_no_window(combo) => {
+                hooks.status(&format!("Keys {combo}"));
+                if dry_run { Ok(()) } else { do_keys(combo) }.map(|()| format!("pressed {combo}"))
+            }
             Action::Keys { combo } => priv_guard.check_foreground().and_then(|()| {
                 let lc = combo.trim().to_ascii_lowercase();
                 if !dry_run

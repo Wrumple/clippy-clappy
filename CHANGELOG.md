@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.24.0
+
+It hears what was said, acts only when spoken to, and no longer says "done" when it did nothing.
+
+- **New ears.** `--voice` reads the microphone with Whisper on this PC ([ears.py](src/ears.py), [ears.rs](src/ears.rs)) instead of the recognizer Windows ships. On everyday commands spoken by Windows' two voices the old one got 16 of 50 right ("open youtube" came back as "up in you too"), the new one 53 of 56, in 1.0 s with the CPU fully busy. It needs a Python with `faster-whisper` and the model (README, "Talking to it"); without them it says so and does not listen.
+- **It answers to its name.** "Clippy, open YouTube", "open YouTube, Clippy", or "Hey Clippy" and then the command. Until now every sentence in the room was a command. "Stop", "never mind" and "be quiet" need no name. Over `--rpc`, `{"cmd":"voice","on":true}` still passes on every sentence (its user pressed a key to talk) unless it says `"wake": true`; `heard` events with `"final": false` are gone.
+- **`--voice` is silent.** It switched `--speak` on by itself, and spoke even with `--no-speak`. Replies are read aloud only with `--speak`.
+- **No more empty "done".** A model that ends a task without one step is answered with "Couldn't do ...", unless the task was a question.
+- **Everyday commands without the model:** "make it louder", "turn it up a bit" (4 %, else 10 %; it was 2 %), "pause the music", "skip this song", "I want to watch Netflix", "play some lofi", "look up ...", "make the text bigger", "put this window on the left", "close this window", "show me my desktop", "go to the last tab", "select all and copy it", "lock my computer", "turn on dark mode". "Turn on bluetooth" and "set a timer for 5 minutes" open the page that has it first.
+- **The time and the weather are not made up.** The clock answers the first, a web search the second.
+- **Volume and media keys work with a private window in front.** They reach no window.
+- **History.** Commands and what came of them go to `history.jsonl` on this PC, without anything typed for you.
+- **File search says when Windows Search is turned off** (it said "refused the query").
+- **A test of what people say:** [e2e_everyday.py](tests/e2e/e2e_everyday.py) puts 28 everyday sentences through the real program and, with `--spoken`, through the ears. The 500-task suite sends typed tasks about made-up windows straight to the model, so neither hearing nor these sentences were ever in it.
+
 ## 0.23.1
 
 Automatic floating command-bar hotkey fallback so the pop-up bar still works when another app owns `Ctrl+Alt+Space`.

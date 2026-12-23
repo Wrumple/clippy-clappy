@@ -105,7 +105,7 @@ pub struct RunConfig {
     pub use_composer: bool,
     /// Save & reuse local non-private playbooks under `%LOCALAPPDATA%\ClippyClappy\playbooks.json`.
     pub use_playbooks: bool,
-    /// Continuous hands-free local microphone listening (Windows SAPI 5.4 offline recognizer).
+    /// Listen through the microphone for sentences said to Clippy ([`crate::ears`]).
     pub use_voice: bool,
     /// Speak conversational replies & short action confirmations aloud (<40 ms local SAPI TTS).
     pub speak_replies: bool,
