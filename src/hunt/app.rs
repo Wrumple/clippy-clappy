@@ -413,6 +413,20 @@ pub fn on_hidden_desktop(args: &[String]) -> Result<u32, String> {
 /// Set for the one on the hidden desktop: the process that waits for it.
 pub const PARENT: &str = "CLIPPY_CLAPPY_HUNT_PARENT";
 
+/// The process whose id is in this file runs. No hunt waits longer than half an hour.
+pub fn runs(file: &Path) -> bool {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let old = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(1_800));
+    let Some(pid) = std::fs::read_to_string(file).ok().filter(|_| !old).and_then(|p| p.trim().parse().ok()) else { return false };
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let runs = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let _ = CloseHandle(h);
+        runs
+    }
+}
+
 /// The process that waits for this one is gone (Ctrl+C, its terminal closed).
 pub fn left_alone() -> bool {
     use windows::Win32::Foundation::WAIT_TIMEOUT;

@@ -42,6 +42,11 @@ It runs on a desktop of its own that is never shown. Your pointer, keyboard and 
 at most), `--no-fix`, `--no-judge` (asks Claude nothing), `--pause-while <file>` and `--fresh` set how
 far it goes. One agent works at a time, and has three tries at a bug.
 
+On a PC that others use too, run it in short pieces: every hunt goes on where the last one ended.
+`--yield-after 20` ends it when the `--pause-while` file has been there for 20 seconds, and does not keep
+the PC busy for an agent: the program is closed, the agent finishes, and the next hunt builds and tries
+what it made.
+
 ## What it finds
 
 | Rule | Shown by |

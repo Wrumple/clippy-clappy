@@ -159,6 +159,12 @@ pub struct Book {
     pub checked: Vec<String>,
     /// Other bugs the agents said they saw in the code.
     pub leads: Vec<String>,
+    /// How far this pass is, for the next hunt to go on from: screens whose settings were tried,
+    /// rounds of checks, leads the checks were written with, the build it is on.
+    pub settled: usize,
+    pub rounds: usize,
+    pub leads_checked: usize,
+    pub pass_build: usize,
 }
 
 impl Book {
@@ -233,6 +239,7 @@ impl Book {
     /// Everything is to be tried again: another build came.
     pub fn new_pass(&mut self) {
         self.counts.passes += 1;
+        (self.settled, self.rounds, self.pass_build) = (0, 0, self.build);
         for s in &mut self.screens {
             s.tried.clear();
             s.lost = 0;
@@ -269,7 +276,8 @@ impl Book {
             .collect();
         let c = &self.counts;
         json!({"build": self.build, "counts": {"starts": c.starts, "steps": c.steps, "replays": c.replays, "prompts": c.prompts, "checks": c.checks, "seconds": c.seconds, "passes": c.passes},
-            "bugs": bugs, "screens": screens, "restless": self.restless.iter().collect::<BTreeSet<_>>(), "checked": self.checked, "leads": self.leads})
+            "bugs": bugs, "screens": screens, "restless": self.restless.iter().collect::<BTreeSet<_>>(), "checked": self.checked, "leads": self.leads,
+            "settled": self.settled, "rounds": self.rounds, "leads_checked": self.leads_checked, "pass_build": self.pass_build})
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
@@ -322,18 +330,25 @@ impl Book {
             build: n(&v["build"]) as usize,
             checked: texts(&v["checked"]),
             leads: texts(&v["leads"]),
+            settled: n(&v["settled"]) as usize,
+            rounds: n(&v["rounds"]) as usize,
+            leads_checked: n(&v["leads_checked"]) as usize,
+            pass_build: n(&v["pass_build"]) as usize,
         })
     }
 
-    /// What is on disk, or nothing yet. A bug that was with an agent when the hunt ended waits
-    /// for one again.
+    /// What is on disk, or nothing yet.
     pub fn load(dir: &Path) -> Self {
         let text = std::fs::read_to_string(dir.join("state.json")).unwrap_or_default();
-        let mut book = serde_json::from_str(&text).ok().and_then(|v| Self::from_json(&v)).unwrap_or_default();
-        for b in book.bugs.iter_mut().filter(|b| b.state == State::Sent) {
+        serde_json::from_str(&text).ok().and_then(|v| Self::from_json(&v)).unwrap_or_default()
+    }
+
+    /// Bugs that were with an agent when the last hunt ended wait for one again, but for `kept`,
+    /// whose answer is here.
+    pub fn take_back(&mut self, kept: Option<usize>) {
+        for (_, b) in self.bugs.iter_mut().enumerate().filter(|(i, b)| b.state == State::Sent && Some(*i) != kept) {
             b.state = State::Proven;
         }
-        book
     }
 
     /// Whole or not at all: a hunt can be ended at any moment.
@@ -446,6 +461,7 @@ mod tests {
     fn a_stopped_hunt_goes_on_with_what_it_knew() {
         let mut b = book();
         b.leads.push("press Add twice: it is there twice".into());
+        (b.settled, b.rounds, b.leads_checked, b.pass_build) = (1, 2, 1, 3);
         b.short_cut(1, 0, &[]);
         let mut bug = Bug::new(1, Rule::Dead, "main|go".into());
         bug.steps = vec![Step::Esc];
@@ -456,8 +472,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clappy-hunt-book-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         b.save(&dir);
-        let back = Book::load(&dir);
+        let mut back = Book::load(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+        back.take_back(Some(0));
+        assert_eq!(back.bugs[0].state, State::Sent, "its answer is here");
+        back.take_back(None);
         assert_eq!(back.bugs[0].state, State::Proven, "its agent went with the hunt");
         b.bugs[0].state = State::Proven;
         assert_eq!(back, b);

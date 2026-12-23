@@ -27,16 +27,21 @@ def main():
     ap.add_argument('--judge', action='store_true')
     ap.add_argument('--minutes', default='12')
     ap.add_argument('--pause-while')
+    ap.add_argument('--yield-after')
+    ap.add_argument('--go-on', action='store_true', help='go on from the last run, for hunts in short pieces')
     a = ap.parse_args()
     out = os.path.join(ROOT, 'target', 'hunt-planted')
-    shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(out)
+    if not a.go_on:
+        shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out, exist_ok=True)
     csc = os.path.join(os.environ['WINDIR'], 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
-    subprocess.run([csc, '/nologo', '/target:winexe', '/out:' + os.path.join(out, 'Planted.exe'), os.path.join(HERE, 'planted.cs')], check=True,
-                   creationflags=subprocess.CREATE_NO_WINDOW)
+    if not os.path.exists(os.path.join(out, 'Planted.exe')):
+        subprocess.run([csc, '/nologo', '/target:winexe', '/out:' + os.path.join(out, 'Planted.exe'), os.path.join(HERE, 'planted.cs')], check=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
     line = [a.exe, '--hunt', os.path.join(out, 'Planted.exe'), '--no-fix', '--minutes', a.minutes, '--hunt-dir', os.path.join(out, 'hunts')]
     line += [] if a.judge else ['--no-judge']
     line += ['--pause-while', a.pause_while] if a.pause_while else []
+    line += ['--yield-after', a.yield_after] if a.yield_after else []
     subprocess.run(line, creationflags=subprocess.CREATE_NO_WINDOW)
     with open(os.path.join(out, 'hunts', 'planted', 'state.json'), encoding='utf-8') as f:
         state = json.load(f)

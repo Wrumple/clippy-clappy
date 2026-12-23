@@ -55,6 +55,10 @@ impl Tree {
         Ok(git(&self.root, &["status", "--porcelain"])?.lines().map(|l| l.get(2..).unwrap_or(l).trim().to_string()).collect())
     }
 
+    pub fn head(&self) -> Result<String, String> {
+        git(&self.root, &["rev-parse", "HEAD"])
+    }
+
     pub fn diff(&self) -> String {
         git(&self.root, &["diff", "HEAD"]).unwrap_or_default()
     }

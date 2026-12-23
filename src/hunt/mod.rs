@@ -32,6 +32,8 @@ use step::{Expect, Step, Target};
 
 /// Times an agent may try one bug.
 const TRIES: u32 = 3;
+/// What a hunt ends with that makes room for others.
+const MAKES_ROOM: &str = "it makes room";
 /// Questions to Claude in one hunt.
 const QUESTIONS: u32 = 150;
 
@@ -133,6 +135,9 @@ pub struct Options {
     pub judge: bool,
     /// Do nothing while this file exists.
     pub pause_while: Option<PathBuf>,
+    /// End when that file has been there for this long; and at the end of the time leave an
+    /// agent's answer for the next hunt to build and try. For a PC that is shared.
+    pub yield_after: Option<Duration>,
     pub dir: Option<PathBuf>,
     /// Forget what earlier hunts of it found.
     pub fresh: bool,
@@ -149,6 +154,7 @@ impl Default for Options {
             fix: true,
             judge: true,
             pause_while: None,
+            yield_after: None,
             dir: None,
             fresh: false,
             model: None,
@@ -171,6 +177,9 @@ pub fn run(what: &str, opt: &Options, args: &[String]) -> Result<(), String> {
     let dir = folder_of(&spec, opt)?;
     if std::env::var_os(app::PARENT).is_none() {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if app::runs(&dir.join(RESTING)) {
+            return Err("the last hunt of it still waits for its agent's answer".into());
+        }
         let _ = std::fs::remove_file(dir.join("STOP"));
         println!("Testing {} on a desktop of its own. Report: {}", spec.name, dir.join("report.md").display());
         return match app::on_hidden_desktop(args)? {
@@ -179,11 +188,21 @@ pub fn run(what: &str, opt: &Options, args: &[String]) -> Result<(), String> {
         };
     }
     app::no_crash_boxes();
-    let mut hunt = Hunt::new(spec, opt.clone(), dir)?;
-    let done = hunt.go();
+    let mut hunt = match Hunt::new(spec, opt.clone(), dir) {
+        Err(e) if e == MAKES_ROOM => return Ok(()),
+        made => made?,
+    };
+    let done = match hunt.go() {
+        Err(e) if e == MAKES_ROOM => hunt.leave_answer(),
+        other => other,
+    };
     hunt.finish();
     done
 }
+
+/// Holds the hunt's process id while it only waits for an agent: the program under test is closed
+/// and nothing is built, so whoever shares the PC can go on.
+const RESTING: &str = "RESTING";
 
 /// `--hunt-stop`: the hunt ends after the step it is at, and keeps what it knows.
 pub fn stop(what: &str, opt: &Options) -> Result<(), String> {
@@ -243,12 +262,18 @@ struct Hunt {
     prompts_before: u64,
     /// Windows Claude is looking at, with the steps that led there.
     asked: Vec<Asked>,
+    /// What is being tried: tried again by the next hunt when this one ends in the middle.
+    trying: Option<(usize, String)>,
+    /// An agent's answer the last hunt had no time for.
+    answered: Option<(usize, String)>,
 }
 
 struct Asked {
     answer: std::sync::mpsc::Receiver<Vec<judge::Doubt>>,
     ways: Vec<Vec<Step>>,
     after: Seen,
+    /// The screen and the thing tried there.
+    of: Option<(usize, String)>,
 }
 
 fn newest(dir: &Path, deep: u32) -> Option<SystemTime> {
@@ -315,6 +340,8 @@ impl Hunt {
             real,
             prompts_before,
             asked: Vec::new(),
+            trying: None,
+            answered: None,
         };
         out.prepare()?;
         Ok(out)
@@ -329,15 +356,31 @@ impl Hunt {
 
     /// The first build: of the last commit of the hunt's branch, never of the checkout itself.
     fn prepare(&mut self) -> Result<(), String> {
-        let Some(repo) = self.spec.repo.clone() else { return Ok(()) };
-        self.hold();
+        let Some(repo) = self.spec.repo.clone() else {
+            self.book.take_back(None);
+            return Ok(());
+        };
+        self.hold()?;
         let tree = Tree::open(&repo, &self.spec.folder, &self.spec.slug(), &self.dir.join("work"))?;
+        let to = self.build_folder(self.book.build);
+        let built = to.join(&self.spec.run);
+        let ready = built.is_file() && std::fs::read_to_string(to.with_extension("commit")).is_ok_and(|c| c == tree.head().unwrap_or_default());
+        self.answered = (0..self.book.bugs.len()).filter(|&i| ready && self.opt.fix && self.book.bugs[i].state == State::Sent).find_map(|i| {
+            let answer = std::fs::read_to_string(self.bug_folder(i).join(format!("answer-{}.md", self.book.bugs[i].sent))).ok()?;
+            Some((i, answer))
+        });
+        self.book.take_back(self.answered.as_ref().map(|a| a.0));
         // What an agent had half done when the last hunt ended.
-        if !tree.changed()?.is_empty() {
+        if self.answered.is_none() && !tree.changed()?.is_empty() {
             tree.undo()?;
         }
-        self.say("Building it.");
-        self.exe = tree.build(&self.spec.build, &self.spec.run, &self.build_folder(self.book.build))?;
+        if ready {
+            self.exe = built;
+        } else {
+            self.say("Building it.");
+            self.exe = tree.build(&self.spec.build, &self.spec.run, &to)?;
+            std::fs::write(to.with_extension("commit"), tree.head()?).map_err(|e| e.to_string())?;
+        }
         self.tree = Some(tree);
         Ok(())
     }
@@ -346,19 +389,25 @@ impl Hunt {
         self.dir.join("builds").join(n.to_string())
     }
 
-    /// Waits while the pause file is there.
-    fn hold(&mut self) {
-        let Some(file) = self.opt.pause_while.clone() else { return };
+    /// Waits while the pause file is there, or ends the hunt over it.
+    fn hold(&mut self) -> Result<(), String> {
+        let Some(file) = self.opt.pause_while.clone() else { return Ok(()) };
         if !file.exists() {
-            return;
+            return Ok(());
         }
         let t = Instant::now();
         self.say("Paused.");
         while file.exists() && !self.told_to_stop() {
+            if self.opt.yield_after.is_some_and(|most| t.elapsed() > most) {
+                self.app = None;
+                self.say("Ended to make room. The next hunt goes on from here.");
+                return Err(MAKES_ROOM.into());
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
         self.paused += t.elapsed();
         self.say("Going on.");
+        Ok(())
     }
 
     fn told_to_stop(&self) -> bool {
@@ -375,7 +424,7 @@ impl Hunt {
 
     /// Starts it with fresh settings (or those it `keep`s), and waits for its window.
     fn start(&mut self, keep: bool) -> Result<After, String> {
-        self.hold();
+        self.hold()?;
         // One that would not end stays until the next one had its chance to open.
         let old = if keep { self.app.take() } else { None };
         self.app = None;
@@ -538,7 +587,7 @@ impl Hunt {
 
     /// Does a step and reads what came of it.
     fn act(&mut self, step: &Step) -> Result<Acted, String> {
-        self.hold();
+        self.hold()?;
         self.book.counts.steps += 1;
         let before = self.now.clone();
         let missing = |why: String| Ok(Acted { after: After::Missing(why), found: Vec::new(), changed: false });
@@ -948,6 +997,7 @@ impl Hunt {
         let from = self.at;
         if let Some(i) = from {
             self.book.screens[i].tried.insert(t.id.clone());
+            self.trying = Some((i, t.id.clone()));
         }
         let route: Vec<Step> = from.map(|i| self.book.screens[i].route.clone()).unwrap_or_default();
         let before = self.now.clone();
@@ -1015,8 +1065,9 @@ impl Hunt {
         {
             let did: Vec<String> = t.steps.iter().map(Step::words).collect();
             let answer = judge.doubts(&did.join(" Then: "), &before.tree(), &after.tree());
-            self.asked.push(Asked { answer, ways: vec![steps, trail], after });
+            self.asked.push(Asked { answer, ways: vec![steps, trail], after, of: self.trying.clone() });
         }
+        self.trying = None;
         Ok(())
     }
 
@@ -1036,7 +1087,8 @@ impl Hunt {
                 i += 1;
                 continue;
             };
-            let Asked { ways, after, .. } = self.asked.remove(i);
+            let Asked { ways, after, of, .. } = self.asked.remove(i);
+            self.trying = of;
             for d in doubts.into_iter().filter(|d| judge::says(&after, &d.quote)) {
                 let expect = Step::Expect(Expect::NoText(d.quote.clone()));
                 let Step::Expect(e) = &expect else { continue };
@@ -1049,6 +1101,7 @@ impl Hunt {
                     self.weigh_by(f, ways)?;
                 }
             }
+            self.trying = None;
         }
         Ok(())
     }
@@ -1213,6 +1266,9 @@ impl Hunt {
 
     /// Looks after the agent: takes what it made, sends it the next bug.
     fn tend(&mut self) -> Result<(), String> {
+        if let Some((i, answer)) = self.answered.take() {
+            self.receive(i, Ok(answer))?;
+        }
         if let Some(answer) = self.work.as_ref().and_then(Work::done)
             && let Some(work) = self.work.take()
         {
@@ -1283,7 +1339,7 @@ impl Hunt {
         let said = answer.clone().unwrap_or_else(|e| e);
         let _ = std::fs::write(self.bug_folder(i).join(format!("answer-{sent}.md")), &said);
         let (said, leads) = fix::answer_and_leads(&said);
-        for l in leads {
+        for l in leads.into_iter().filter(|l| !self.book.leads.contains(l)).collect::<Vec<_>>() {
             self.say(&format!("The agent also saw: {l}"));
             self.book.leads.push(l);
         }
@@ -1307,6 +1363,7 @@ impl Hunt {
                 let message = format!("{}\n\nFound, and checked after the fix, by a Clippy Clappy hunt.\n\n{}", fix_title(&b.title), short(&said, 600));
                 let commit = tree.commit(&message)?;
                 self.book.build += 1;
+                std::fs::write(self.build_folder(self.book.build).with_extension("commit"), tree.head()?).map_err(|e| e.to_string())?;
                 self.exe = exe;
                 self.book.bugs[i].commit = commit;
                 self.set(i, State::Fixed, &format!("Build {}: the steps were done again twice and it is gone. The agent: {}", self.book.build, short(&said, 500)));
@@ -1328,7 +1385,7 @@ impl Hunt {
     /// The build an agent's changes make, once the bug is gone from it and what worked still
     /// does. The other `Err`: why it is not good enough, for the agent.
     fn try_build(&mut self, i: usize, tree: &Tree) -> Result<Result<PathBuf, String>, String> {
-        self.hold();
+        self.hold()?;
         self.app = None;
         let to = self.build_folder(self.book.build + 1);
         let _ = std::fs::remove_dir_all(&to);
@@ -1386,11 +1443,6 @@ impl Hunt {
     // ---- the loop ----
 
     fn go(&mut self) -> Result<(), String> {
-        let mut checked = 0;
-        // Leads of an earlier hunt count as new: its checks may not have come to them.
-        let mut leads = 0;
-        let mut kept = false;
-        let mut build = self.book.build;
         let mut failed_starts = 0;
         while !self.over() {
             self.tend()?;
@@ -1421,16 +1473,21 @@ impl Hunt {
             if self.app.is_none() || self.book.next_screen().is_some() {
                 continue;
             }
-            if !kept {
-                kept = true;
-                self.try_settings()?;
+            if self.book.settled < self.book.screens.len() {
+                if let Err(e) = self.try_settings() {
+                    self.book.settled = self.book.settled.saturating_sub(1);
+                    return Err(e);
+                }
                 self.app = None;
                 continue;
             }
-            if self.judge.is_some() && (checked < 2 || leads < self.book.leads.len()) {
-                checked += 1;
-                leads = self.book.leads.len();
-                self.run_checks()?;
+            if self.judge.is_some() && (self.book.rounds < 2 || self.book.leads_checked < self.book.leads.len()) {
+                self.book.rounds += 1;
+                self.book.leads_checked = self.book.leads.len();
+                if let Err(e) = self.run_checks() {
+                    self.book.rounds -= 1;
+                    return Err(e);
+                }
                 self.app = None;
                 continue;
             }
@@ -1440,14 +1497,12 @@ impl Hunt {
                 continue;
             }
             let waiting = self.work.is_some() || self.again.is_some() || (self.may_send() && self.book.next_bug().is_some());
-            if build != self.book.build && !waiting {
+            if self.book.pass_build != self.book.build && !waiting {
                 if self.book.counts.passes + 1 >= self.opt.passes {
                     break;
                 }
-                build = self.book.build;
                 self.say("Everything again, on the new build.");
                 self.book.new_pass();
-                (kept, checked) = (false, 0);
                 self.app = None;
                 continue;
             }
@@ -1455,7 +1510,14 @@ impl Hunt {
                 self.say("Nothing left to try.");
                 break;
             }
+            // On a shared PC nobody waits for others with nothing left to do.
+            if self.opt.yield_after.is_some() {
+                break;
+            }
             self.wander()?;
+        }
+        if self.opt.yield_after.is_some() {
+            return self.leave_answer();
         }
         // An agent that is nearly done is waited for: its work is lost otherwise.
         while let Some(w) = &self.work
@@ -1472,6 +1534,27 @@ impl Hunt {
                 }
                 None => std::thread::sleep(Duration::from_millis(500)),
             }
+        }
+        Ok(())
+    }
+
+    /// Waits for the agent with nothing of the test running, and keeps its answer for the next hunt.
+    fn leave_answer(&mut self) -> Result<(), String> {
+        self.app = None;
+        let Some(w) = self.work.take() else { return Ok(()) };
+        self.save();
+        self.say("The rest waits for the agent; the next hunt builds and tries what it made.");
+        let resting = self.dir.join(RESTING);
+        std::fs::write(&resting, std::process::id().to_string()).map_err(|e| e.to_string())?;
+        while !self.told_to_stop() && w.since.elapsed() < Duration::from_secs(1_260) {
+            if let Some(answer) = w.done() {
+                if let Ok(said) = answer {
+                    let sent = self.book.bugs[w.bug].sent;
+                    let _ = std::fs::write(self.bug_folder(w.bug).join(format!("answer-{sent}.md")), said);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
         Ok(())
     }
@@ -1561,11 +1644,14 @@ impl Hunt {
 
     /// Changes the settings of each screen, closes the program, and looks which are kept.
     fn try_settings(&mut self) -> Result<(), String> {
-        for i in 0..self.book.screens.len() {
+        while self.book.settled < self.book.screens.len() {
+            let i = self.book.settled;
             if self.over() {
                 return Ok(());
             }
-            if !self.go_to(i)? {
+            let there = self.go_to(i)?;
+            self.book.settled += 1;
+            if !there {
                 continue;
             }
             let (route, window) = (self.book.screens[i].route.clone(), self.book.screens[i].window.clone());
@@ -1666,9 +1752,10 @@ impl Hunt {
             }
             self.tend()?;
             let words = steps.iter().map(Step::words).collect::<Vec<_>>().join(" ");
+            let started = self.start(false)?;
             self.book.counts.checks += 1;
             self.book.checked.push(words);
-            if !matches!(self.start(false)?, After::Seen(_)) {
+            if !matches!(started, After::Seen(_)) {
                 continue;
             }
             let mut found = Vec::new();
@@ -1699,9 +1786,15 @@ impl Hunt {
 
     fn finish(&mut self) {
         self.app = None;
+        // Begun and not judged: the next hunt does it again.
+        let open: Vec<(usize, String)> = self.trying.take().into_iter().chain(self.asked.drain(..).filter_map(|a| a.of)).collect();
+        for (i, id) in open {
+            self.book.screens[i].tried.remove(&id);
+        }
         self.save();
         let _ = std::fs::remove_dir_all(self.data());
         let _ = std::fs::remove_file(self.dir.join("STOP"));
+        let _ = std::fs::remove_file(self.dir.join(RESTING));
         let text = self.book.summary(&self.spec.name, self.tree.as_ref().map(|t| t.branch.as_str()));
         let mut asked = HashMap::new();
         if let Some(j) = &self.judge {

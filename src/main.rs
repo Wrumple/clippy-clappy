@@ -69,6 +69,8 @@ TEST A PROGRAM:
   --no-fix             Find and prove bugs, send no prompts
   --no-judge           Ask Claude nothing: rules and known words only
   --pause-while <file> Do nothing while this file exists
+  --yield-after <s>    On a shared PC: end when that file has been there this long, and leave an
+                       agent's answer to the next hunt, which goes on from there
   --hunt-dir <folder>  Where its reports go (default: %LOCALAPPDATA%\\ClippyClappy\\hunts)
   --fresh              Forget what earlier hunts of it found
   --agent <model>      The model that fixes (default: the one --ask-claude uses)
@@ -310,11 +312,12 @@ fn main() -> ExitCode {
             }
             "--hunt" => next(&mut i, a).map(|v| hunt = Some(v)),
             "--hunt-stop" => next(&mut i, a).map(|v| hunt_stop = Some(v)),
-            "--minutes" | "--passes" | "--prompts" => next(&mut i, a).and_then(|v| {
+            "--minutes" | "--passes" | "--prompts" | "--yield-after" => next(&mut i, a).and_then(|v| {
                 let n = v.parse::<u64>().map_err(|_| format!("invalid {a} {v:?}"))?;
                 match a {
                     "--minutes" => hunting.minutes = n.clamp(1, 24 * 60),
                     "--passes" => hunting.passes = n.clamp(1, 100),
+                    "--yield-after" => hunting.yield_after = Some(std::time::Duration::from_secs(n)),
                     _ => hunting.prompts = n,
                 }
                 Ok(())
