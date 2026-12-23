@@ -369,7 +369,8 @@ fn lora_for(model: &Path, files: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Every model of `files`, best first, each with its own picture half, draft model, and LoRA.
-/// Models with an auto-matched Clippy Clappy LoRA rank ahead of untuned base models.
+/// An adapter only decides between two of a kind: over real windows (`tests/bench/bench.py`) the
+/// trained 4B got 76 of 93 tasks right and the untrained Qwen3-VL-8B 94 of 99, as fast.
 fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
     let mut out: Vec<LocalModelAssets> = files
         .iter()
@@ -383,7 +384,10 @@ fn models_of(server_exe: &Path, files: &[PathBuf]) -> Vec<LocalModelAssets> {
             model_gguf: m.clone(),
         })
         .collect();
-    out.sort_by_key(|a| (a.lora_gguf.is_none(), model_rank(&file_low(&a.model_gguf)), file_low(&a.model_gguf)));
+    out.sort_by_key(|a| {
+        let (family, quant) = model_rank(&file_low(&a.model_gguf));
+        (family, a.lora_gguf.is_none(), quant, file_low(&a.model_gguf))
+    });
     out
 }
 
@@ -1401,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn clappy_4b_lora_matches_only_4b_unlocks_planner_and_outranks_untuned_8b() {
+    fn clappy_4b_lora_matches_only_4b_unlocks_planner_and_comes_after_an_8b() {
         let dir = Path::new(r"C:\m");
         let files: Vec<PathBuf> = [
             "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf",
@@ -1413,11 +1417,11 @@ mod tests {
         .map(|n| dir.join(n))
         .collect();
         let got = models_of(Path::new("s.exe"), &files);
-        assert_eq!(got[0].model_name, "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M");
-        assert_eq!(file_low(got[0].lora_gguf.as_deref().unwrap()), "clappy-gui-owl-1.5-4b-lora.gguf");
-        assert!(got[0].plans(), "RL-tuned 4B with clappy LoRA must unlock full planner");
-        assert!(got[1].lora_gguf.is_none(), "4B LoRA must never attach to 8B model");
-        assert!(got[2].lora_gguf.is_none(), "4B LoRA must never attach to Qwen3VL-8B");
+        let tuned = got.last().unwrap();
+        assert_eq!(tuned.model_name, "GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M", "76 of 93 real tasks against the 8B's 94 of 99");
+        assert_eq!(file_low(tuned.lora_gguf.as_deref().unwrap()), "clappy-gui-owl-1.5-4b-lora.gguf");
+        assert!(tuned.plans(), "RL-tuned 4B with clappy LoRA must unlock full planner");
+        assert!(got[..got.len() - 1].iter().all(|m| m.lora_gguf.is_none()), "4B LoRA must never attach to an 8B model");
     }
 
     #[test]

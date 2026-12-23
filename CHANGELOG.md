@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.25.1
+
+- **The better local model is used again.** Since 0.22.0 a model with a trained adapter went before any other, which put the 4B ahead of Qwen3-VL-8B. On the 99 real-window tasks of `bench.py` the trained 4B gets 76 of 93 right (six more were lost to a server that ended) in 2.2 s, the 8B 94 of 99 in 2.1 s. The adapter's 99 % was on simulated windows like the ones it was trained on. The 4B still runs when the 8B has no room on the card. For comparison, Claude Sonnet 5.6 (`--claude`): 96 of 99 in 5.0 s.
+
 ## 0.25.0
 
 Claude helps with what the local model can't do, and the ears answer in a quarter of a second.
