@@ -48,6 +48,26 @@ pub enum Role {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 12] = [
+        Kind::Text,
+        Kind::Check,
+        Kind::Radio,
+        Kind::Combo,
+        Kind::ListItem,
+        Kind::Tab,
+        Kind::MenuItem,
+        Kind::Button,
+        Kind::Link,
+        Kind::TreeItem,
+        Kind::List,
+        Kind::Group,
+    ];
+
+    /// The kind [`Kind::label`] names.
+    pub fn named(label: &str) -> Option<Kind> {
+        Self::ALL.into_iter().find(|k| k.label() == label)
+    }
+
     pub fn is(self, role: Role) -> bool {
         match role {
             Role::Text => self == Kind::Text,
@@ -120,6 +140,8 @@ pub struct Control {
     pub on: Option<bool>,
     /// Has an on/off state of its own (a switch drawn as a button too). With [`Read::state`].
     pub toggles: bool,
+    /// The name its program knows it by ("SaveButton"). Only with [`Read::whole`].
+    pub id: String,
     /// The window it was read in.
     top: isize,
     el: IUIAutomationElement,
@@ -152,6 +174,57 @@ fn bounded(what: impl FnOnce() -> bool + Send + 'static) -> bool {
 }
 
 impl Control {
+    /// The kinds of the elements it sits in, the nearest first.
+    fn holders(&self) -> Vec<(UIA_CONTROLTYPE_ID, IUIAutomationElement)> {
+        let mut out = Vec::new();
+        unsafe {
+            let Some(walker) = automation().and_then(|u| u.ControlViewWalker().ok()) else { return out };
+            let mut at = self.el.clone();
+            while out.len() < 24
+                && let Ok(up) = walker.GetParentElement(&at)
+            {
+                let kind = up.CurrentControlType().unwrap_or_default();
+                out.push((kind, up.clone()));
+                if kind == UIA_WindowControlTypeId {
+                    break;
+                }
+                at = up;
+            }
+        }
+        out
+    }
+
+    /// Part of a window's frame or of another control (a title bar's X, the arrows of a scroll
+    /// bar, the arrow of a drop-down): nobody gave it a name of its own.
+    pub fn is_fitting(&self) -> bool {
+        #[allow(non_upper_case_globals)]
+        self.holders().first().is_some_and(|(k, _)| {
+            matches!(
+                *k,
+                UIA_TitleBarControlTypeId
+                    | UIA_ScrollBarControlTypeId
+                    | UIA_SpinnerControlTypeId
+                    | UIA_ComboBoxControlTypeId
+                    | UIA_SliderControlTypeId
+                    | UIA_ThumbControlTypeId
+            )
+        })
+    }
+
+    /// Something it sits in can be scrolled, so what is out of sight can be brought into it.
+    pub fn can_be_scrolled_to(&self) -> bool {
+        self.holders().iter().any(|(_, up)| unsafe {
+            up.GetCurrentPattern(UIA_ScrollPatternId).ok().and_then(|p| p.cast::<IUIAutomationScrollPattern>().ok()).is_some_and(|p| {
+                p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()) || p.CurrentHorizontallyScrollable().is_ok_and(|b| b.as_bool())
+            })
+        })
+    }
+
+    /// The words that show when the pointer rests on it.
+    pub fn help(&self) -> String {
+        unsafe { self.el.CurrentHelpText() }.map(|b| b.to_string()).unwrap_or_default()
+    }
+
     /// The X in the corner of its window: it ends the window, whatever a page calls "Close".
     pub fn closes_window(&self) -> bool {
         let mut w = windows::Win32::Foundation::RECT::default();
@@ -534,6 +607,16 @@ pub struct Snapshot {
     pub texts: Vec<String>,
     /// The page's own headings, the first ones.
     pub headings: Vec<String>,
+    /// Every text it shows, however long, with the program's name for it. With [`Read::whole`].
+    pub labels: Vec<Label>,
+}
+
+/// A text on a window that is no control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub text: String,
+    pub id: String,
+    pub rect: Rect,
 }
 
 impl Snapshot {
@@ -637,6 +720,9 @@ pub struct Read {
     pub window: Option<isize>,
     /// Each control's value and on/off state too.
     pub state: bool,
+    /// All there is, for testing a program rather than using it ([`crate::hunt`]): controls with
+    /// no name, their ids, long texts, and a window that has no title.
+    pub whole: bool,
 }
 
 /// Read the controls of the window in front. `None` when that window is private, or one
@@ -650,6 +736,7 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
     const MAX_ELEMENTS: i32 = 1500;
     let t0 = std::time::Instant::now();
     let fg = match what.window {
+        Some(h) if what.whole => ground::window_info(h, extra_private)?,
         Some(h) => ground::list_all_windows(extra_private).into_iter().find(|w| w.hwnd == h)?,
         None => ground::resolve_window("foreground", extra_private)?,
     };
@@ -662,6 +749,7 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
     // with how many controls came before it
     let mut texts: Vec<(String, windows::Win32::Foundation::RECT, usize)> = Vec::new();
     let mut headings: Vec<String> = Vec::new();
+    let mut labels: Vec<Label> = Vec::new();
     unsafe {
         let cache = uia.CreateCacheRequest().ok()?;
         for prop in [
@@ -673,6 +761,9 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
             UIA_IsEnabledPropertyId,
         ] {
             let _ = cache.AddProperty(prop);
+        }
+        if what.whole {
+            let _ = cache.AddProperty(UIA_AutomationIdPropertyId);
         }
         if what.state {
             for prop in [
@@ -737,9 +828,15 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
                     continue;
                 }
                 let ctype = el.CachedControlType().unwrap_or_default();
+                let id = if what.whole { el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default() } else { String::new() };
                 if ctype == UIA_TextControlTypeId {
                     let shown = !el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(true);
                     let text = el.CachedName().map(|b| b.to_string()).unwrap_or_default().trim().to_string();
+                    if what.whole && shown && !text.is_empty() && labels.len() < 400 {
+                        let rc = el.CachedBoundingRectangle().unwrap_or_default();
+                        let rect = Rect { l: rc.left, t: rc.top, r: rc.right, b: rc.bottom };
+                        labels.push(Label { text: text.chars().take(500).collect(), id, rect });
+                    }
                     if shown && texts.len() < 80 && (2..=60).contains(&text.chars().count()) {
                         let level = el.GetCachedPropertyValueEx(UIA_HeadingLevelPropertyId, true).ok();
                         let heading = level.and_then(|v| i32::try_from(&v).ok()).is_some_and(|l| l > HeadingLevel_None.0);
@@ -756,7 +853,7 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
                 let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
                 let name = name.trim().to_string();
                 // An unnamed text box is still somewhere to type; anything else needs a name.
-                if name.len() > 120 || (name.is_empty() && kind != Kind::Text) {
+                if !what.whole && (name.len() > 120 || (name.is_empty() && kind != Kind::Text)) {
                     continue;
                 }
                 let rc = el.CachedBoundingRectangle().unwrap_or_default();
@@ -786,7 +883,7 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
                             .map(|b| b.to_string());
                     }
                 }
-                controls.push(Control { name, kind, rect, visible, enabled, value, on, toggles, top: fg.hwnd, el });
+                controls.push(Control { name, kind, rect, visible, enabled, value, on, toggles, id, top: fg.hwnd, el });
             }
         }
     }
@@ -829,7 +926,7 @@ pub fn read(what: Read, extra_private: &[String]) -> Option<Snapshot> {
         let held = &mut controls[i].value;
         *held = Some(held.take().map_or(t.clone(), |v| format!("{v}, {t}")));
     }
-    Some(Snapshot { controls, title: fg.title, process: fg.process, hwnd: fg.hwnd, texts: words, headings })
+    Some(Snapshot { controls, title: fg.title, process: fg.process, hwnd: fg.hwnd, texts: words, headings, labels })
 }
 
 /// Kind and name of the control holding the keyboard (`None` for a kind not listed here:

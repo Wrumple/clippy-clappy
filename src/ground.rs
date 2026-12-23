@@ -393,6 +393,17 @@ fn list_windows_with(extra_private: &[String], include_minimized: bool) -> Vec<W
     out
 }
 
+/// One window by its handle, with or without a title. `None`: gone, or private.
+pub fn window_info(hwnd: isize, extra_private: &[String]) -> Option<WinInfo> {
+    let h = HWND(hwnd as *mut _);
+    let pid = pid_of(h);
+    if pid == 0 || PrivacyGuard::new(extra_private.to_vec()).is_hwnd_private(h) {
+        return None;
+    }
+    let process = process_names().remove(&pid).unwrap_or_default();
+    Some(WinInfo { hwnd, pid, process, title: window_text(h), class: window_class(h), rect: frame_rect(h) })
+}
+
 pub fn resolve_window(query: &str, extra_private: &[String]) -> Option<WinInfo> {
     let wins = list_windows(extra_private);
     let q = query.trim().to_ascii_lowercase();

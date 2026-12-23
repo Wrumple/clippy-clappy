@@ -12,8 +12,9 @@ use crate::ears::{Attention, Said, VoiceEvent, VoiceListener};
 use crate::voice::Speaker;
 use crate::watcher::ActivityWatcher;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
-use std::sync::mpsc;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 fn emit(v: Value) {
@@ -106,22 +107,36 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     // it handled used to arrive only after the task had finished (and then ended the next one).
     let tx_in = msg_tx.clone();
     let steer_in = steer_tx;
+    // Tasks asked for and not done yet. A note is for one of them: with none it has nobody to go
+    // to, and would else wait and turn up in the next task as if it had been said there.
+    let open = Arc::new(AtomicUsize::new(0));
+    let open_in = open.clone();
     std::thread::Builder::new()
         .name("clappy-rpc-in".into())
         .spawn(move || {
             let stdin = io::stdin();
-            for line in stdin.lock().lines().map_while(Result::ok) {
+            for line in engine::lines_of(stdin.lock()) {
                 let t = line.trim();
                 if t.is_empty() {
                     continue;
                 }
-                let Ok(v) = serde_json::from_str::<Value>(t) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(t) else {
+                    emit(json!({"ev": "error", "text": "not a JSON line"}));
+                    continue;
+                };
+                if starts_task(&v) {
+                    open_in.fetch_add(1, Ordering::AcqRel);
+                }
                 match live_note(&v) {
                     Some(LiveNote::Stop) => {
                         let _ = steer_in.send("stop".into());
                     }
                     Some(LiveNote::Steer(text)) => {
-                        let _ = steer_in.send(text);
+                        if open_in.load(Ordering::Acquire) > 0 {
+                            let _ = steer_in.send(text);
+                        } else {
+                            emit(json!({"ev": "error", "text": "nothing is running to steer"}));
+                        }
                         continue;
                     }
                     None => {}
@@ -151,11 +166,15 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                 stream.watch(&m);
             }
             run_rpc_prompt(run_cfg, &mut session, &mut stream, &watcher, &tk, &ov, &spk, $text, &steer_rx);
+            // The last one done: a note that came too late for it is not the next one's.
+            if open.fetch_sub(1, Ordering::AcqRel) == 1 {
+                while steer_rx.try_recv().is_ok() {}
+            }
         }};
     }
 
     loop {
-        if tk.is_killed() {
+        if tk.wants_quit() {
             break;
         }
         let msg = match msg_rx.recv_timeout(Duration::from_millis(120)) {
@@ -186,6 +205,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                     if tk.is_paused() {
                         tk.resume();
                     }
+                    open.fetch_add(1, Ordering::AcqRel);
                     prompt!(&cfg, &text);
                 }
                 VoiceEvent::Error(e) => {
@@ -301,7 +321,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                         one_cfg.pick = pick_of(&v["rect"]);
                         prompt!(&one_cfg, &text);
                     }
-                    _ => {}
+                    other => emit(json!({"ev": "error", "text": format!("unknown cmd {other:?}")})),
                 }
             }
         }
@@ -316,6 +336,15 @@ enum LiveNote {
     Stop,
     /// `{"cmd":"steer","text":"use the second window"}`: a note for the task that is running.
     Steer(String),
+}
+
+/// A command that becomes a task.
+fn starts_task(v: &Value) -> bool {
+    match v["cmd"].as_str() {
+        Some("inspect") => true,
+        Some("send") => v["text"].as_str().is_some_and(|t| !t.trim().is_empty()),
+        _ => false,
+    }
 }
 
 /// A command meant for the task that is running, not for the queue after it.
@@ -395,6 +424,21 @@ mod tests {
         assert_eq!(pick_of(&json!([10, 20, 110, 60])), Some(crate::capture::Rect::new(10, 20, 110, 60)));
         for bad in [json!(null), json!([1, 2, 3]), json!([10, 20, 10, 60]), json!("x")] {
             assert_eq!(pick_of(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_line_in_another_code_page_does_not_end_the_session() {
+        let sent = b"{\"cmd\":\"send\"}\r\n{\"text\":\"caf\xe9\"}\nlast".as_slice();
+        let read: Vec<String> = engine::lines_of(sent).collect();
+        assert_eq!(read, ["{\"cmd\":\"send\"}", "{\"text\":\"caf\u{fffd}\"}", "last"]);
+    }
+
+    #[test]
+    fn only_what_becomes_a_task_can_be_steered() {
+        assert!(starts_task(&json!({"cmd": "send", "text": "open notepad"})) && starts_task(&json!({"cmd": "inspect"})));
+        for none in [json!({"cmd": "send", "text": " "}), json!({"cmd": "status"}), json!({"cmd": "peek", "text": "open"}), json!(1)] {
+            assert!(!starts_task(&none), "{none}");
         }
     }
 

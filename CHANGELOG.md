@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.25.2
+
+What a read of the whole program turned up. Each has a test that fails without the fix.
+
+- **Esc twice in any program ended Clippy Clappy.** With nothing running, two presses of Esc within a second (closing a menu, leaving vim) were taken for its own kill switch, and the resident program quit without a word: the command bar and the ears were gone. Esc twice now ends a task that runs, thinking or acting, and nothing else. After it the program goes on, as the README said.
+- **It asks before the same press in other words.** "Delete permanently", "Delete account", "Erase everything", "Factory reset", "Pay invoice", "Buy ticket", "Submit bid", "Confirm transfer" were pressed without the Yes / No box that "Permanently delete" and "Pay now" get.
+- **A repeated task is not begun again halfway.** When a remembered workflow had pressed a button and then found the window changed, the whole task went to the model from the start, and "Add" was pressed a second time. It now says how far it came, and forgets that workflow.
+- **Nothing that can't be undone is replayed from memory**, wherever the word stands ("Yes, delete it", "Add and send"), and a task with a password, PIN, code or card number in it is no longer written to the playbooks.
+- **"Stop" works while a remembered workflow runs.** It was not listened to there.
+- **"Type thank you" types it.** "Thank you", "thanks" and "please" at the end were taken for manners and cut off.
+- **`--rpc`:** a `steer` sent when nothing runs is answered with an error, where it waited and turned up in the next task; a line that is not UTF-8 no longer ends the session; a line that is not JSON and an unknown `cmd` are answered.
+- **A slow hand pauses it over Remote Desktop too.** Movements of less than a pixel at a time were each rounded to nothing.
+
 ## 0.25.1
 
 - **The better local model is used again.** Since 0.22.0 a model with a trained adapter went before any other, which put the 4B ahead of Qwen3-VL-8B. On the 99 real-window tasks of `bench.py` the trained 4B gets 76 of 93 right (six more were lost to a server that ended) in 2.2 s, the 8B 94 of 99 in 2.1 s. The adapter's 99 % was on simulated windows like the ones it was trained on. The 4B still runs when the 8B has no room on the card. For comparison, Claude Sonnet 5.6 (`--claude`): 96 of 99 in 5.0 s.

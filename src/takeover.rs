@@ -66,13 +66,12 @@ impl TakeoverState {
     }
 
     pub fn on_real_abs_mouse_move(&mut self, ax: i32, ay: i32, now: Instant) -> TakeoverEvent {
-        let prev = self.last_abs_mouse.replace((ax, ay));
-        let Some((px, py)) = prev else {
-            return TakeoverEvent::None;
-        };
+        let (px, py) = *self.last_abs_mouse.get_or_insert((ax, ay));
         // Absolute Raw Input coordinates span 0..65535; scale roughly to screen pixels (~1/32).
         let dx = (ax - px) / 32;
         let dy = (ay - py) / 32;
+        // A slow hand moves less than a pixel at a time: what was not counted is kept.
+        self.last_abs_mouse = Some((px + dx * 32, py + dy * 32));
         self.on_real_mouse_move(dx, dy, now)
     }
 
@@ -120,6 +119,32 @@ impl TakeoverState {
         TakeoverEvent::None
     }
 
+    /// Esc while nothing is armed: twice ends the task that is thinking. With no task there is
+    /// nothing to end, and Esc belongs to whatever program the user is in.
+    pub fn on_esc_unarmed(&mut self, busy: bool, now: Instant) -> TakeoverEvent {
+        if self.killed || self.esc_held {
+            return TakeoverEvent::None;
+        }
+        self.esc_held = true;
+        if !busy {
+            self.last_esc_at = None;
+            return TakeoverEvent::None;
+        }
+        if self.last_esc_at.is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_ESC_WINDOW) {
+            self.kill("double-Esc pressed");
+            return TakeoverEvent::Killed("double-Esc pressed".into());
+        }
+        self.last_esc_at = Some(now);
+        TakeoverEvent::None
+    }
+
+    /// A new task starts with what ended the last one forgotten.
+    pub fn begin(&mut self) {
+        self.killed = false;
+        self.last_esc_at = None;
+        self.resume();
+    }
+
     pub fn resume(&mut self) {
         if !self.killed {
             self.paused = false;
@@ -150,6 +175,10 @@ struct Shared {
     armed: AtomicBool,
     /// A moved mouse is a takeover. Not while the task leaves the pointer alone.
     moves: AtomicBool,
+    /// A task runs, thinking or acting.
+    busy: AtomicBool,
+    /// The user asked the program itself to end, not only the task.
+    quit: AtomicBool,
     state: Mutex<TakeoverState>,
     on_event: Mutex<Option<EventCallback>>,
 }
@@ -161,6 +190,8 @@ impl Shared {
             killed: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             moves: AtomicBool::new(true),
+            busy: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
             state: Mutex::new(TakeoverState::default()),
             on_event: Mutex::new(None),
         }
@@ -250,10 +281,40 @@ impl TakeoverHandle {
         self.shared.emit(ev);
     }
 
+    /// Held while a task runs: a double Esc ends that task, and the next one starts afresh.
+    pub fn task(&self) -> TaskGuard {
+        if !self.wants_quit()
+            && let Ok(mut s) = self.shared.state.lock()
+        {
+            s.begin();
+            self.shared.sync_flags(&s);
+        }
+        self.shared.busy.store(true, Ordering::Release);
+        TaskGuard(self.shared.clone())
+    }
+
+    /// End the task and then the program ("quit" typed while a task runs).
+    pub fn quit(&self) {
+        self.shared.quit.store(true, Ordering::Release);
+        self.kill("user quit");
+    }
+
+    pub fn wants_quit(&self) -> bool {
+        self.shared.quit.load(Ordering::Acquire)
+    }
+
     pub fn set_callback(&self, f: impl Fn(TakeoverEvent) + Send + Sync + 'static) {
         if let Ok(mut cb) = self.shared.on_event.lock() {
             *cb = Some(Box::new(f));
         }
+    }
+}
+
+pub struct TaskGuard(Arc<Shared>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
     }
 }
 
@@ -405,23 +466,8 @@ fn run_raw_input_loop(
                 if is_up {
                     st.on_real_key_up(kb.VKey);
                     TakeoverEvent::None
-                } else if kb.VKey == VK_ESCAPE {
-                    if st.killed || st.esc_held {
-                        TakeoverEvent::None
-                    } else if !armed {
-                        st.esc_held = true;
-                        if let Some(prev) = st.last_esc_at
-                            && now.saturating_duration_since(prev) <= DOUBLE_ESC_WINDOW
-                        {
-                            st.kill("double-Esc pressed");
-                            TakeoverEvent::Killed("double-Esc pressed".into())
-                        } else {
-                            st.last_esc_at = Some(now);
-                            TakeoverEvent::None
-                        }
-                    } else {
-                        st.on_real_key_down(kb.VKey, now)
-                    }
+                } else if kb.VKey == VK_ESCAPE && !armed {
+                    st.on_esc_unarmed(shared.busy.load(Ordering::Acquire), now)
                 } else if armed {
                     st.on_real_key_down(kb.VKey, now)
                 } else {
@@ -515,6 +561,38 @@ fn run_raw_input_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_twice_in_another_program_is_not_for_clippy() {
+        let (mut s, t) = (TakeoverState::default(), Instant::now());
+        let press = |s: &mut TakeoverState, busy, ms| {
+            let ev = s.on_esc_unarmed(busy, t + Duration::from_millis(ms));
+            s.on_real_key_up(0x1B);
+            ev
+        };
+        assert_eq!((press(&mut s, false, 0), press(&mut s, false, 150)), (TakeoverEvent::None, TakeoverEvent::None));
+        assert!(!s.killed, "nothing ran");
+        assert_eq!(press(&mut s, true, 300), TakeoverEvent::None, "one from before the task does not count");
+        assert!(matches!(press(&mut s, true, 450), TakeoverEvent::Killed(_)));
+        let watch = TakeoverWatch::mock();
+        let h = watch.handle();
+        h.kill("double-Esc pressed");
+        assert!(h.is_killed() && !h.wants_quit(), "the task ends, the program goes on");
+        let task = h.task();
+        assert!(!h.is_killed() && !h.is_paused(), "the next task starts afresh");
+        h.quit();
+        drop(task);
+        assert!(h.wants_quit() && h.is_killed());
+    }
+
+    #[test]
+    fn a_slow_hand_on_a_remote_desktop_pauses_too() {
+        let (mut s, t) = (TakeoverState::default(), Instant::now());
+        for i in 0..200 {
+            s.on_real_abs_mouse_move(32_000 + i * 20, 32_000, t + Duration::from_millis(8 * i as u64));
+        }
+        assert!(s.paused, "125 pixels in 1.6 s");
+    }
 
     #[test]
     fn mouse_takeover_and_double_esc_work() {

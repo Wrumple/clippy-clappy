@@ -121,6 +121,11 @@ pub fn strip_conversational_wrappers(raw: &str) -> String {
         "thanks",
         "thank you",
     ];
+    // "type thank you": there the thanks are the words asked for.
+    let low = s.to_ascii_lowercase();
+    if ["type ", "write "].iter().any(|v| low.starts_with(v)) {
+        return s;
+    }
     loop {
         let trimmed = s.trim_end_matches(['.', '!', '?']).trim();
         let low = trimmed.to_ascii_lowercase();
@@ -1744,6 +1749,15 @@ pub fn try_direct_click_target(prompt: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thanks_and_please_are_typed_when_they_are_the_text() {
+        for (said, text) in [("type thank you", "thank you"), ("please type thanks", "thanks"), ("type yes please and press enter", "yes please")] {
+            let plan = try_match(said).unwrap_or_else(|| panic!("{said}"));
+            assert_eq!(plan.actions[0], Action::Type { text: text.into() }, "{said}");
+        }
+        assert!(try_match("open youtube please").is_some());
+    }
 
     /// However "open edge" is typed, said or heard, it opens Edge; what is no app is never one.
     #[test]

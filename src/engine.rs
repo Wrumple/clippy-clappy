@@ -514,7 +514,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
             .name("clappy-stdin".into())
             .spawn(move || {
                 let stdin = io::stdin();
-                for line in stdin.lock().lines().map_while(Result::ok) {
+                for line in lines_of(stdin.lock()) {
                     if tx_stdin.send(line).is_err() {
                         break;
                     }
@@ -566,7 +566,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     let mut stdout = io::stdout();
     let mut need_prompt = true;
     loop {
-        if tk.is_killed() {
+        if tk.wants_quit() {
             break;
         }
         if need_prompt {
@@ -635,6 +635,18 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// The lines of a stream, to its end. A line that is not UTF-8 (a console on another code page)
+/// is read as well as it can be: it does not end the ones after it.
+pub fn lines_of(mut from: impl BufRead) -> impl Iterator<Item = String> {
+    std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        match from.read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 => Some(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string()),
+            _ => None,
+        }
+    })
 }
 
 /// What came of a command, for the history on this PC.
@@ -818,6 +830,7 @@ pub fn execute_task_events(
     echo_stdout: bool,
     on_event: &mut dyn FnMut(TaskEvent),
 ) -> Result<(), String> {
+    let _task = tk.task();
     if !cfg.ask_claude || cfg.backend == BackendKind::ClaudeCode || providers::claude_cli::program().is_none() {
         return run_task(
             cfg, session, stream, watcher, tk, ov, speaker, prompt, steer_rx, last_external_hwnd, echo_stdout, on_event,
@@ -1419,7 +1432,7 @@ fn run_task(
                 if cfg.use_playbooks
                     && cfg.windows.is_empty()
                     && !cfg.dry_run
-                    && let Some(res) = try_replay_uia_playbook(cfg, &active_prompt, monitor_rect, tk, ov, echo_stdout, on_event)
+                    && let Some(res) = try_replay_uia_playbook(cfg, &active_prompt, monitor_rect, tk, ov, steer_rx, echo_stdout, on_event)
                 {
                     match res {
                         Ok(said) => {
@@ -1703,7 +1716,7 @@ fn run_task(
                     return Err("stopped by user".into());
                 }
                 if s.eq_ignore_ascii_case("quit") || s.eq_ignore_ascii_case("exit") {
-                    tk.kill("user quit");
+                    tk.quit();
                     return Err("stopped by user".into());
                 }
                 eprintln!("[steer] applying live note: {s}");
@@ -2192,12 +2205,14 @@ impl planner::Brain for SessionBrain<'_> {
 
 /// Try 0-model compiled UIA playbook replay for a repeated non-destructive task in the
 /// foreground window. Returns `None` if no compiled playbook exists or the UI changed.
+#[allow(clippy::too_many_arguments)]
 fn try_replay_uia_playbook(
     cfg: &RunConfig,
     task: &str,
     monitor: Rect,
     tk: &TakeoverHandle,
     ov: &OverlayHandle,
+    steer_rx: Option<&mpsc::Receiver<String>>,
     echo_stdout: bool,
     on_event: &mut dyn FnMut(TaskEvent),
 ) -> Option<Result<String, String>> {
@@ -2207,7 +2222,7 @@ fn try_replay_uia_playbook(
         return Some(Err(why));
     }
     let t0 = Instant::now();
-    let mut steer = || -> Result<Option<String>, String> { Ok(None) };
+    let mut steer = || heard_meanwhile(steer_rx, tk);
     let mut hooks = ReflexHooks { overlay: ov.clone() };
     let mut hands = |h: planner::Hand| -> Result<(), String> {
         let act = match h {
@@ -2241,8 +2256,31 @@ fn try_replay_uia_playbook(
             Some(Ok(said))
         }
         Ok(None) => None,
-        Err(why) => Some(Err(why)),
+        Err(why) => {
+            if why.contains(planner::LEFT_OFF) {
+                // Not the same way again: the next time it is worked out anew.
+                playbook::forget_uia(&fg.title, task);
+            }
+            Some(Err(why))
+        }
     }
+}
+
+/// What was said to the task while it runs: a note for it, or `Err` when it is to stop.
+fn heard_meanwhile(steer_rx: Option<&mpsc::Receiver<String>>, tk: &TakeoverHandle) -> Result<Option<String>, String> {
+    let mut more = Vec::new();
+    for line in steer_rx.into_iter().flat_map(|rx| rx.try_iter()) {
+        match line.trim() {
+            "" => {}
+            s if reflex::is_stop(s) => return Err("stopped by user".into()),
+            s if ["quit", "exit"].iter().any(|w| s.eq_ignore_ascii_case(w)) => {
+                tk.quit();
+                return Err("stopped by user".into());
+            }
+            s => more.push(s.to_string()),
+        }
+    }
+    Ok((!more.is_empty()).then(|| more.join(". ")))
 }
 
 /// The task over the window's controls. `None`: not one for it (the model does not plan, the
@@ -2263,21 +2301,7 @@ fn run_planner(
         return None;
     }
     let t0 = Instant::now();
-    let mut steer = || -> Result<Option<String>, String> {
-        let mut more = Vec::new();
-        for line in steer_rx.into_iter().flat_map(|rx| rx.try_iter()) {
-            match line.trim() {
-                "" => {}
-                s if reflex::is_stop(s) => return Err("stopped by user".into()),
-                s if ["quit", "exit"].iter().any(|w| s.eq_ignore_ascii_case(w)) => {
-                    tk.kill("user quit");
-                    return Err("stopped by user".into());
-                }
-                s => more.push(s.to_string()),
-            }
-        }
-        Ok((!more.is_empty()).then(|| more.join(". ")))
-    };
+    let mut steer = || heard_meanwhile(steer_rx, tk);
     let mut hooks = ReflexHooks { overlay: ov.clone() };
     let mut hands = |h: planner::Hand| -> Result<(), String> {
         let act = match h {
@@ -2406,6 +2430,7 @@ fn run_in_window(cfg: &RunConfig, prompt: &str) -> Result<(), String> {
         return Err("--window needs a model that plans (e.g. Qwen4-35B-A3B, Qwen3.5, GUI-Owl-1.5-8B, Qwen3-VL-8B, or a cloud model)".into());
     }
     let takeover = TakeoverWatch::start()?;
+    let _task = takeover.handle().task();
     let ov = OverlayHandle::disabled();
     let monitor = monitors().first().map(|m| m.rect).unwrap_or_default();
     run_planner(cfg, prompt, &mut session, monitor, &takeover.handle(), &ov, None, true, &mut |_| {})
@@ -3351,6 +3376,21 @@ fn format_tool_outcome_lines(result: &Value, dry_run: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_is_heard_by_whatever_runs_and_a_note_is_passed_on() {
+        let watch = TakeoverWatch::mock();
+        let (tx, rx) = mpsc::channel::<String>();
+        let ask = || heard_meanwhile(Some(&rx), &watch.handle());
+        assert_eq!(ask(), Ok(None));
+        tx.send("use the second one".into()).unwrap();
+        tx.send("and hurry".into()).unwrap();
+        assert_eq!(ask(), Ok(Some("use the second one. and hurry".into())));
+        tx.send("Stop!".into()).unwrap();
+        assert!(ask().is_err() && !watch.handle().wants_quit());
+        tx.send("quit".into()).unwrap();
+        assert!(ask().is_err() && watch.handle().wants_quit());
+    }
 
     /// The gate against pages with known places (`CLAPPY_PAGES`: a folder of `<page>.bgra` at
     /// 1920 px wide and `targets.json`), with the model that is running, or the one at

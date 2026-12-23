@@ -943,6 +943,9 @@ fn page_changed(before: &View, now: &View, opened: bool) -> bool {
     !a.eq(b)
 }
 
+/// What a replay says when it had begun and could not go on.
+pub const LEFT_OFF: &str = "Couldn't finish: the window has no";
+
 /// Replay a compiled, non-destructive UIA playbook directly against `desk` with zero LLM calls.
 /// Returns `Ok(done_lines)` if every step matched and succeeded cleanly, or `Err(why)` on user
 /// takeover/refusal, or `Ok(vec)` empty / partial if the UI changed (caller falls back to planner).
@@ -959,7 +962,13 @@ pub fn replay_compiled(
     let Some(mut view) = look_until(desk, task, 1_000, &|v| !v.rows.is_empty()) else {
         return Ok(None);
     };
-    let mut done = Vec::new();
+    let mut done: Vec<String> = Vec::new();
+    // A button was pressed (a box filled in or a page opened can be so again). From there on the
+    // task can't be handed on to be worked out from the start: "Add" would be pressed twice.
+    let mut acted = false;
+    let gave_up = |acted: bool, done: &[String], next: &Step| {
+        if acted { Err(format!("{}. {LEFT_OFF} \"{}\"", done.join(". "), next.name)) } else { Ok(None) }
+    };
     for (idx, step) in steps.iter().enumerate() {
         desk.heard()?;
         if step.what == Do::GoTo {
@@ -975,16 +984,16 @@ pub fn replay_compiled(
                     continue;
                 }
                 Err(Miss::Stop(why)) => return Err(why),
-                Err(Miss::NoEffect(_)) => return Ok(None),
+                Err(Miss::NoEffect(_)) => return gave_up(acted, &done, step),
             }
         }
         let Some((resolved, row)) = aim(step, &view).map(|(s, r)| (s, r.clone())) else {
             // UI layout changed or step not present yet: abort replay cleanly (no wrong clicks)
-            // ONLY if nothing has been mutated yet; otherwise let caller hand off gracefully.
-            return Ok(None);
+            // ONLY if nothing has been mutated yet.
+            return gave_up(acted, &done, step);
         };
         if matches!(resolved.what, Do::Press | Do::Open) && not_asked_for(&row.name, task) {
-            return Ok(None);
+            return gave_up(acted, &done, step);
         }
         if let Do::Turn(on) = resolved.what
             && row.on == Some(on)
@@ -997,6 +1006,7 @@ pub fn replay_compiled(
                 on_step(&line);
                 done.push(line);
                 let opened = matches!(row.kind, Kind::Link | Kind::ListItem | Kind::TreeItem | Kind::Tab);
+                acted |= !opened && matches!(resolved.what, Do::Press | Do::Open | Do::Enter);
                 if idx + 1 < steps.len() && (opened || !matches!(resolved.what, Do::Type(_) | Do::Clear)) {
                     let before = view.clone();
                     let next_step = &steps[idx + 1];
@@ -1004,13 +1014,13 @@ pub fn replay_compiled(
                     let Some(v) = look_until(desk, task, wait, &|v| {
                         page_changed(&before, v, opened) && (next_step.what == Do::GoTo || aim(next_step, v).is_some())
                     }) else {
-                        return Ok(None);
+                        return gave_up(acted, &done, next_step);
                     };
                     view = v;
                 }
             }
             Err(Miss::Stop(why)) => return Err(why),
-            Err(Miss::NoEffect(_)) => return Ok(None),
+            Err(Miss::NoEffect(_)) => return gave_up(acted, &done, step),
         }
     }
     Ok(Some(done))
@@ -1927,7 +1937,7 @@ impl<'a> WinDesk<'a> {
     }
 
     fn pick_from_list(&mut self, c: &mut Control, want: &str) -> Result<String, Miss> {
-        let read = Read { window: self.window, state: false };
+        let read = Read { window: self.window, state: false, whole: false };
         let had: Vec<String> = controls::read(read, self.extra_private)
             .map(|s| s.controls.iter().filter(|c| c.visible).map(|c| c.name.clone()).collect())
             .unwrap_or_default();
@@ -2029,7 +2039,7 @@ impl WinDesk<'_> {
         if let Some(g) = self.gists.get(&hwnd) {
             return g.clone();
         }
-        let g = controls::read(Read { window: Some(hwnd), state: true }, self.extra_private).map(|s| gist_of(&s, task)).unwrap_or_default();
+        let g = controls::read(Read { window: Some(hwnd), state: true, whole: false }, self.extra_private).map(|s| gist_of(&s, task)).unwrap_or_default();
         self.gists.insert(hwnd, g.clone());
         g
     }
@@ -2048,7 +2058,7 @@ impl Desk for WinDesk<'_> {
             }
         }
         let t = Instant::now();
-        let snap = controls::read(Read { window: self.window, state: true }, self.extra_private)?;
+        let snap = controls::read(Read { window: self.window, state: true, whole: false }, self.extra_private)?;
         let read_ms = t.elapsed().as_millis();
         if read_ms > 150 {
             note!("[plan] reading {} controls took {read_ms} ms", snap.controls.len());
@@ -2192,7 +2202,7 @@ impl Desk for WinDesk<'_> {
         let asked: Vec<String> = stems(task).into_iter().filter(|w| !ANYWHERE.contains(&w.as_str())).collect();
         let front = self.snap.as_ref().map(|s| s.hwnd);
         for w in ground::list_windows(self.extra_private).into_iter().filter(|w| Some(w.hwnd) != front).take(6) {
-            let Some(s) = controls::read(Read { window: Some(w.hwnd), state: true }, self.extra_private) else { continue };
+            let Some(s) = controls::read(Read { window: Some(w.hwnd), state: true, whole: false }, self.extra_private) else { continue };
             let has = |t: &str| stems(t).iter().any(|x| asked.contains(x));
             if s.controls.iter().any(|c| c.visible && c.name.len() < 40 && has(&c.name)) || s.headings.iter().any(|h| has(h)) {
                 self.gists.insert(w.hwnd, gist_of(&s, task));
@@ -2993,6 +3003,18 @@ mod tests {
 
         assert_eq!(named_in_task("put a white mouse in my cart", &before, &[]).as_deref(), Some("Wireless mouse"));
         assert_eq!(named_in_task("book me a flight to Oslo", &before, &[]), None);
+    }
+
+    #[test]
+    fn a_replay_that_stops_half_way_does_not_have_its_button_pressed_again() {
+        let step = |op: &str, name: &str| crate::playbook::CompiledStep { op: op.into(), name: name.into(), value: "x".into() };
+        let button = |name: &str| row(Kind::Button, name);
+        let mut d = Fake::new(vec![("List", vec![button("Add"), button("Close")])]);
+        let steps = [step("press", "Add"), step("press", "Export")];
+        let said = replay_compiled("add one and export", &steps, &mut d, &mut |_| {}).unwrap_err();
+        assert!(said.contains(LEFT_OFF) && said.contains("Export"), "{said}");
+        let mut d = Fake::new(vec![("List", vec![button("Add")])]);
+        assert_eq!(replay_compiled("export", &[step("press", "Export")], &mut d, &mut |_| {}), Ok(None), "nothing done yet: worked out anew");
     }
 
     #[test]

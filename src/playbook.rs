@@ -57,12 +57,27 @@ pub fn is_risky_step(step: &CompiledStep) -> bool {
     }
     let low = norm_key(&step.name);
     const RISKY: &[&str] = &[
-        "send", "post", "publish", "submit", "buy", "pay", "place order", "confirm order",
-        "order now", "checkout", "delete", "remove", "erase", "empty", "clear", "uninstall",
-        "discard", "format", "cancel order", "cancel booking", "withdraw", "unsubscribe",
+        "send", "post", "publish", "submit", "buy", "pay", "purchase", "donate", "place order", "place your order", "confirm order",
+        "order now", "checkout", "check out", "delete", "remove", "erase", "wipe", "empty", "clear", "uninstall",
+        "discard", "format", "cancel order", "cancel booking", "withdraw", "transfer", "unsubscribe",
         "reset", "sign out", "log out", "shut down", "restart",
     ];
-    RISKY.iter().any(|r| low == *r || low.starts_with(&format!("{r} ")))
+    // Wherever it stands: "Yes, delete it", "Add and send".
+    let low = format!(" {low} ");
+    crate::gate::requires_confirmation(&step.name) || RISKY.iter().any(|r| low.contains(&format!(" {r} ")))
+}
+
+/// Words of a secret in a task, or a number as long as a card's: such a task is never written down.
+pub fn is_secret(text: &str) -> bool {
+    const SECRET: &[&str] = &[
+        "password", "passwords", "passcode", "passphrase", "pin", "secret", "token", "api key", "cvv", "cvc", "card number", "credit card", "social security", "ssn", "seed phrase",
+        "recovery code", "2fa",
+    ];
+    let low = format!(" {} ", norm_key(text));
+    let long_number = text
+        .split(|c: char| !(c.is_ascii_digit() || c == ' ' || c == '-'))
+        .any(|run| (12..=19).contains(&run.chars().filter(char::is_ascii_digit).count()));
+    long_number || SECRET.iter().any(|w| low.contains(&format!(" {w} ")))
 }
 
 fn load_uia_from(path: &Path) -> Vec<UiaPlaybook> {
@@ -159,7 +174,7 @@ fn record_uia_in(path: &Path, window_title: &str, task: &str, steps: &[CompiledS
     if wk.is_empty() || tk.is_empty() || steps.is_empty() || steps.len() > 16 {
         return;
     }
-    if steps.iter().any(is_risky_step) {
+    if steps.iter().any(is_risky_step) || is_secret(task) || steps.iter().any(|s| is_secret(&s.name) || is_secret(&s.value)) {
         return;
     }
     let mut all = load_uia_from(path);
@@ -174,6 +189,23 @@ fn record_uia_in(path: &Path, window_title: &str, task: &str, steps: &[CompiledS
         all.drain(..drop_n);
     }
     save_uia_to(path, &all);
+}
+
+/// Drop a workflow that no longer fits its window.
+pub fn forget_uia(window_title: &str, task: &str) {
+    if let Some(path) = uia_playbook_path() {
+        forget_uia_in(&path, window_title, task);
+    }
+}
+
+fn forget_uia_in(path: &Path, window_title: &str, task: &str) {
+    let (wk, tk) = (norm_key(window_title), norm_key(task));
+    let mut all = load_uia_from(path);
+    let had = all.len();
+    all.retain(|e| !(norm_key(&e.window) == wk && norm_key(&e.task) == tk));
+    if all.len() != had {
+        save_uia_to(path, &all);
+    }
 }
 
 fn tokenize(s: &str) -> HashSet<String> {
@@ -248,7 +280,7 @@ pub fn find_hint_in(prompt: &str, entries: &[PlaybookEntry]) -> Option<String> {
 /// Record a succeeded non-private task (at most 64 recent playbooks retained locally).
 pub fn record_success(prompt: &str, steps: &[String]) {
     let clean_prompt = prompt.trim();
-    if clean_prompt.is_empty() || steps.is_empty() {
+    if clean_prompt.is_empty() || steps.is_empty() || is_secret(clean_prompt) || steps.iter().any(|s| is_secret(s)) {
         return;
     }
     let Some(path) = playbook_path() else {
@@ -310,6 +342,32 @@ mod tests {
     }
 
     #[test]
+    fn what_cannot_be_undone_is_never_replayed_wherever_the_word_stands() {
+        let press = |name: &str| CompiledStep { op: "press".into(), name: name.into(), value: String::new() };
+        for name in ["Yes, delete it", "Add and send", "Place your order", "Permanently delete", "Check out", "Pay invoice"] {
+            assert!(is_risky_step(&press(name)), "{name}");
+        }
+        for name in ["Settings", "Resend later", "Next", "Undo", "Formatting"] {
+            assert!(!is_risky_step(&press(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_task_with_a_secret_in_it_is_not_written_down() {
+        let path = std::env::temp_dir().join(format!("clappy-uia-secret-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let typed = |text: &str| vec![CompiledStep { op: "type".into(), name: "Name".into(), value: text.into() }];
+        for (task, text) in [("fill in my password hunter2", "hunter2"), ("put the pin 4711 in", "4711"), ("fill the box", "4111 1111 1111 1111")] {
+            record_uia_in(&path, "Shop", task, &typed(text));
+        }
+        assert!(!path.exists(), "{}", std::fs::read_to_string(&path).unwrap_or_default());
+        record_uia_in(&path, "Shop", "put Ann in the name field", &typed("Ann"));
+        assert!(find_uia_in(&path, "Shop", "put Ann in the name field").is_some());
+        let _ = std::fs::remove_file(&path);
+        assert!(!is_secret("open the spinning wheel") && !is_secret("call 907 555 0100"));
+    }
+
+    #[test]
     fn compiled_uia_playbook_roundtrips_safe_steps_and_blocks_risky_ones() {
         let path = std::env::temp_dir().join(format!("clappy-uia-pb-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -321,6 +379,8 @@ mod tests {
         let got = find_uia_in(&path, "harbor shop", "Turn on dark theme!").unwrap();
         assert_eq!(got, safe);
         assert!(find_uia_in(&path, "Other App", "turn on dark theme").is_none());
+        forget_uia_in(&path, "Harbor Shop", "turn on dark theme");
+        assert!(find_uia_in(&path, "harbor shop", "turn on dark theme").is_none());
 
         let risky = vec![CompiledStep { op: "press".into(), name: "Place order".into(), value: String::new() }];
         record_uia_in(&path, "Harbor Shop", "buy it", &risky);

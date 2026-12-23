@@ -1,6 +1,6 @@
 [package]
 name = "clippy-clappy"
-version = "0.25.1"
+version = "0.25.2"
 edition = "2024"
 license = "MIT"
 description = "A desktop copilot for Windows you type or talk to: opens apps, works a window's controls by name and finds files with no model, and hands the rest to a vision model you choose (GUI-Owl-1.5 on llama.cpp, Ollama, LM Studio, vLLM, OpenAI, Anthropic, Gemini, OpenRouter)."
@@ -64,6 +64,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",

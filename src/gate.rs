@@ -39,13 +39,38 @@ const SPEND_PHRASES: &[&str] = &[
     "zahlungspflichtig bestellen",
     "acheter maintenant",
     "acquista ora",
+    "place your bid",
+    "submit bid",
+    "confirm bid",
+    "confirm and buy",
+    "confirm donation",
+    "confirm subscription",
+    "start subscription",
+    "confirm transfer",
+    "transfer now",
+    "swipe to pay",
+    "slide to pay",
     "permanently delete",
+    "permanently erase",
+    "delete permanently",
+    "erase permanently",
+    "delete account",
+    "delete my account",
+    "delete everything",
+    "erase everything",
+    "erase all",
+    "factory reset",
+    "format disk",
     "delete forever",
     "empty recycle bin",
     "format drive",
 ];
 
 const SPEND_EXACT: &[&str] = &["pay", "buy", "purchase", "donate", "order", "bid"];
+/// A button that begins with one of these does it ("Pay invoice", "Buy ticket", "Donate monthly"),
+/// unless the next word says that it only leads to something to read or choose.
+const SPEND_FIRST: &[&str] = &["pay", "buy", "purchase", "donate"];
+const ONLY_ABOUT: &[&str] = &["again", "later", "history", "method", "methods", "option", "options", "guide", "info", "information", "details", "orders", "from", "or"];
 const SPEND_AMOUNT_VERBS: &[&str] = &["pay", "buy", "purchase", "donate", "send", "bid"];
 
 fn is_invisible_or_combining(ch: char) -> bool {
@@ -148,6 +173,10 @@ pub fn requires_confirmation(label: &str) -> bool {
     if SPEND_PHRASES.iter().any(|p| contains_word_phrase(&n, p)) {
         return true;
     }
+    let mut first = n.split_whitespace();
+    if first.next().is_some_and(|w| SPEND_FIRST.contains(&w)) && first.next().is_some_and(|w| !ONLY_ABOUT.contains(&w)) && first.count() <= 4 {
+        return true;
+    }
     // Catch `"Pay $50"`, `"Buy $19.99"`, `"Donate 10 USD"`, `"Pay €20"` anywhere in the label.
     let words: Vec<&str> = n.split_whitespace().collect();
     for pair in words.windows(2) {
@@ -230,6 +259,20 @@ fn prompt_user_confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_press_in_other_words_is_asked_about_too() {
+        for label in [
+            "Delete permanently", "Delete account", "Erase everything", "Factory reset", "Pay invoice", "Pay in full", "Buy ticket", "Buy with 1-Click", "Purchase license",
+            "Donate monthly", "Place your bid", "Submit bid", "Confirm and buy", "Confirm transfer", "Slide to pay",
+        ] {
+            assert!(requires_confirmation(label), "{label}");
+        }
+        for label in ["Buy again", "Pay later options", "Purchase history", "Delete", "Order history", "Order by name", "Payment", "Buyer protection", "Pay or cancel", "Reset filters"] {
+            assert!(!requires_confirmation(label), "{label}");
+        }
+        assert!(!requires_confirmation("Buy a used laptop from people near you today"), "a headline, no button");
+    }
 
     #[test]
     fn spend_and_lookalike_labels_require_confirmation() {
