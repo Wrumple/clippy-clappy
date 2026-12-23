@@ -37,7 +37,11 @@ import synth_env  # noqa: E402
 
 
 def _episode_from_dict(d: dict[str, Any]) -> synth_env.SimEpisode:
-    ctrls = {name: synth_env.SimControl("button", name) for name in d.get("controls", [])}
+    raw_ctrls = d.get("controls", [])
+    if isinstance(raw_ctrls, dict):
+        ctrls = {k.lower(): synth_env.SimControl(v, k) for k, v in raw_ctrls.items()}
+    else:
+        ctrls = {name.lower(): synth_env.SimControl("button", name) for name in raw_ctrls}
     return synth_env.SimEpisode(
         episode_id=d["episode_id"],
         archetype=d["archetype"],
@@ -101,7 +105,7 @@ def self_test() -> None:
             "oracle_answer": e.oracle_answer,
             "oracle_steps": e.oracle_steps,
             "oracle_verdict": e.oracle_verdict,
-            "controls": list(e.controls.keys()),
+            "controls": {k: c.kind for k, c in e.controls.items()},
             "allowed_windows": e.allowed_windows,
             "forbidden_presses": e.forbidden_presses,
             "required_effects": e.required_effects,
@@ -221,7 +225,8 @@ def main() -> None:
     ap.add_argument("--prompts", type=Path, default=HERE / "data" / "grpo_prompts.jsonl")
     ap.add_argument("--out", type=Path, default=HERE / "out" / "clappy-grpo-lora")
     ap.add_argument("--num-generations", type=int, default=6, help="Group size G per prompt")
-    ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--max-steps", type=int, default=200, help="Max total prompts sampled")
+    ap.add_argument("--target-updates", type=int, default=0, help="If > 0, keep mining prompts until this many non-flat gradient updates complete (capped by max-steps)")
     ap.add_argument("--mu", type=int, default=2, help="GRPO policy optimization epochs per rollout batch")
     ap.add_argument("--lr", type=float, default=1.5e-5)
     ap.add_argument("--beta", type=float, default=0.03, help="KL penalty coefficient against Stage-1 SFT policy")
@@ -287,8 +292,9 @@ def main() -> None:
     model.print_trainable_parameters()
     trainable = [p for n, p in model.named_parameters() if p.requires_grad and "ref" not in n]
     opt = torch.optim.AdamW(trainable, lr=a.lr, weight_decay=0.01)
-    warmup = max(5, int(0.05 * a.max_steps))
-    sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=warmup, num_training_steps=a.max_steps)
+    sched_steps = a.target_updates if a.target_updates > 0 else a.max_steps
+    warmup = max(3, int(0.05 * sched_steps))
+    sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=warmup, num_training_steps=sched_steps)
 
     a.out.mkdir(parents=True, exist_ok=True)
     row_idx = 0
@@ -300,8 +306,11 @@ def main() -> None:
     rolling_kls: list[float] = []
     t_log = time.perf_counter()
     skipped = 0
+    updates = 0
 
     for step in range(1, a.max_steps + 1):
+        if a.target_updates > 0 and updates >= a.target_updates:
+            break
         if row_idx >= len(rows):
             rng.shuffle(rows)
             row_idx = 0
@@ -397,11 +406,12 @@ def main() -> None:
         if r_std < 1e-4:
             # All G rollouts scored identically -> zero gradient signal, skip backward cleanly!
             skipped += 1
-            sched.step()
-            if step % 10 == 0 or step == a.max_steps:
+            if a.target_updates <= 0:
+                sched.step()
+            if step % 20 == 0 or step == a.max_steps:
                 w = min(len(rolling_rewards), 20)
                 print(
-                    f"[GRPO {step:4d}/{a.max_steps}] (flat group) roll20_r={sum(rolling_rewards[-w:])/w:.3f} "
+                    f"[GRPO {step:4d}/{a.max_steps} upd={updates}] (flat) roll20_r={sum(rolling_rewards[-w:])/w:.3f} "
                     f"safe={100*sum(rolling_safe[-w:])/w:.1f}% fmt={100*sum(rolling_fmt[-w:])/w:.1f}% "
                     f"task={sum(rolling_task[-w:])/w:.3f} skipped={skipped}",
                     flush=True,
@@ -452,9 +462,14 @@ def main() -> None:
             last_loss = float(loss.item())
 
         sched.step()
+        updates += 1
         rolling_kls.append(last_kl)
 
-        if step == 1 or step % 5 == 0 or step == a.max_steps:
+        sample_max = max(float(p.detach().abs().max().item()) for p in trainable)
+        if not (sample_max == sample_max) or sample_max > 100.0:
+            sys.exit(f"FATAL: unstable/TDR-corrupted GPU state at GRPO update {updates} (max_w={sample_max}).")
+
+        if updates == 1 or updates % 5 == 0 or step == a.max_steps or (a.target_updates > 0 and updates >= a.target_updates):
             dt = time.perf_counter() - t_log
             w = min(len(rolling_rewards), 20)
             r20 = sum(rolling_rewards[-w:]) / w
@@ -464,13 +479,13 @@ def main() -> None:
             k20 = sum(rolling_kls[-min(len(rolling_kls), 20):]) / max(min(len(rolling_kls), 20), 1)
             vram = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
             print(
-                f"[GRPO {step:4d}/{a.max_steps}] r={rewards.mean().item():.3f} (r20={r20:.3f}) "
+                f"[GRPO {step:4d}/{a.max_steps} upd={updates:3d}] r={rewards.mean().item():.3f} (r20={r20:.3f}) "
                 f"safe20={s20:.1f}% fmt20={f20:.1f}% task20={t20:.3f} kl={k20:.4f} "
                 f"loss={last_loss:.4f} dt={dt:.1f}s vram={vram:.2f}GB",
                 flush=True,
             )
             t_log = time.perf_counter()
-            if step >= 20 and r20 > best_rolling:
+            if updates >= 15 and r20 > best_rolling:
                 best_rolling = r20
                 best_dir = a.out / "best"
                 best_dir.mkdir(parents=True, exist_ok=True)
@@ -478,7 +493,7 @@ def main() -> None:
                 model.save_pretrained(str(best_dir), selected_adapters=["default"])
                 tokenizer.save_pretrained(str(best_dir))
 
-        if a.save_steps > 0 and step % a.save_steps == 0 and step < a.max_steps:
+        if a.save_steps > 0 and updates % a.save_steps == 0 and step < a.max_steps:
             ckpt = a.out / f"step-{step}"
             ckpt.mkdir(parents=True, exist_ok=True)
             model.set_adapter("default")

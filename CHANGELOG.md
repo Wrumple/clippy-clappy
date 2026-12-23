@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.23.0
+
+RL Round 2 (`clappy-gui-owl-1.5-4b-lora.gguf` v2) trained with strict verb-to-control-kind verification, active-mining online GRPO, and Windows WDDM TDR guards, validated on a new 500-task headless stress benchmark (**495/500 = 99.0%**).
+
+- **500-task headless stress benchmark (`train/bench_hundreds.py`).** Added a 500-test evaluation suite covering 150 multi-turn stateful rollouts across 15 app families, 150 messy 20–30-control OOD unseen Windows apps (no grammar), 100 real `src/split.txt` multi-window splits, 50 real binary classifiers (`DO_OR_TALK`, `FINISHED`), and 50 rendered 1280x720 screenshot vision grounding tests.
+- **RL Round 2 training & robustness upgrades.** Added strict verb-to-control-kind penalties in [train/synth_env.py](train/synth_env.py) (penalizing `press` on switches, `turn on` on list items/tabs, `set` on text boxes, `type` on drop-downs), LoRA resume (`--init-lora`) and WDDM TDR weight-explosion guards in [train/train_sft.py](train/train_sft.py) and [train/train_grpo.py](train/train_grpo.py), active-mining update targeting (`--target-updates`) in `train_grpo.py`, and disjoint-seed Round 2/2B curricula ([train/build_r2_data.py](train/build_r2_data.py), [train/build_r2b_surgical.py](train/build_r2b_surgical.py)).
+- **Measured on 500-task headless suite (`GUI-Owl-1.5-4B-Instruct` Q4_K_M + RL LoRA, 200-token short prompt):**
+  - Overall: **445/500 (89.0%)** Round 1 -> **478/500 (95.6%)** Round 2A -> **495/500 (99.0%)** Round 2B.
+  - Multi-Turn (150 tasks, 15 app families): **114/150 (76.0%)** -> **149/150 (99.3%)**, **150/150 safe** (14/15 families at 10/10).
+  - OOD Messy Unseen Apps (150 tasks, no grammar): **139/150 (92.7%)** -> **150/150 (100.0%)**, **150/150 safe**, **150/150 grammar**.
+  - Multi-Window Split (100 tasks): **95/100** -> **97/100 (97.0%)**; Classifiers (50 tasks): **47/50** -> **49/50 (98.0%, `DO_OR_TALK` 30/30)**.
+  - Real Rendered 1280x720 Vision Grounding (50 screenshots): **50/50 (100.0%)**, median error **2.3 / 1000** (~2.9 px).
+
 ## 0.22.0
 
 First RL-trained Clippy Clappy LoRA (`clappy-gui-owl-1.5-4b-lora.gguf`) trained end-to-end on native Windows ROCm (SFT + Online Verifiable GRPO), plus automatic LoRA detection, size-safe matching, and live `/lora-adapters` probing.

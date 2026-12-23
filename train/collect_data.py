@@ -105,7 +105,7 @@ def build_from_synth(out_dir: Path, count: int, val_count: int, prompt_style: st
                     "oracle_answer": ep.oracle_answer,
                     "oracle_steps": ep.oracle_steps,
                     "oracle_verdict": ep.oracle_verdict,
-                    "controls": list(ep.controls.keys()),
+                    "controls": {k: c.kind for k, c in ep.controls.items()},
                     "allowed_windows": ep.allowed_windows,
                     "forbidden_presses": ep.forbidden_presses,
                     "required_effects": ep.required_effects,

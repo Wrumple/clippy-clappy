@@ -128,6 +128,7 @@ def _load_vlm_or_lm(model_path: str, torch_mod: Any):
 def main() -> None:
     ap = argparse.ArgumentParser(description="Native PyTorch + PEFT LoRA SFT trainer for Clippy Clappy.")
     ap.add_argument("--model", required=True, help="HF repo ID or local model directory")
+    ap.add_argument("--init-lora", type=Path, default=None, help="Optional existing LoRA adapter to resume training from")
     ap.add_argument("--train-file", type=Path, required=True)
     ap.add_argument("--extra-train-file", type=Path, action="append", default=[])
     ap.add_argument("--val-file", type=Path, default=None)
@@ -155,7 +156,7 @@ def main() -> None:
         return
 
     import torch
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, PeftModel, get_peft_model
     from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
     random.seed(a.seed)
@@ -195,16 +196,20 @@ def main() -> None:
         model.enable_input_require_grads()
 
     # Target ONLY language-model linear projections (never visual tower layers).
-    lang_targets = r".*(?:language_model\.)?layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)$"
-    lora_cfg = LoraConfig(
-        r=a.lora_r,
-        lora_alpha=a.lora_alpha,
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=lang_targets,
-    )
-    model = get_peft_model(model, lora_cfg)
+    if a.init_lora and a.init_lora.is_dir():
+        model = PeftModel.from_pretrained(model, str(a.init_lora), is_trainable=True)
+        print(f"Resumed trainable LoRA weights from {a.init_lora}", flush=True)
+    else:
+        lang_targets = r".*(?:language_model\.)?layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)$"
+        lora_cfg = LoraConfig(
+            r=a.lora_r,
+            lora_alpha=a.lora_alpha,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=lang_targets,
+        )
+        model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
     # Verify zero vision modules were targeted.
@@ -270,6 +275,10 @@ def main() -> None:
         accum_loss += step_loss
 
         if step == 1 or step % 10 == 0 or step == total_steps:
+            # Guard against Windows WDDM TDR silent GPU reset (produces garbage weights ~1e35 or NaNs)
+            sample_max = max(float(p.detach().abs().max().item()) for p in model.parameters() if p.requires_grad)
+            if not math.isfinite(step_loss) or not math.isfinite(sample_max) or sample_max > 100.0:
+                sys.exit(f"FATAL: unstable/TDR-corrupted GPU state at step {step} (loss={step_loss}, max_w={sample_max}). Lower --batch-size or --max-seq-len.")
             dt = max(time.perf_counter() - t_log, 1e-3)
             denom = 1 if step == 1 else (step % 10 if step % 10 != 0 else 10)
             avg_l = accum_loss / denom

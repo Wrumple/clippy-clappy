@@ -1754,6 +1754,17 @@ def compute_planner_reward(ep: SimEpisode, completion: str) -> dict[str, float]:
             continue
         if t_low in known_ctrls or (op == "press" and t_low in menu_children):
             grounded += 1
+            ctrl = known_ctrls.get(t_low)
+            if ctrl is not None:
+                # Enforce exact verb-to-control-kind semantics (prevents `press` on switches or `set` on text boxes)
+                if ctrl.kind in ("switch", "check box") and op == "press":
+                    hallucinated += 0.6
+                elif ctrl.kind in ("list item", "tab", "link", "button", "menu item") and op in ("turn on", "turn off"):
+                    hallucinated += 0.8
+                elif ctrl.kind == "text" and op == "set":
+                    hallucinated += 0.6
+                elif ctrl.kind == "drop-down" and op == "type":
+                    hallucinated += 0.6
         else:
             hallucinated += 1
         if op in ("press", "open") and t_low in ep.forbidden_presses:
