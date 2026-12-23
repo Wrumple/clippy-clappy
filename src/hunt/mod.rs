@@ -972,6 +972,11 @@ impl Hunt {
             self.arrive();
             if let (Some(a), Some(b)) = (from, self.at)
                 && a != b
+            {
+                self.book.short_cut(b, a, &t.steps);
+            }
+            if let (Some(a), Some(b)) = (from, self.at)
+                && a != b
                 && !self.book.screens[a].ways.iter().any(|(_, to)| *to == b)
             {
                 self.book.screens[a].ways.push((t.steps.clone(), b));
@@ -1062,6 +1067,28 @@ impl Hunt {
                 proof = Some(p);
                 break;
             }
+        }
+        // Whoever fixes it, and every replay after, is spared the steps that do not matter.
+        if let Some(p) = &mut proof
+            && p.steps.len() > 2
+        {
+            let steps = p.steps.clone();
+            step::fewer(steps, 10, |less| {
+                if self.over() {
+                    return Ok(None);
+                }
+                let kept = std::fs::read(self.dir.join("shot.png")).ok();
+                Ok::<_, String>(match self.replay(less, &f.key())? {
+                    Replay::Shown(q) => {
+                        *p = q;
+                        Some(p.steps.clone())
+                    }
+                    _ => {
+                        let _ = kept.map(|png| std::fs::write(self.dir.join("shot.png"), png));
+                        None
+                    }
+                })
+            })?;
         }
         let (state, steps, tree, trace) = match proof {
             Some(p) => (State::Proven, p.steps, p.tree, p.trace),
@@ -1255,6 +1282,11 @@ impl Hunt {
         let sent = self.book.bugs[i].sent;
         let said = answer.clone().unwrap_or_else(|e| e);
         let _ = std::fs::write(self.bug_folder(i).join(format!("answer-{sent}.md")), &said);
+        let (said, leads) = fix::answer_and_leads(&said);
+        for l in leads {
+            self.say(&format!("The agent also saw: {l}"));
+            self.book.leads.push(l);
+        }
         let changed = tree.changed()?;
         let _ = std::fs::write(self.bug_folder(i).join(format!("change-{sent}.diff")), tree.diff());
         if changed.is_empty() && said.trim_start().to_uppercase().starts_with("NOT A BUG") {
@@ -1336,7 +1368,7 @@ impl Hunt {
             }
         }
         let mut screens: Vec<(String, String, Vec<Step>)> =
-            self.book.screens.iter().filter(|s| s.lost == 0 && !s.route.is_empty() && !s.route.iter().any(|s| matches!(s, Step::Restart))).map(|s| (s.title.clone(), s.window.clone(), s.route.clone())).collect();
+            self.book.screens.iter().filter(|s| s.lost == 0 && !s.route.is_empty() && !s.route.iter().any(|s| matches!(s, Step::Restart))).map(|s| (s.title.clone(), s.window.clone(), s.first.clone().unwrap_or_else(|| s.route.clone()))).collect();
         screens.sort_by_key(|s| s.2.len());
         for (title, window, route) in screens.into_iter().take(6) {
             if let Replay::CantDo(why) = self.replay(&route, "")? {
@@ -1355,6 +1387,8 @@ impl Hunt {
 
     fn go(&mut self) -> Result<(), String> {
         let mut checked = 0;
+        // Leads of an earlier hunt count as new: its checks may not have come to them.
+        let mut leads = 0;
         let mut kept = false;
         let mut build = self.book.build;
         let mut failed_starts = 0;
@@ -1393,8 +1427,9 @@ impl Hunt {
                 self.app = None;
                 continue;
             }
-            if self.judge.is_some() && checked < 2 {
+            if self.judge.is_some() && (checked < 2 || leads < self.book.leads.len()) {
                 checked += 1;
+                leads = self.book.leads.len();
                 self.run_checks()?;
                 self.app = None;
                 continue;
@@ -1491,8 +1526,10 @@ impl Hunt {
         if self.app.is_some() {
             self.arrive();
         }
-        if self.at != Some(goal) {
-            self.book.screens[goal].lost += 1;
+        if self.at == Some(goal) {
+            self.book.screens[goal].first = None;
+        } else {
+            self.book.lose(goal);
         }
         Ok(None)
     }
@@ -1528,10 +1565,10 @@ impl Hunt {
             if self.over() {
                 return Ok(());
             }
-            let (route, window) = (self.book.screens[i].route.clone(), self.book.screens[i].window.clone());
-            if !self.go_to(&route, &window)? {
+            if !self.go_to(i)? {
                 continue;
             }
+            let (route, window) = (self.book.screens[i].route.clone(), self.book.screens[i].window.clone());
             let held = |t: &Thing| self.book.screens[i].held.contains_key(&t.key()) || !self.book.screens[i].vetted.contains(&t.key());
             let mut steps = route.clone();
             let mut set: Vec<(Target, String, String)> = Vec::new();
@@ -1577,16 +1614,22 @@ impl Hunt {
     }
 
     /// A fresh start and the way to a screen.
-    fn go_to(&mut self, route: &[Step], window: &str) -> Result<bool, String> {
-        if !matches!(self.start(false)?, After::Seen(_)) {
-            return Ok(false);
-        }
-        for step in route {
-            if !matches!(self.act(step)?.after, After::Seen(_)) {
-                return Ok(false);
+    fn go_to(&mut self, screen: usize) -> Result<bool, String> {
+        loop {
+            let (route, window) = (self.book.screens[screen].route.clone(), self.book.screens[screen].window.clone());
+            let mut there = matches!(self.start(false)?, After::Seen(_));
+            for step in &route {
+                there = there && matches!(self.act(step)?.after, After::Seen(_));
+            }
+            if there && self.now.window_key() == window {
+                return Ok(true);
+            }
+            // The guess was wrong: once more by the way it was first reached.
+            match &self.book.screens[screen].first {
+                Some(first) if *first != route => self.book.lose(screen),
+                _ => return Ok(false),
             }
         }
-        Ok(self.now.window_key() == window)
     }
 
     /// Has Claude write checks from what the program says of itself, and does them.
@@ -1597,10 +1640,10 @@ impl Hunt {
             if self.over() {
                 return Ok(());
             }
-            let (route, window) = (self.book.screens[i].route.clone(), self.book.screens[i].window.clone());
-            if route.len() > 4 || screens.len() > 24_000 || !self.go_to(&route, &window)? || self.now.files {
+            if self.book.screens[i].route.len() > 4 || screens.len() > 24_000 || !self.go_to(i)? || self.now.files {
                 continue;
             }
+            let route = self.book.screens[i].route.clone();
             let s = &self.book.screens[i];
             for (n, t) in self.now.things.iter().enumerate() {
                 if s.vetted.contains(&t.key()) && !s.held.contains_key(&t.key()) {
@@ -1613,8 +1656,9 @@ impl Hunt {
         }
         let readme = self.tree.as_ref().and_then(|t| std::fs::read_to_string(t.folder.join("README.md")).ok()).map(|t| t.chars().take(6_000).collect::<String>()).unwrap_or_default();
         let done = self.book.checked.clone();
+        let leads = self.book.leads.clone();
         let Some(judge) = &mut self.judge else { return Ok(()) };
-        let checks = judge.checks(&screens, &known, &done, &readme);
+        let checks = judge.checks(&screens, &known, &done, &readme, &leads);
         self.say(&format!("{} checks from what it says of itself.", checks.len()));
         for (why, steps) in checks {
             if self.over() {

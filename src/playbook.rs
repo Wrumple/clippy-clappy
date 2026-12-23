@@ -49,6 +49,17 @@ fn norm_key(s: &str) -> String {
         .join(" ")
 }
 
+/// The task as said, but for case, spacing and how the sentence ends. Signs stay: "C#" is not
+/// "C++", and -5 is not 5.
+fn task_key(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().trim_end_matches(['.', '!', '?', ' ']).to_string()
+}
+
+/// What was typed is in the task as it is now, capitals and all, where it was in it then.
+fn types_the_same(e: &UiaPlaybook, task: &str) -> bool {
+    e.steps.iter().all(|s| s.value.is_empty() || !e.task.contains(&s.value) || task.contains(&s.value))
+}
+
 /// True when a compiled step touches a high-stakes/irreversible action (send, buy, pay, delete,
 /// cancel order, reset, sign out) and must NOT be auto-replayed without the model + gates.
 pub fn is_risky_step(step: &CompiledStep) -> bool {
@@ -152,13 +163,13 @@ pub fn find_uia(window_title: &str, task: &str) -> Option<Vec<CompiledStep>> {
 }
 
 fn find_uia_in(path: &Path, window_title: &str, task: &str) -> Option<Vec<CompiledStep>> {
-    let (wk, tk) = (norm_key(window_title), norm_key(task));
+    let (wk, tk) = (norm_key(window_title), task_key(task));
     if wk.is_empty() || tk.is_empty() {
         return None;
     }
     load_uia_from(path)
         .into_iter()
-        .find(|e| norm_key(&e.window) == wk && norm_key(&e.task) == tk)
+        .find(|e| norm_key(&e.window) == wk && task_key(&e.task) == tk && types_the_same(e, task))
         .filter(|e| !e.steps.iter().any(is_risky_step))
         .map(|e| e.steps)
 }
@@ -170,7 +181,7 @@ pub fn record_uia(window_title: &str, task: &str, steps: &[CompiledStep]) {
 }
 
 fn record_uia_in(path: &Path, window_title: &str, task: &str, steps: &[CompiledStep]) {
-    let (wk, tk) = (norm_key(window_title), norm_key(task));
+    let (wk, tk) = (norm_key(window_title), task_key(task));
     if wk.is_empty() || tk.is_empty() || steps.is_empty() || steps.len() > 16 {
         return;
     }
@@ -178,7 +189,7 @@ fn record_uia_in(path: &Path, window_title: &str, task: &str, steps: &[CompiledS
         return;
     }
     let mut all = load_uia_from(path);
-    all.retain(|e| !(norm_key(&e.window) == wk && norm_key(&e.task) == tk));
+    all.retain(|e| !(norm_key(&e.window) == wk && task_key(&e.task) == tk));
     all.push(UiaPlaybook {
         window: window_title.trim().to_string(),
         task: task.trim().to_string(),
@@ -199,10 +210,10 @@ pub fn forget_uia(window_title: &str, task: &str) {
 }
 
 fn forget_uia_in(path: &Path, window_title: &str, task: &str) {
-    let (wk, tk) = (norm_key(window_title), norm_key(task));
+    let (wk, tk) = (norm_key(window_title), task_key(task));
     let mut all = load_uia_from(path);
     let had = all.len();
-    all.retain(|e| !(norm_key(&e.window) == wk && norm_key(&e.task) == tk));
+    all.retain(|e| !(norm_key(&e.window) == wk && task_key(&e.task) == tk));
     if all.len() != had {
         save_uia_to(path, &all);
     }
@@ -385,6 +396,23 @@ mod tests {
         let risky = vec![CompiledStep { op: "press".into(), name: "Place order".into(), value: String::new() }];
         record_uia_in(&path, "Harbor Shop", "buy it", &risky);
         assert!(find_uia_in(&path, "Harbor Shop", "buy it").is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_task_that_differs_by_a_sign_or_a_capital_is_another_task() {
+        let path = std::env::temp_dir().join(format!("clappy-signs-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let typed = |v: &str| vec![CompiledStep { op: "type".into(), name: "Language".into(), value: v.into() }];
+        for (asked, value) in [("type C++ in the language field", "C++"), ("set the offset to -5", "-5"), ("type Hello in the title", "Hello")] {
+            record_uia_in(&path, "Editor", asked, &typed(value));
+        }
+        let find = |task: &str| find_uia_in(&path, "Editor", task).map(|s| s[0].value.clone());
+        assert_eq!(find("Type C++ in the  language field."), Some("C++".into()));
+        assert_eq!(find("set the offset to -5"), Some("-5".into()));
+        for other in ["type C# in the language field", "type C in the language field", "set the offset to 5", "type HELLO in the title"] {
+            assert_eq!(find(other), None, "{other}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

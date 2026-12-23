@@ -502,6 +502,19 @@ fn do_click(x: i32, y: i32, button: &str, count: u32, speed: Speed, takeover: &T
     Ok(())
 }
 
+/// Asks before an Enter that pays or deletes for good, in a field as on a button.
+fn ask_before_enter(takeover: &TakeoverHandle, priv_guard: &mut PrivacyGuard) -> Result<(), String> {
+    let Some(label) = ground::enter_would_press() else { return Ok(()) };
+    let title = ground::window_text(unsafe { GetForegroundWindow() });
+    gate::confirm_high_stakes(&label, &title, takeover)?;
+    priv_guard.check_foreground()?;
+    if ground::enter_would_press().as_deref() == Some(label.as_str()) {
+        Ok(())
+    } else {
+        Err("aborted: target changed while confirmation dialog was open".into())
+    }
+}
+
 /// Type text into whatever has the keyboard. Enter and Tab are real key presses; the text
 /// between them goes in whole where the focused control can take it (see [`type_run`]).
 fn do_type(
@@ -520,6 +533,10 @@ fn do_type(
                     return Err("paused by user takeover".into());
                 }
                 priv_guard.check_foreground()?;
+                // The Tab before it may have led to another control than the one it began in.
+                if ch == '\n' {
+                    ask_before_enter(takeover, priv_guard)?;
+                }
                 // Enter and Tab act on the app (submit, next field): they need a real hold,
                 // an instant press is dropped by modern apps the same way Alt+F4 is.
                 let vk = if ch == '\n' { VK_RETURN } else { VK_TAB };
@@ -1155,8 +1172,12 @@ pub fn run_batch(
                 count,
             } => {
                 if !dry_run && *count <= 1 {
+                    // A yes holds for the click that follows where the press itself did not work.
+                    let yes = std::cell::RefCell::new(None);
                     match ground::try_invoke_text(window.as_deref(), text, extra_private, |matched, fg_title| {
-                        gate::confirm_high_stakes(matched, fg_title, takeover)
+                        gate::confirm_high_stakes(matched, fg_title, takeover)?;
+                        *yes.borrow_mut() = Some(matched.to_string());
+                        Ok(())
                     }) {
                         Ok(Some((px, py, matched))) => {
                             hooks.before_point(px, py, &matched);
@@ -1166,7 +1187,7 @@ pub fn run_batch(
                         Ok(None) => ground::find_text_center(window.as_deref(), text, monitor, extra_private)
                             .and_then(|(px, py, matched, via)| {
                                 priv_guard.check_point(px, py)?;
-                                if gate::requires_confirmation(&matched) {
+                                if yes.borrow().as_deref() != Some(matched.as_str()) && gate::requires_confirmation(&matched) {
                                     let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
                                     gate::confirm_high_stakes(&matched, &fg_title, takeover)?;
                                     priv_guard.check_point(px, py)?;
@@ -1296,14 +1317,6 @@ pub fn run_batch(
                 })
             }
             Action::Type { text } => priv_guard.check_foreground().and_then(|()| {
-                if !dry_run && text.contains('\n')
-                    && let Some(lbl) = ground::focused_label()
-                    && gate::requires_confirmation(&lbl)
-                {
-                    let fg_title = ground::window_text(unsafe { GetForegroundWindow() });
-                    gate::confirm_high_stakes(&lbl, &fg_title, takeover)?;
-                    priv_guard.check_foreground()?;
-                }
                 hooks.status("Typing");
                 if dry_run {
                     Ok(format!("dry-run type {} chars", text.chars().count()))
@@ -1354,8 +1367,11 @@ pub fn run_batch(
             }
             Action::Keys { combo } => priv_guard.check_foreground().and_then(|()| {
                 let lc = combo.trim().to_ascii_lowercase();
+                if !dry_run && matches!(lc.rsplit('+').next().map(str::trim), Some("enter" | "return")) {
+                    ask_before_enter(takeover, &mut priv_guard)?;
+                }
                 if !dry_run
-                    && matches!(lc.as_str(), "enter" | "return" | "space")
+                    && lc == "space"
                     && let Some(lbl) = ground::focused_label()
                     && gate::requires_confirmation(&lbl)
                 {

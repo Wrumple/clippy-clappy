@@ -154,6 +154,31 @@ pub fn list_from(v: &Value) -> Option<Vec<Step>> {
     v.as_array()?.iter().map(Step::from_json).collect()
 }
 
+/// Fewer steps that still show the same: parts are left out, halves first and then smaller ones,
+/// for as long as `shows` says yes and at most `tries` times. It answers with the steps it took.
+pub fn fewer<E>(steps: Vec<Step>, tries: usize, mut shows: impl FnMut(&[Step]) -> Result<Option<Vec<Step>>, E>) -> Result<Vec<Step>, E> {
+    let (mut best, mut left) = (steps, tries);
+    let mut size = best.len().saturating_sub(1).div_ceil(2);
+    while size > 0 {
+        let mut from = 0;
+        // The last step is the one it shows at.
+        while from + 1 < best.len() {
+            if left == 0 {
+                return Ok(best);
+            }
+            left -= 1;
+            let to = (from + size).min(best.len() - 1);
+            let less: Vec<Step> = best[..from].iter().chain(&best[to..]).cloned().collect();
+            match shows(&less)? {
+                Some(took) => best = took,
+                None => from = to,
+            }
+        }
+        size = if size == 1 { 0 } else { size.div_ceil(2) };
+    }
+    Ok(best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +205,27 @@ mod tests {
         ];
         let text = list_json(&all).to_string();
         assert_eq!(list_from(&serde_json::from_str(&text).unwrap()), Some(all));
+    }
+
+    #[test]
+    fn steps_that_do_not_matter_are_left_out() {
+        let press = |n: &str| Step::Press(Target { window: "W".into(), kind: Kind::Button, name: n.into(), id: String::new(), nth: 0 });
+        let all: Vec<Step> = (0..28).map(|i| press(&i.to_string())).collect();
+        let mut asked = 0;
+        let mut needs = |need: Vec<Step>, tries| {
+            asked = 0;
+            fewer::<()>(all.clone(), tries, |s| {
+                asked += 1;
+                Ok(need.iter().all(|n| s.contains(n)).then(|| s.to_vec()))
+            })
+            .unwrap()
+        };
+        assert_eq!(needs(vec![press("5"), press("27")], 100), [press("5"), press("27")]);
+        assert_eq!(needs(all.clone(), 100), all, "every step matters");
+        assert_eq!(needs(vec![press("5"), press("27")], 0), all);
+        needs(all.clone(), 7);
+        assert_eq!(asked, 7);
+        assert_eq!(fewer::<()>(Vec::new(), 9, |_| Ok(None)), Ok(Vec::new()));
+        assert_eq!(fewer(all.clone(), 9, |_| Err("stop")), Err("stop"));
     }
 }

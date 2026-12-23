@@ -80,6 +80,9 @@ out finds that are meant to be so. What it points at has to show again from a fr
 The agent gets a git worktree and the branch `clippy-hunt/<name>`. It can read and edit files there and
 run nothing. Your checkout is not written to; merging is yours.
 
+A bug's steps are cut to the ones that matter before it is written up. Other bugs an agent names while it
+reads the code are listed in the report, and Claude writes checks for them like for the program's own promises.
+
 ## What it leaves behind
 
 `%LOCALAPPDATA%\ClippyClappy\hunts\<name>` (or `--hunt-dir`): `report.md` with the numbers, the bugs and

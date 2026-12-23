@@ -143,15 +143,16 @@ impl Judge {
     }
 
     /// Checks written from what the screens say, over the controls that may be used.
-    pub fn checks(&mut self, screens: &str, known: &[Target], done: &[String], readme: &str) -> Vec<(String, Vec<Step>)> {
+    pub fn checks(&mut self, screens: &str, known: &[Target], done: &[String], readme: &str, leads: &[String]) -> Vec<(String, Vec<Step>)> {
         let said = self.ask(&format!(
-            "These are its windows, as a tester found them:\n{screens}\n\n{}Write up to 8 checks of what the program promises: what its labels, messages and rules say will happen. \
+            "These are its windows, as a tester found them:\n{screens}\n\n{}{}Write up to 8 checks of what the program promises: what its labels, messages and rules say will happen. \
              Aim where bugs hide: limits (the smallest and largest value allowed, one past them), the same thing added twice, cancel after a change, wrong input and then right input, what is shown after an action, a setting after a restart. \
              Each starts from a fresh start of the program with its main window open, and uses only controls listed above by their exact name or #id. \
              The expected result must follow from what the program itself says, not from what you would like, and must not depend on the network, the time or this PC.\n{}\
              Answer: [{{\"why\": \"the promise it checks\", \"steps\": [{{\"press\": \"Settings\"}}, {{\"type\": [\"Name\", \"Bob\"]}}, {{\"double_click\": \"Add\"}}, {{\"esc\": true}}, {{\"restart\": true}}], \"expect\": {{\"text\": \"words that must show\"}}}}]\n\
              expect is one of: {{\"text\": \"...\"}}, {{\"no_text\": \"...\"}}, {{\"window\": \"title\"}}, {{\"no_window\": \"title\"}}, {{\"holds\": [\"control\", \"value, or on/off for a check box\"]}}.",
             if readme.is_empty() { String::new() } else { format!("From its README:\n<readme>\n{readme}\n</readme>\n\n") },
+            if leads.is_empty() { String::new() } else { format!("Whoever read its code says these go wrong. Check them first, each with what should happen instead:\n- {}\n\n", leads.join("\n- ")) },
             if done.is_empty() { String::new() } else { format!("Already checked, write others:\n{}\n", done.join("\n")) }
         ));
         said.and_then(|v| v.as_array().map(|a| a.iter().filter_map(|v| check_from(v, known)).take(8).collect())).unwrap_or_default()

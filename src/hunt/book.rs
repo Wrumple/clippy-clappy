@@ -20,6 +20,8 @@ pub struct Screen {
     pub keys: BTreeSet<String>,
     /// From a fresh start to here.
     pub route: Vec<Step>,
+    /// The way it was first reached, where `route` is a shorter one that is still a guess.
+    pub first: Option<Vec<Step>>,
     /// What there is to try, and what of it was.
     pub todo: BTreeSet<String>,
     pub tried: BTreeSet<String>,
@@ -155,6 +157,8 @@ pub struct Book {
     pub build: usize,
     /// Checks Claude wrote that were done, in words.
     pub checked: Vec<String>,
+    /// Other bugs the agents said they saw in the code.
+    pub leads: Vec<String>,
 }
 
 impl Book {
@@ -170,12 +174,31 @@ impl Book {
             let s = &mut self.screens[i];
             if route.len() < s.route.len() || s.lost > 0 {
                 s.route = route.to_vec();
+                s.first = None;
                 s.lost = 0;
             }
             return (i, false);
         }
         self.screens.push(Screen { title: seen.title().to_string(), window, keys, route: route.to_vec(), tree: seen.tree(), ..Screen::default() });
         (self.screens.len() - 1, true)
+    }
+
+    /// A way to a screen through another one, where it is shorter than the one that was taken.
+    pub fn short_cut(&mut self, to: usize, from: usize, steps: &[Step]) {
+        let way: Vec<Step> = self.screens[from].route.iter().chain(steps).cloned().collect();
+        let s = &mut self.screens[to];
+        if s.first.is_none() && way.len() < s.route.len() {
+            s.first = Some(std::mem::replace(&mut s.route, way));
+        }
+    }
+
+    /// The route did not lead to the screen: the way it was first reached is next.
+    pub fn lose(&mut self, screen: usize) {
+        let s = &mut self.screens[screen];
+        match s.first.clone() {
+            Some(first) if first != s.route => s.route = first,
+            _ => s.lost += 1,
+        }
     }
 
     pub fn left(&self, screen: usize) -> usize {
@@ -233,7 +256,7 @@ impl Book {
             .map(|s| {
                 let ways: Vec<Value> = s.ways.iter().map(|(steps, to)| json!({"steps": list_json(steps), "to": to})).collect();
                 json!({"title": s.title, "window": s.window, "keys": set(&s.keys), "route": list_json(&s.route), "todo": set(&s.todo), "tried": set(&s.tried), "held": s.held,
-                    "vetted": set(&s.vetted), "stays": set(&s.stays), "alive": set(&s.alive), "ways": ways, "lost": s.lost, "tree": s.tree})
+                    "vetted": set(&s.vetted), "stays": set(&s.stays), "alive": set(&s.alive), "ways": ways, "first": s.first.as_ref().map(|r| list_json(r)), "lost": s.lost, "tree": s.tree})
             })
             .collect();
         let bugs: Vec<Value> = self
@@ -246,7 +269,7 @@ impl Book {
             .collect();
         let c = &self.counts;
         json!({"build": self.build, "counts": {"starts": c.starts, "steps": c.steps, "replays": c.replays, "prompts": c.prompts, "checks": c.checks, "seconds": c.seconds, "passes": c.passes},
-            "bugs": bugs, "screens": screens, "restless": self.restless.iter().collect::<BTreeSet<_>>(), "checked": self.checked})
+            "bugs": bugs, "screens": screens, "restless": self.restless.iter().collect::<BTreeSet<_>>(), "checked": self.checked, "leads": self.leads})
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
@@ -260,6 +283,7 @@ impl Book {
                 window: text(&s["window"]),
                 keys: set(&s["keys"]),
                 route: list_from(&s["route"])?,
+                first: list_from(&s["first"]),
                 todo: set(&s["todo"]),
                 tried: set(&s["tried"]),
                 held: s["held"].as_object()?.iter().map(|(k, v)| (k.clone(), text(v))).collect(),
@@ -297,6 +321,7 @@ impl Book {
             counts: Counts { starts: n(&c["starts"]), steps: n(&c["steps"]), replays: n(&c["replays"]), prompts: n(&c["prompts"]), checks: n(&c["checks"]), seconds: n(&c["seconds"]), passes: n(&c["passes"]) },
             build: n(&v["build"]) as usize,
             checked: texts(&v["checked"]),
+            leads: texts(&v["leads"]),
         })
     }
 
@@ -357,6 +382,10 @@ impl Book {
                 out.push_str(&format!("| {}. {} | {} | {} | {} |\n", b.n, b.title.replace('|', "/"), b.rule.name(), b.state.name(), b.commit));
             }
         }
+        if !self.leads.is_empty() {
+            out.push_str("\nAlso named by the agents, not shown by the hunt unless it stands above:\n");
+            out.extend(self.leads.iter().map(|l| format!("- {l}\n")));
+        }
         out.push_str("\n| Screen | Tried | Left alone |\n|---|---|---|\n");
         for (i, s) in self.screens.iter().enumerate() {
             let held: Vec<String> = s.held.iter().filter(|h| h.1 != FRAME).map(|(k, why)| format!("{} ({why})", k.split('|').rfind(|p| !p.is_empty()).unwrap_or(k).replace('|', "/"))).collect();
@@ -399,8 +428,25 @@ mod tests {
     }
 
     #[test]
+    fn a_long_way_is_cut_short_and_a_wrong_guess_is_taken_back() {
+        let mut b = book();
+        let long = vec![Step::Esc; 20];
+        b.screens[1].route = long.clone();
+        b.short_cut(1, 0, &[Step::Esc]);
+        assert_eq!((b.screens[1].route.len(), b.screens[1].first.as_ref()), (1, Some(&long)));
+        b.lose(1);
+        assert_eq!((&b.screens[1].route, b.screens[1].lost), (&long, 0));
+        b.short_cut(1, 0, &[Step::Esc]);
+        assert_eq!(b.screens[1].route, long, "the same guess is not made twice");
+        b.lose(1);
+        assert_eq!(b.screens[1].lost, 1);
+    }
+
+    #[test]
     fn a_stopped_hunt_goes_on_with_what_it_knew() {
         let mut b = book();
+        b.leads.push("press Add twice: it is there twice".into());
+        b.short_cut(1, 0, &[]);
         let mut bug = Bug::new(1, Rule::Dead, "main|go".into());
         bug.steps = vec![Step::Esc];
         bug.state = State::Sent;

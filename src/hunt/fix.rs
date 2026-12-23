@@ -141,12 +141,20 @@ pub fn prompt(name: &str, about: &str, bug: &Bug, tree: &str, last_try: Option<&
          - Follow the rules in AGENTS.md, CLAUDE.md or CONTRIBUTING.md if there are any here or above, such as a version bump, a changelog line, or a test beside the others.\n\
          - You can read and edit files here and nothing more. The tester builds it and does the steps again: that decides whether it is fixed.\n\
          - If this is not a bug, change nothing and begin your answer with NOT A BUG and the reason.\n\
-         - Answer with one or two sentences: the cause, and what you changed.\n",
+         - Answer with one or two sentences: the cause, and what you changed.\n\
+         - If you saw another bug on the way, leave it, and end with one line for each: ALSO: what a user does, and what goes wrong.\n",
     );
     if let Some(why) = last_try {
         out.push_str(&format!("\n## An earlier fix did not hold\nIts changes are still in the files. What the tester saw with them:\n{why}\n"));
     }
     out
+}
+
+/// An agent's answer, and the other bugs it named in it.
+pub fn answer_and_leads(said: &str) -> (String, Vec<String>) {
+    let lead = |l: &str| l.trim().trim_start_matches(['-', '*', ' ']).strip_prefix("ALSO:").map(|l| l.trim_start_matches('*').trim().to_string());
+    let leads = said.lines().filter_map(lead).filter(|l| !l.is_empty()).map(|l| l.chars().take(400).collect()).take(4).collect();
+    (said.lines().filter(|l| lead(l).is_none()).collect::<Vec<_>>().join("\n").trim().to_string(), leads)
 }
 
 /// An agent at work on a bug.
@@ -226,6 +234,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("app/a.txt")).unwrap(), "somebody's own work");
         assert!(Tree::open(&repo, "app", "x", &base.join("work")).is_ok(), "a second hunt goes on in the same tree");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn other_bugs_an_agent_saw_are_taken_out_of_its_answer() {
+        let (said, leads) = answer_and_leads("The handler was missing. I added it.\n\nALSO: double-click Options, and two windows open.\n- ALSO: type -1 in Rate, it is taken\nALSO:\n");
+        assert_eq!(said, "The handler was missing. I added it.");
+        assert_eq!(leads, ["double-click Options, and two windows open.", "type -1 in Rate, it is taken"]);
+        assert_eq!(answer_and_leads("It also drew twice."), ("It also drew twice.".to_string(), vec![]));
     }
 
     #[test]

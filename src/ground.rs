@@ -614,6 +614,61 @@ pub fn focused_label() -> Option<String> {
     }
 }
 
+/// The button that Enter would press where the keyboard is now, when that is one to ask about.
+/// In a text field Enter presses the button of its form ("Pay now" under a card number) without
+/// a word of it in the field's own name.
+pub fn enter_would_press() -> Option<String> {
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(u3) = uia.cast::<IUIAutomation3>() {
+            let _ = u3.SetAutoSetFocus(false);
+        }
+        let el = uia.GetFocusedElement().ok()?;
+        enter_from(&uia, el)
+    }
+}
+
+unsafe fn enter_from(uia: &IUIAutomation, mut el: IUIAutomationElement) -> Option<String> {
+    let risky = |el: &IUIAutomationElement| {
+        let name = unsafe { el.CurrentName() }.ok()?.to_string();
+        let name = name.trim().to_string();
+        crate::gate::requires_confirmation(&name).then_some(name)
+    };
+    unsafe {
+        if let Some(own) = risky(&el) {
+            return Some(own);
+        }
+        // Anything but a field takes Enter for itself, and in a page of text it is a new line.
+        let kind = el.CurrentControlType().ok()?;
+        if ![UIA_EditControlTypeId, UIA_ComboBoxControlTypeId, UIA_SpinnerControlTypeId].contains(&kind) {
+            return None;
+        }
+        let walker = uia.ControlViewWalker().ok()?;
+        let button = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &UIA_ButtonControlTypeId.0.into()).ok()?;
+        // The form is what holds the field and a button next to it.
+        for _ in 0..12 {
+            el = walker.GetParentElement(&el).ok()?;
+            let Ok(all) = el.FindAll(TreeScope_Descendants, &button) else { continue };
+            let mut any = false;
+            for i in 0..all.Length().unwrap_or(0) {
+                let Ok(b) = all.GetElement(i) else { continue };
+                if !b.CurrentIsEnabled().is_ok_and(|e| e.as_bool()) {
+                    continue;
+                }
+                if let Some(name) = risky(&b) {
+                    return Some(name);
+                }
+                // A cross that empties the field, or an arrow, is no form yet.
+                any |= b.CurrentName().is_ok_and(|n| n.to_string().trim().chars().count() > 1);
+            }
+            if any {
+                return None;
+            }
+        }
+        None
+    }
+}
+
 /// The menu (item) that has the keyboard, if one is open. Letters typed now are not text:
 /// each one runs a menu shortcut (Notepad's Edit menu took "hello world" as eleven commands
 /// and one of them opened a recent file).
@@ -1162,4 +1217,61 @@ pub fn compact_grounding_summary(monitor: Rect, extra_private: &[String]) -> Str
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop};
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    /// A window with these children on a desktop nobody sees, for as long as `ask` runs.
+    fn with_window<T: Send + 'static>(children: &'static [(&'static str, &'static str)], ask: impl FnOnce(&IUIAutomation, Vec<HWND>) -> T + Send + 'static) -> T {
+        use std::sync::mpsc::channel;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let name = HSTRING::from(format!("clappy-test-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let desk = unsafe { CreateDesktopW(&name, PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None) }.unwrap();
+        let at = desk.0 as isize;
+        let (tx, rx) = channel();
+        let owner = std::thread::spawn(move || unsafe {
+            SetThreadDesktop(windows::Win32::System::StationsAndDesktops::HDESK(at as *mut _)).unwrap();
+            let top = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Checkout"), WS_POPUP | WS_VISIBLE, 0, 0, 400, 300, None, None, None, None).unwrap();
+            let kids: Vec<isize> = children
+                .iter()
+                .enumerate()
+                .map(|(i, (class, text))| {
+                    CreateWindowExW(WINDOW_EX_STYLE(0), &HSTRING::from(*class), &HSTRING::from(*text), WS_CHILD | WS_VISIBLE, 10, 10 + 40 * i as i32, 200, 30, Some(top), None, None, None).unwrap().0 as isize
+                })
+                .collect();
+            tx.send((windows::Win32::System::Threading::GetCurrentThreadId(), kids)).unwrap();
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).as_bool() {
+                DispatchMessageW(&m);
+            }
+            let _ = DestroyWindow(top);
+        });
+        let (thread, kids) = rx.recv().unwrap();
+        let out = std::thread::spawn(move || unsafe {
+            SetThreadDesktop(windows::Win32::System::StationsAndDesktops::HDESK(at as *mut _)).unwrap();
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            ask(&uia, kids.into_iter().map(|k| HWND(k as *mut _)).collect())
+        })
+        .join();
+        unsafe {
+            PostThreadMessageW(thread, WM_QUIT, Default::default(), Default::default()).unwrap();
+            owner.join().unwrap();
+            let _ = CloseDesktop(desk);
+        }
+        out.unwrap()
+    }
+
+    #[test]
+    fn enter_in_a_field_is_asked_about_when_its_form_pays() {
+        let ask = |uia: &IUIAutomation, kids: Vec<HWND>| unsafe { kids.iter().map(|k| enter_from(uia, uia.ElementFromHandle(*k).unwrap())).collect::<Vec<_>>() };
+        let pays = with_window(&[("EDIT", "4111"), ("BUTTON", "Back"), ("BUTTON", "Pay now")], ask);
+        assert_eq!(pays, [Some("Pay now".to_string()), None, Some("Pay now".to_string())], "Enter on Back presses Back");
+        let looks = with_window(&[("EDIT", "shoes"), ("BUTTON", "Search")], ask);
+        assert_eq!(looks, [None, None]);
+    }
 }

@@ -90,7 +90,7 @@ pub enum Cmd {
 fn clean_label(text: &str) -> Option<String> {
     let mut t = text.trim().trim_end_matches(['.', '!', '?']).trim();
     for intro in ["the name ", "the words ", "the word ", "the text ", "the label ", "a label saying ", "a sign saying "] {
-        if t.len() > intro.len() && t[..intro.len()].eq_ignore_ascii_case(intro) {
+        if t.len() > intro.len() && t.get(..intro.len()).is_some_and(|s| s.eq_ignore_ascii_case(intro)) {
             t = &t[intro.len()..];
         }
     }
@@ -1555,6 +1555,14 @@ mod tests {
         let throws: Vec<Hand> = (0..60).map(|_| Hand::random()).collect();
         for h in [Hand::Rock, Hand::Paper, Hand::Scissors] {
             assert!(throws.contains(&h), "{h:?} never thrown in 60");
+        }
+    }
+
+    #[test]
+    fn a_name_with_accents_is_a_name() {
+        for name in ["Zoë Kovačić", "Renée Dvořák", "Ёлка Иванова", "日本語の名前です", "😀😀😀😀"] {
+            assert_eq!(parse(&format!("call me {name}")), Some(Cmd::SetName(name.into())));
+            assert_eq!(parse(&format!("label me as {name}")), Some(Cmd::Label(Some(name.into()))));
         }
     }
 }

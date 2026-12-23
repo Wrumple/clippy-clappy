@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.26.2
+
+- **A name with accents no longer ends Clippy Clappy.** "Call me Zoë Kovačić" cut the name in the middle of a letter, and the whole program was gone. A test now runs some 13,000 awkward sentences through everything that reads what is said, typed or answered by a model.
+- **Enter in a field asks when its form pays or deletes for good.** In a card number field Enter presses "Pay now" just as a click does; only the click got the Yes / No box. The same goes for Ctrl+Enter, and for a line break in text that is typed.
+- **A remembered task is that task.** "Type C# in the language field" replayed what was done for "C++", and "set the offset to 5" what was done for -5: signs and capitals were not looked at.
+- **One Yes is enough.** Where a button could not be pressed directly and was clicked instead, the same question came twice.
+- **`--hunt`: a bug's steps are cut to the ones that matter** before it is written up or sent (one had 28 where two do), and screens are reached by the shortest way known.
+- **`--hunt`: other bugs an agent names** while it reads the code are listed in the report, and checks are written for them.
+
 ## 0.26.1
 
 What the first hunts of `--hunt` turned up in itself.
