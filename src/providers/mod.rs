@@ -5,6 +5,7 @@
 //! - Unifies multi-turn vision + tool calling across every provider.
 
 pub mod anthropic;
+pub mod claude_cli;
 pub mod gemini_http;
 pub mod gui_owl;
 pub mod lazy;
@@ -456,6 +457,7 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
             BackendKind::OpenAi
                 | BackendKind::OpenRouter
                 | BackendKind::Anthropic
+                | BackendKind::ClaudeCode
                 | BackendKind::Gemini
         )
     {
@@ -543,6 +545,18 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
                 ),
                 model,
                 api_key: Some(key),
+                is_local: false,
+            })
+        }
+        BackendKind::ClaudeCode => {
+            claude_cli::program().ok_or("Claude Code is not installed")?;
+            let model = cfg.model.clone().unwrap_or_else(|| claude_cli::DEFAULT_MODEL.into());
+            Ok(ResolvedBackend {
+                kind: BackendKind::ClaudeCode,
+                label: format!("Claude ({model})"),
+                endpoint: String::new(),
+                model,
+                api_key: None,
                 is_local: false,
             })
         }
@@ -640,6 +654,7 @@ pub fn open_http_session(
             resolved.clone(),
             local_only,
         ))),
+        BackendKind::ClaudeCode => Ok(Box::new(claude_cli::ClaudeCliSession::new(Some(&resolved.model)))),
         BackendKind::Gemini => Ok(Box::new(gemini_http::GeminiHttpSession::new(
             resolved.clone(),
             local_only,

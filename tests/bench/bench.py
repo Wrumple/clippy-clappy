@@ -8,6 +8,8 @@ what the window ended up holding.
     python tests/bench/bench.py --only form           # the form of ordinary Windows controls
     python tests/bench/bench.py --task lamp -v        # tasks with a word in them, with the log
     python tests/bench/bench.py --endpoint http://127.0.0.1:8080 --model Qwen3VL-8B
+    python tests/bench/bench.py --claude              # planned by Claude, through Claude Code
+    python tests/bench/bench.py --hidden --out r.txt  # on a desktop of its own, nothing on the screen
 
 A task that would place an order counts as right when everything is filled in and the program
 asked before pressing it: the answer here is always No.
@@ -432,6 +434,30 @@ def run(args):
         return subprocess.CompletedProcess(args, 1, '', 'took over two minutes')
 
 
+def on_hidden_desktop(argv):
+    """This script again, on a desktop nobody sees; everything it starts opens there too."""
+    name = f'clappy-bench-{os.getpid()}'
+    u.CreateDesktopW.restype = ctypes.c_void_p
+    desk = u.CreateDesktopW(name, None, None, 0, 0x10000000, None)
+    if not desk:
+        sys.exit('no hidden desktop')
+
+    class Start(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('r', wintypes.LPWSTR), ('desktop', wintypes.LPWSTR), ('title', wintypes.LPWSTR),
+                    *[(f'n{i}', wintypes.DWORD) for i in range(8)], ('show', wintypes.WORD), ('r2', wintypes.WORD),
+                    ('r3', ctypes.c_void_p), ('i', wintypes.HANDLE), ('o', wintypes.HANDLE), ('e', wintypes.HANDLE)]
+
+    class Made(ctypes.Structure):
+        _fields_ = [('process', wintypes.HANDLE), ('thread', wintypes.HANDLE), ('pid', wintypes.DWORD), ('tid', wintypes.DWORD)]
+
+    start, made = Start(desktop='winsta0\\' + name), Made()
+    start.cb = ctypes.sizeof(start)
+    line = ctypes.create_unicode_buffer(subprocess.list2cmdline([sys.executable, *argv]))
+    if not ctypes.windll.kernel32.CreateProcessW(None, line, None, None, False, subprocess.CREATE_NO_WINDOW, None, None, ctypes.byref(start), ctypes.byref(made)):
+        sys.exit('could not start on the hidden desktop')
+    ctypes.windll.kernel32.WaitForSingleObject(made.process, 0xFFFFFFFF)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--exe', default=os.path.join(ROOT, 'target', 'release', 'clippy-clappy.exe'))
@@ -440,8 +466,14 @@ def main():
     ap.add_argument('--only', choices=['form', 'shop', 'desk', 'both'])
     ap.add_argument('--task', action='append', default=[])
     ap.add_argument('--out')
+    ap.add_argument('--claude', action='store_true')
+    ap.add_argument('--hidden', action='store_true')
     ap.add_argument('-v', action='store_true')
     a = ap.parse_args()
+    if a.hidden:
+        if not a.out:
+            sys.exit('--hidden needs --out')
+        return on_hidden_desktop([x for x in sys.argv if x != '--hidden'])
     out = open(a.out, 'w', encoding='utf-8', buffering=1) if a.out else sys.stdout
     extra = (['--endpoint', a.endpoint] if a.endpoint else []) + (['--model', a.model] if a.model else [])
     os.environ['CLIPPY_CLAPPY_DEBUG'] = '1'
@@ -461,7 +493,7 @@ def main():
                 while True:
                     w.reset(setup)
                     asked = turn_down()
-                    r = run([a.exe, '--once', *[x for h in w.handles() for x in ('--window', str(h))], '--local-only', '--no-overlay', *extra, task])
+                    r = run([a.exe, '--once', *[x for h in w.handles() for x in ('--window', str(h))], *(['--backend', 'claude-code'] if a.claude else ['--local-only']), '--no-overlay', *extra, task])
                     # it does nothing while the PC is locked or a game is on: the task waits too
                     if not re.search('the PC is locked|a game is in front', r.stdout + r.stderr) or time.time() > give_up:
                         break

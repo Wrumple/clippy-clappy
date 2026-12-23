@@ -24,6 +24,7 @@ use crate::reflex::{self, Intent};
 use crate::rl;
 use crate::takeover::{TakeoverEvent, TakeoverHandle, TakeoverWatch};
 use crate::tools::{ToolCall, execute_tool};
+use crate::providers::claude_cli::ClaudeCliSession;
 use crate::ears::{Attention, Said, VoiceEvent, VoiceListener};
 use crate::voice::{Speaker, SpeakerHandle};
 use crate::watcher::ActivityWatcher;
@@ -79,6 +80,7 @@ pub fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Opti
             if let Some(lora) = &cfg.lora {
                 assets.lora_gguf = Some(lora.clone());
             }
+            worth_starting(cfg, &assets)?;
             return boot_managed_server(assets, cfg.model.as_deref());
         }
         return Ok((resolved, None));
@@ -92,10 +94,23 @@ pub fn resolve_or_boot_backend(cfg: &RunConfig) -> Result<(ResolvedBackend, Opti
         if let Some(lora) = &cfg.lora {
             assets.lora_gguf = Some(lora.clone());
         }
+        worth_starting(cfg, &assets)?;
         return boot_managed_server(assets, cfg.model.as_deref());
     }
 
     providers::resolve_backend(cfg).map(|r| (r, None))
+}
+
+/// With another program filling the card the model would run on the CPU, many times slower than
+/// asking Claude: where Claude may be asked it is not started.
+fn worth_starting(cfg: &RunConfig, assets: &local_server::LocalModelAssets) -> Result<(), String> {
+    if !cfg.ask_claude || std::env::var_os(local_server::DEVICE_ENV).is_some() || providers::claude_cli::program().is_none() {
+        return Ok(());
+    }
+    match local_server::placement_now(assets) {
+        local_server::Placement::Cpu { why } => Err(format!("not started on the CPU: {why}")),
+        local_server::Placement::Card(_) => Ok(()),
+    }
 }
 
 fn boot_managed_server(
@@ -769,8 +784,105 @@ fn refine_tool_call_precision(
     out
 }
 
+/// More than a small model should be trusted with: a long sentence, or many steps in one.
+fn is_hard(prompt: &str) -> bool {
+    let low = reflex::strip_conversational_wrappers(prompt).to_lowercase();
+    let steps = [" and ", " then ", ", ", "; "].iter().map(|w| low.matches(w).count()).sum::<usize>();
+    low.split_whitespace().count() >= 16 || steps >= 3
+}
+
+/// A question about something other than what is on the screen or the PC.
+fn is_question(prompt: &str) -> bool {
+    prompt.split_whitespace().count() >= 3 && asks_to_know(prompt) && reflex::classify_intent(prompt) == Intent::Chat
+}
+
+/// The local model found no way, and did nothing yet: another may.
+fn another_may(why: &str) -> bool {
+    why == crate::local_server::NO_MODEL || ["Couldn't do ", "Can't do that here", "Can't see ", "Not sure "].iter().any(|w| why.starts_with(w))
+}
+
+/// Carry out one command. With `--ask-claude`, Claude takes the hard ones and the questions from
+/// the start, and any other the local model could not begin on.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_task_events(
+    cfg: &RunConfig,
+    session: &mut dyn VisionModelSession,
+    stream: &mut ScreenStream,
+    watcher: &ActivityWatcher,
+    tk: &TakeoverHandle,
+    ov: &OverlayHandle,
+    speaker: Option<&SpeakerHandle>,
+    prompt: &str,
+    steer_rx: Option<&mpsc::Receiver<String>>,
+    last_external_hwnd: isize,
+    echo_stdout: bool,
+    on_event: &mut dyn FnMut(TaskEvent),
+) -> Result<(), String> {
+    if !cfg.ask_claude || cfg.backend == BackendKind::ClaudeCode || providers::claude_cli::program().is_none() {
+        return run_task(
+            cfg, session, stream, watcher, tk, ov, speaker, prompt, steer_rx, last_external_hwnd, echo_stdout, on_event,
+        );
+    }
+    // Kept from command to command: started anew each time it would take twice as long to answer.
+    thread_local! {
+        static KEPT: std::cell::RefCell<Option<ClaudeCliSession>> = const { std::cell::RefCell::new(None) };
+    }
+    struct Keep(Option<ClaudeCliSession>);
+    impl Drop for Keep {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                c.rest();
+                KEPT.with(|k| *k.borrow_mut() = Some(c));
+            }
+        }
+    }
+    let mut keep = Keep(Some(KEPT.with(|k| k.borrow_mut().take()).unwrap_or_else(|| ClaudeCliSession::new(cfg.escalate_model.as_deref()))));
+    let Some(claude) = keep.0.as_mut() else { return Err("Claude is not there".into()) };
+    let mut held: Option<String> = None;
+    let mut acted = false;
+    if !(is_hard(prompt) || is_question(prompt)) {
+        let mut listen = |ev: TaskEvent| match ev {
+            TaskEvent::Blocked(why) if !acted && another_may(&why) => held = Some(why),
+            ev => {
+                acted |= matches!(ev, TaskEvent::Action { .. });
+                on_event(ev);
+            }
+        };
+        let came = run_task(
+            cfg, session, stream, watcher, tk, ov, speaker, prompt, steer_rx, last_external_hwnd, echo_stdout, &mut listen,
+        );
+        match &came {
+            Err(why) if !acted && another_may(why) && !tk.is_paused() && !tk.is_killed() => held = Some(why.clone()),
+            _ => return came,
+        }
+        on_event(TaskEvent::Status("Asking Claude".into()));
+        ov.set_status(StatusMode::Acting, "Asking Claude");
+    } else if matches!(reflex::plan(prompt), Ok(None)) {
+        claude.warm();
+    }
+    let came = run_task(
+        cfg, claude, stream, watcher, tk, ov, speaker, prompt, steer_rx, last_external_hwnd, echo_stdout, on_event,
+    );
+    match (came, held) {
+        // Claude could not be asked (offline, signed out, out of use): what the PC itself said stands.
+        (Err(e), Some(why)) if e.starts_with("Claude") => {
+            eprintln!("[claude] {e}");
+            ov.set_caption(&why);
+            on_event(TaskEvent::Blocked(why.clone()));
+            Err(why)
+        }
+        (Err(e), None) if e.starts_with("Claude") => {
+            eprintln!("[claude] {e}");
+            run_task(
+                cfg, session, stream, watcher, tk, ov, speaker, prompt, steer_rx, last_external_hwnd, echo_stdout, on_event,
+            )
+        }
+        (came, _) => came,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_task(
     cfg: &RunConfig,
     session: &mut dyn VisionModelSession,
     stream: &mut ScreenStream,
@@ -899,7 +1011,7 @@ pub fn execute_task_events(
     let mut intent = reflex::classify_intent(prompt);
     // No rule knows the sentence. A model that plans says whether it asks for something.
     let mut guessed = false;
-    if intent == Intent::Chat && cfg.use_reflexes && prompt.split_whitespace().count() > 1 {
+    if intent == Intent::Chat && cfg.use_reflexes && prompt.split_whitespace().count() > 1 && !is_question(prompt) {
         wait_for_model(session, on_event)?;
         if session.plans() && planner::wants_doing(prompt, session) {
             intent = Intent::Action;
@@ -2022,6 +2134,8 @@ fn is_about_looks(task: &str) -> bool {
 struct SessionBrain<'a> {
     primary: &'a mut dyn VisionModelSession,
     escalate: Option<Box<dyn VisionModelSession>>,
+    /// The stronger model was needed once in this task: it sees the rest of it through.
+    taken_over: bool,
     short_prompt: bool,
     recorded: Option<Vec<rl::PlannerTurnRecord>>,
 }
@@ -2048,14 +2162,20 @@ impl planner::Brain for SessionBrain<'_> {
     }
 
     fn answer(&mut self, messages: &[(&str, &str)]) -> Result<String, String> {
+        if self.taken_over
+            && let Some(Ok(said)) = self.escalate(messages)
+        {
+            return Ok(said);
+        }
         self.primary
             .plan_in(messages, planner::GRAMMAR, PlanSlot::Main)
             .unwrap_or_else(|| Err("this model does not plan".into()))
     }
 
     fn escalate(&mut self, messages: &[(&str, &str)]) -> Option<Result<String, String>> {
-        let esc = self.escalate.as_ref()?;
-        esc.plan_in(messages, planner::GRAMMAR, PlanSlot::Main)
+        let said = self.escalate.as_ref()?.plan_in(messages, planner::GRAMMAR, PlanSlot::Main);
+        self.taken_over = matches!(said, Some(Ok(_)));
+        said
     }
 
     fn on_turn(&mut self, kind: &str, prompt: &str, answer: &str, latency_ms: u128) {
@@ -2198,6 +2318,9 @@ fn run_planner(
                 None
             }
         },
+        Ok(None) if cfg.ask_claude && cfg.backend != BackendKind::ClaudeCode && providers::claude_cli::program().is_some() => {
+            Some(Box::new(ClaudeCliSession::new(cfg.escalate_model.as_deref())) as Box<dyn VisionModelSession>)
+        }
         Ok(None) => None,
         Err(e) => {
             eprintln!("[escalate] blocked: {e}");
@@ -2209,6 +2332,7 @@ fn run_planner(
     let mut brain = SessionBrain {
         primary: session,
         escalate: escalate_sess,
+        taken_over: false,
         short_prompt,
         recorded: (cfg.record_rl && !cfg.dry_run).then(Vec::new),
     };
@@ -2344,6 +2468,33 @@ fn click_point(tc: &ToolCall, monitor: Rect) -> Option<(i32, i32)> {
         let norm = a["normalized"].as_bool().unwrap_or(true);
         Some(actions::resolve_point(a["x"].as_i64()? as i32, a["y"].as_i64()? as i32, norm, monitor))
     })
+}
+
+#[cfg(test)]
+mod claude_tests {
+    use super::*;
+
+    #[test]
+    fn claude_gets_the_hard_ones_and_the_questions() {
+        for hard in [
+            "reply to nora that the boat is fine on saturday, then move her mail to travel and star it",
+            "find the cheapest lamp, put two in the cart, use the code SAVE10 and go to the checkout",
+        ] {
+            assert!(is_hard(hard), "{hard}");
+        }
+        for easy in ["Clippy, open YouTube", "turn on large text and make it dark mode", "open notepad, type hello"] {
+            assert!(!is_hard(easy), "{easy}");
+        }
+        assert!(is_question("why is the sky blue") && is_question("what's a good name for a cat?"));
+        for no in ["good job", "open edge", "what's on my screen", "what is codex doing right now", "check remember me"] {
+            assert!(!is_question(no), "{no}");
+        }
+        assert!(another_may(crate::local_server::NO_MODEL) && another_may("Couldn't do \"x\""));
+        // a private window, a person at the mouse and an app that is not there are answers
+        for no in ["refused: the window in front is private, click another one first", "paused: mouse moved", "Chrome is not installed"] {
+            assert!(!another_may(no), "{no}");
+        }
+    }
 }
 
 /// A look at a new frame slower than this is a chip that can't take the bigger picture.

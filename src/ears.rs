@@ -192,11 +192,23 @@ impl Attention {
                 self.until = Some(now + ATTENTION);
                 Said::NameOnly
             }
+            // "Yeah, Clippy." asks for nothing.
+            Some(rest) if asks_nothing(&rest) => Said::NotToMe,
             Some(rest) => Said::Command(rest),
+            None if called && asks_nothing(text) => Said::NotToMe,
             None if called || crate::reflex::is_stop(text) => Said::Command(text.trim().to_string()),
             None => Said::NotToMe,
         }
     }
+}
+
+/// Only the noises people make while they talk.
+fn asks_nothing(text: &str) -> bool {
+    const NOISES: &[&str] = &[
+        "um", "uh", "hm", "hmm", "mm", "ah", "oh", "er", "yeah", "yes", "yep", "no", "nope", "ok", "okay", "so", "and", "like", "well", "wait", "right",
+        "sure", "haha", "hahaha", "hahahaha", "wow", "i", "you", "a", "the", "but", "open",
+    ];
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| NOISES.contains(&w.to_lowercase().as_str()))
 }
 
 fn is_name(word: &str) -> bool {
@@ -241,7 +253,7 @@ mod tests {
         assert_eq!(hear("Okay, Clippy Clappy: scroll down"), cmd("scroll down"));
         assert_eq!(hear("Open YouTube, Clippy."), cmd("Open YouTube"));
         assert_eq!(hear("Stop."), cmd("Stop."));
-        for other in ["up in Utica", "Open YouTube.", "I told him Clippy was a paperclip", "", "...", "so anyway"] {
+        for other in ["Yeah, Clippy.", "Um... Clippy, um", "Clippy, okay.", "up in Utica", "Open YouTube.", "I told him Clippy was a paperclip", "", "...", "so anyway"] {
             assert_eq!(hear(other), Said::NotToMe, "{other}");
         }
     }

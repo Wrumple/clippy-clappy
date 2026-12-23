@@ -8,9 +8,11 @@ src/voice.rs; a closed stdin ends it, so it never outlives the program. Audio is
 """
 import collections
 import ctypes
+import difflib
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -22,9 +24,19 @@ BLOCK = 1600  # 0.1 s
 PRE_ROLL = 5  # blocks kept from before the first sound of a voice
 END_QUIET = 7  # blocks of quiet that end a sentence
 LONGEST = 120  # blocks: a command is no speech
-WINDOW = 14  # seconds Whisper looks at (30 by default: twice the wait for nothing)
-# The names Whisper has to know: without them "Clippy" is "clip he" and Edge is "age".
+SHORTEST = 6  # seconds Whisper looks at, at least (30 by default: the wait grows with it)
+# The names Whisper has to know: without them YouTube is "you tube" and Edge is "age". It is a hint
+# and nothing more: over a cough Whisper reads the hint itself back ("open Edge, Spotify, Discord,
+# Steam, Notepad" was carried out three times), so a sentence is first read without it.
 NAMES = "Hey Clippy, open YouTube. Clippy, open Edge, Spotify, Discord, Steam, Notepad."
+
+
+# "Clippy", and what it is heard as.
+CALLED = re.compile(r"\b(cl|kl|qu)[aei]+(pp?|ff?|ck)(y|ie|ies|ey|i|e|ee)\b|\bclip (he|ye|e|be|me)\b", re.I)
+
+
+def bare(text):
+    return re.sub(r"[^a-z0-9 ]", "", text.lower())
 
 
 def tell(**event):
@@ -34,17 +46,37 @@ def tell(**event):
 class Reader:
     def __init__(self, folder):
         from faster_whisper import WhisperModel
+        from faster_whisper.tokenizer import Tokenizer
 
         self.model = WhisperModel(folder, device="cpu", compute_type="int8", cpu_threads=min(6, max(2, (os.cpu_count() or 4) // 2)),
                                   local_files_only=True)
+        self.words = Tokenizer(self.model.hf_tokenizer, False)
 
     def read(self, audio):
-        parts, _ = self.model.transcribe(
-            audio, beam_size=1, language="en", temperature=0, initial_prompt=NAMES, chunk_length=WINDOW,
-            without_timestamps=True, condition_on_previous_text=False)
+        """The words. Only a sentence with Clippy's name in it is read again with the names."""
+        heard = self.listen(audio)  # the slow part, done once for both
+        plain = self.write(heard, "")
+        if not CALLED.search(plain):
+            return plain
+        named = self.write(heard, " " + NAMES)
+        near = difflib.SequenceMatcher(None, bare(plain), bare(named)).ratio()
+        return named if near > 0.6 else plain
+
+    def listen(self, audio):
+        import numpy as np
+
+        frames = 100 * max(SHORTEST, len(audio) // RATE + 2)
+        sound = self.model.feature_extractor(np.pad(audio, (0, max(0, frames * 160 - len(audio)))))
+        return self.model.encode(sound[:, :frames])
+
+    def write(self, heard, hint):
+        prompt = self.model.get_prompt(self.words, self.words.encode(hint) if hint else [], without_timestamps=True)
+        got = self.model.model.generate(
+            heard, [prompt], beam_size=1, max_length=len(prompt) + 80, return_scores=True, return_no_speech_prob=True)[0]
         # What Whisper makes of a cough or a fan is a guess it does not believe itself.
-        sure = [p.text for p in parts if p.no_speech_prob < 0.6 and p.avg_logprob > -1.0]
-        return " ".join("".join(sure).split())
+        if got.no_speech_prob > 0.6 or got.scores[0] < -1.0:
+            return ""
+        return " ".join(self.words.decode(got.sequences_ids[0]).split())
 
 
 class Sentences:

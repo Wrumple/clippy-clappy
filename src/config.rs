@@ -55,6 +55,8 @@ pub enum BackendKind {
     OpenRouter,
     /// Anthropic Claude Messages API (`claude-sonnet-4-6`, `claude-haiku-4-5`, etc.).
     Anthropic,
+    /// Claude through the signed-in Claude Code program ([`crate::providers::claude_cli`]).
+    ClaudeCode,
     /// Google Gemini fast HTTP API (`gemini-3.8-flash`, `gemini-2.5-flash`).
     Gemini,
     /// OpenAI-compatible custom endpoint (`--endpoint`).
@@ -69,6 +71,7 @@ impl BackendKind {
             "openai" | "gpt" => Some(Self::OpenAi),
             "openrouter" => Some(Self::OpenRouter),
             "anthropic" | "claude" => Some(Self::Anthropic),
+            "claude-code" => Some(Self::ClaudeCode),
             "gemini" | "google" => Some(Self::Gemini),
             "custom" => Some(Self::Custom),
             _ => None,
@@ -120,6 +123,9 @@ pub struct RunConfig {
     pub escalate_model: Option<String>,
     pub escalate_endpoint: Option<String>,
     pub escalate_api_key: Option<String>,
+    /// Ask Claude (the signed-in Claude Code program) for hard tasks, questions, and what the
+    /// local model could not do. The one thing that leaves the PC beside `--local-only`.
+    pub ask_claude: bool,
     /// Extra process names to mask black as private.
     pub extra_private: Vec<String>,
     /// Maximum turns per task in fast-loop mode.
@@ -174,6 +180,7 @@ impl Default for RunConfig {
             escalate_api_key: std::env::var("CLIPPY_CLAPPY_ESCALATE_API_KEY")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
+            ask_claude: std::env::var("CLIPPY_CLAPPY_ASK_CLAUDE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
             extra_private: Vec::new(),
             max_steps: 24,
             once: false,

@@ -1387,6 +1387,9 @@ pub fn plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
     if let Some(req) = req {
         return Ok(installed_target(&req)?.map(opened));
     }
+    if let Some(p) = open_several(prompt)? {
+        return Ok(Some(p));
+    }
     let stripped = strip_conversational_wrappers(prompt);
     // A name alone ("Edge."), its verb lost on the way: nothing else is meant by it.
     let bare = stripped.trim().trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase();
@@ -1394,6 +1397,32 @@ pub fn plan(prompt: &str) -> Result<Option<ReflexPlan>, String> {
         return plan(&format!("open {bare}"));
     }
     plan_chain(stripped.trim())
+}
+
+/// "open Edge, Spotify and Notepad": each of them, when every one is something to open.
+fn open_several(prompt: &str) -> Result<Option<ReflexPlan>, String> {
+    let stripped = strip_conversational_wrappers(prompt);
+    let raw = stripped.trim().trim_end_matches(['.', '!', '?']);
+    let low = raw.to_ascii_lowercase();
+    let Some((verb, _)) = OPEN_VERBS.iter().find(|(v, strong)| *strong && low.starts_with(v)) else { return Ok(None) };
+    let list = low[verb.len()..].replace(", and ", ", ").replace(" and ", ", ");
+    let names: Vec<&str> = list.split(", ").map(str::trim).filter(|n| !n.is_empty()).collect();
+    if !(2..=6).contains(&names.len()) {
+        return Ok(None);
+    }
+    let (mut actions, mut labels) = (Vec::new(), Vec::new());
+    for name in names {
+        let Some(req) = open_request(&format!("open {name}")) else { return Ok(None) };
+        let found = match app_before_site(&req).or_else(|| static_target(&req)) {
+            Some(t) => Some(t),
+            // "open notepad and discuss it": the second is no name, so this is no list.
+            None => listed_target(&req)?,
+        };
+        let Some(t) = found else { return Ok(None) };
+        labels.push(t.label);
+        actions.push(t.action);
+    }
+    Ok(Some(ReflexPlan { summary: format!("Opened {}", labels.join(", ")), actions }))
 }
 
 /// "close notepad", "quit spotify", "close all chrome windows": the app's name and whether
@@ -1777,7 +1806,9 @@ mod tests {
             assert_eq!(does(said), meant, "{said}");
             assert_eq!(classify_intent(said), Intent::Action, "{said}");
         }
-        for other in ["play the first video", "watch this", "put on a hat", "look up the invoice in my mail", "what is this page about", "make it a list"] {
+        let several = plan("open Notepad, YouTube and Settings").unwrap().unwrap();
+        assert_eq!((several.summary.as_str(), several.actions.len()), ("Opened Notepad, YouTube, Settings", 3));
+        for other in ["open notepad and write a poem", "play the first video", "watch this", "put on a hat", "look up the invoice in my mail", "what is this page about", "make it a list"] {
             assert_eq!(plan(other), Ok(None), "{other}");
         }
     }

@@ -125,6 +125,15 @@ A model folder another program keeps can be a line in `models\elsewhere.txt` ins
 Commands and what came of them are kept in `%LOCALAPPDATA%\ClippyClappy\history.jsonl`, on this PC
 only and without anything it typed for you, so one that went wrong can be looked up.
 
+## Asking Claude
+
+With `--ask-claude`, long tasks, questions and anything the local model finds no way to do go to
+Claude Sonnet 5.6. It uses the [Claude Code](https://claude.com/claude-code) program you are signed
+in to, and its limits; `--escalate-model <id>` names another model. Everything else stays on the PC.
+What is sent: your sentence, the names and texts of the window it works in, and a picture of the
+screen when those are not enough. Private windows are never read and are black in the picture.
+Claude only says what it would do: the steps go through the same checks and Yes / No boxes.
+
 ## The local model
 
 It runs on llama.cpp and ships and downloads no model. Multi-step planning works with any local
@@ -318,7 +327,7 @@ over whenever you like:
 - **Private windows.** Password managers (KeePass, 1Password, Bitwarden and others), the
   Windows credential prompt and any program you name with `--private` are painted black before
   a frame is scaled, encoded or sent to any model, and are never clicked or typed into.
-- **`--local-only`** refuses every connection that is not to this PC, by host name and again by
+- **`--local-only`** (unless you add [`--ask-claude`](#asking-claude)) refuses every connection that is not to this PC, by host name and again by
   the address it resolves to. Cloud backends are refused before anything is sent.
 - **It asks first** in a Windows Yes / No box, with No as the default, before a press on a
   button that reads like paying, ordering, bidding or deleting for good, and before a model

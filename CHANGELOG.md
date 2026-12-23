@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.25.0
+
+Claude helps with what the local model can't do, and the ears answer in a quarter of a second.
+
+- **`--ask-claude`** (or `CLIPPY_CLAPPY_ASK_CLAUDE=1`). Hard tasks (16 words or more, or four parts), questions, and whatever the local model could not begin on go to Claude Sonnet 5.6, through the [Claude Code](https://claude.com/claude-code) program this PC is signed in to ([claude_cli.rs](src/providers/claude_cli.rs)): no key. An answer takes about 0.7 s, the first one 1.3 s. A task that gets stuck halfway is handed over where it stands. Claude is given no tools: it names the steps, and the program does them with its own checks and Yes / No boxes. When Claude can't be reached the local answer stands.
+- **A full graphics card no longer means the CPU.** With `--ask-claude`, a local model that has no room on the card is not started; Claude is asked.
+- **What leaves the PC.** With `--local-only` and `--ask-claude` both given, what is sent to Claude is the one exception: the sentence, the names and texts of the window worked in, and a picture of the screen (private windows black) when the controls don't say enough. Off unless asked for.
+- **The ears heard what nobody said.** Over a cough Whisper read its own hint back, and "open Edge, Spotify, Discord, Steam, Notepad" was carried out. A sentence is now read without the hint first, and again with it only when Clippy's name is in it. 0 false calls in 249 noisy scraps of talk; "Clippy" itself 16 of 16 in a normal room.
+- **Three times faster to hear:** 0.33 s a spoken command (median, was 1.0 s) with the CPU busy. Both readings share the slow half of the work, and Whisper looks at 6 s instead of 14.
+- **"Yeah, Clippy", "Um"** are not commands.
+- **"Open Edge, Spotify and Notepad"** opens all three.
+- **Benchmark:** `bench.py --claude`, and `--hidden` to run it on a desktop of its own.
+
 ## 0.24.0
 
 It hears what was said, acts only when spoken to, and no longer says "done" when it did nothing.

@@ -24,7 +24,10 @@ MODEL & NETWORK OPTIONS:
   --escalate-backend <kind>  Tier-2 backend for stuck/hard turns (local | openai | openrouter | anthropic | gemini | custom)
   --escalate-model <name>    Model ID for Tier-2 escalation
   --escalate-endpoint <url>  Endpoint URL for Tier-2 escalation (loopback-only when --local-only is set)
+  --ask-claude         Hard tasks, questions and what the local model can't do go to Claude, through the
+                       Claude Code program you are signed in to (also CLIPPY_CLAPPY_ASK_CLAUDE=1)
   --local-only         Hard firewall: refuse ALL non-loopback network traffic at the socket layer
+                       (what --ask-claude sends is the one exception, when you give both)
 
 SPEED & VISION OPTIONS:
   --speed <tier>       fastest (default) | default | deliberate
@@ -138,6 +141,14 @@ fn main() -> ExitCode {
                 );
                 Ok(())
             }),
+            "--ask-claude" => {
+                cfg.ask_claude = true;
+                Ok(())
+            }
+            "--no-ask-claude" => {
+                cfg.ask_claude = false;
+                Ok(())
+            }
             "--escalate-model" => next(&mut i, a).map(|v| cfg.escalate_model = Some(v)),
             "--escalate-endpoint" => next(&mut i, a).map(|v| cfg.escalate_endpoint = Some(v)),
             "--escalate-api-key" => next(&mut i, a).map(|v| cfg.escalate_api_key = Some(v)),
