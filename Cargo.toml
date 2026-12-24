@@ -20,8 +20,8 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
-base64 = "0.22"
-tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
+base64 = "0.23"
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
 # reads the colour pictures of the Windows emoji font (Segoe UI Emoji), for "draw a cat"
 ttf-parser = "0.25.1"
 rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12"] }
