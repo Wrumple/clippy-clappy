@@ -39,6 +39,8 @@ pub struct Screen {
     pub ways: Vec<(Vec<Step>, usize)>,
     /// How often the route did not lead here.
     pub lost: u32,
+    /// How often the hunt stood here with things left that were not to be had.
+    pub idle: u32,
     /// As it was first seen, for whoever reads about it.
     pub tree: String,
 }
@@ -223,6 +225,21 @@ impl Book {
         }
     }
 
+    /// Nothing that is listed here is to be had now. After the third time what is left is given
+    /// up: it was there in another state (a control that is greyed out since, a list that was
+    /// longer), or in the build before.
+    pub fn stand_idle(&mut self, screen: usize) {
+        let rest: Vec<String> = self.screens[screen].todo.iter().filter(|id| !self.done(screen, id)).cloned().collect();
+        let s = &mut self.screens[screen];
+        if !rest.is_empty() {
+            s.idle += 1;
+            if s.idle >= 3 {
+                s.missed.extend(rest);
+                s.idle = 0;
+            }
+        }
+    }
+
     pub fn left(&self, screen: usize) -> usize {
         self.screens[screen].todo.iter().filter(|id| !self.done(screen, id)).count()
     }
@@ -267,7 +284,7 @@ impl Book {
         for s in &mut self.screens {
             s.tried.clear();
             s.missed.clear();
-            s.lost = 0;
+            (s.lost, s.idle) = (0, 0);
         }
     }
 
@@ -295,7 +312,7 @@ impl Book {
             .map(|s| {
                 let ways: Vec<Value> = s.ways.iter().map(|(steps, to)| json!({"steps": list_json(steps), "to": to})).collect();
                 json!({"title": s.title, "window": s.window, "keys": set(&s.keys), "route": list_json(&s.route), "todo": set(&s.todo), "tried": set(&s.tried), "missed": set(&s.missed), "held": s.held,
-                    "vetted": set(&s.vetted), "stays": set(&s.stays), "alive": set(&s.alive), "ways": ways, "first": s.first.as_ref().map(|r| list_json(r)), "lost": s.lost, "tree": s.tree})
+                    "vetted": set(&s.vetted), "stays": set(&s.stays), "alive": set(&s.alive), "ways": ways, "first": s.first.as_ref().map(|r| list_json(r)), "lost": s.lost, "idle": s.idle, "tree": s.tree})
             })
             .collect();
         let bugs: Vec<Value> = self
@@ -333,6 +350,7 @@ impl Book {
                 alive: set(&s["alive"]),
                 ways: s["ways"].as_array()?.iter().map(|w| Some((list_from(&w["steps"])?, n(&w["to"]) as usize))).collect::<Option<_>>()?,
                 lost: n(&s["lost"]) as u32,
+                idle: n(&s["idle"]) as u32,
                 tree: text(&s["tree"]),
             })
         });
@@ -495,6 +513,18 @@ mod tests {
         assert_eq!(b.next_screen(), Some(1), "a new build is tried again");
         b.screens[1].lost = 3;
         assert_eq!(b.next_screen(), None, "a screen that can't be reached is not waited for");
+    }
+
+    #[test]
+    fn what_is_gone_is_given_up_though_the_way_there_is_found_each_time() {
+        let mut b = book();
+        let there = screen("Settings", vec![thing(Kind::Check, "Dark", (0, 0))]);
+        for visit in 0..3 {
+            assert_eq!(b.next_screen(), Some(1), "visit {visit}");
+            assert_eq!(b.place(&there, &[Step::Esc, Step::Esc]), (1, false));
+            b.stand_idle(1);
+        }
+        assert_eq!((b.next_screen(), b.left(1), b.screens[1].missed.len()), (None, 0, 2));
     }
 
     #[test]

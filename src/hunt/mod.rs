@@ -1171,9 +1171,18 @@ impl Hunt {
                 break;
             }
         }
-        // Whoever fixes it, and every replay after, is spared the steps that do not matter.
+        let key = f.key();
+        let (state, steps, tree, trace) = match &proof {
+            Some(p) => (State::Proven, p.steps.clone(), p.tree.clone(), p.trace.clone()),
+            None => (State::Once, ways.last().cloned().unwrap_or_default(), String::new(), String::new()),
+        };
+        self.say(if state == State::Proven { "  shown again from a fresh start" } else { "  did not come again from a fresh start" });
+        self.keep(f, steps, tree, trace, state);
+        // Whoever fixes it, and every replay after, is spared the steps that do not matter. What is
+        // meant to be so is not worth the time.
         let mut cut = Ok(());
-        if let Some(p) = &mut proof
+        let bug = self.book.bugs.iter().position(|b| b.key() == key && b.state == State::Proven);
+        if let (Some(p), Some(i)) = (&mut proof, bug)
             && p.steps.len() > 2
         {
             let steps = p.steps.clone();
@@ -1181,26 +1190,20 @@ impl Hunt {
                 if self.over() {
                     return Ok(None);
                 }
-                let kept = std::fs::read(self.dir.join("shot.png")).ok();
-                Ok::<_, String>(match self.replay(less, &f.key())? {
+                Ok::<_, String>(match self.replay(less, &key)? {
                     Replay::Shown(q) => {
                         *p = q;
                         Some(p.steps.clone())
                     }
-                    _ => {
-                        let _ = kept.map(|png| std::fs::write(self.dir.join("shot.png"), png));
-                        None
-                    }
+                    _ => None,
                 })
             })
             .map(|_| ());
+            let b = &mut self.book.bugs[i];
+            (b.steps, b.trace) = (p.steps.clone(), p.trace.clone());
+            self.write_bug(i, &p.tree);
+            self.save();
         }
-        let (state, steps, tree, trace) = match proof {
-            Some(p) => (State::Proven, p.steps, p.tree, p.trace),
-            None => (State::Once, ways.last().cloned().unwrap_or_default(), String::new(), String::new()),
-        };
-        self.say(if state == State::Proven { "  shown again from a fresh start" } else { "  did not come again from a fresh start" });
-        self.keep(f, steps, tree, trace, state);
         self.app = None;
         self.at = None;
         // Proven is proven, also when the hunt has to end in the middle of the shortening.
@@ -1632,14 +1635,7 @@ impl Hunt {
             return Ok(Some(t));
         }
         // What was listed once and is not to be had now (greyed out since) is not waited for.
-        let rest: Vec<String> = self.book.screens[at].todo.iter().filter(|id| !self.book.done(at, id)).cloned().collect();
-        let s = &mut self.book.screens[at];
-        if !rest.is_empty() {
-            s.lost += 1;
-            if s.lost >= 3 {
-                s.missed.extend(rest);
-            }
-        }
+        self.book.stand_idle(at);
         if let Some(way) = self.book.way_to_work(at) {
             for step in &way {
                 if !matches!(self.act(step)?.after, After::Seen(_)) {

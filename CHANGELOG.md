@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.26.7
+
+- **`--hunt` gives up what is no longer there.** Arriving at a screen again wiped its count of vain visits, so a hunt went back and forth to a screen of the build before the fix and tried nothing: 69 of 85 things for 20 minutes.
+- **`--hunt` asks first and shortens after.** A find that is meant to be so had its steps shortened before Claude looked at it, up to two minutes each.
+
 ## 0.26.6
 
 - **`--hunt` keeps to its time** while it shows finds again, too: a window with many of them held it for minutes past its end.
