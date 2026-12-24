@@ -911,7 +911,8 @@ impl Hunt {
     /// there is to try.
     fn study(&mut self, i: usize) {
         let mut ask: Vec<usize> = Vec::new();
-        for (n, t) in self.now.things.iter().enumerate() {
+        let more = self.now.more_of_the_same();
+        for (n, t) in self.now.things.iter().enumerate().filter(|(n, _)| !more.contains(n)) {
             let key = t.key();
             let Some(live) = self.now.live(n) else { continue };
             let s = &mut self.book.screens[i];
@@ -997,7 +998,9 @@ impl Hunt {
             self.rest(Duration::from_millis(1_400));
         }
         self.at = Some(i);
-        if new || self.now.things.iter().any(|t| !self.book.screens[i].vetted.contains(&t.key()) && !self.book.screens[i].held.contains_key(&t.key())) {
+        let more = self.now.more_of_the_same();
+        let s = &self.book.screens[i];
+        if new || self.now.things.iter().enumerate().any(|(n, t)| !more.contains(&n) && !s.vetted.contains(&t.key()) && !s.held.contains_key(&t.key())) {
             self.study(i);
         }
     }
@@ -1042,6 +1045,7 @@ impl Hunt {
         let from = self.at;
         if let Some(i) = from {
             self.book.screens[i].tried.insert(t.id.clone());
+            self.book.screens[i].chased = 0;
             self.trying = Some((i, t.id.clone()));
         }
         let route: Vec<Step> = from.map(|i| self.book.screens[i].route.clone()).unwrap_or_default();
@@ -1523,8 +1527,6 @@ impl Hunt {
 
     fn go(&mut self) -> Result<(), String> {
         let mut failed_starts = 0;
-        // Looks for something to try, one after the other, that found none.
-        let mut vain = 0;
         while !self.over() {
             self.tend()?;
             self.hear_doubts(false)?;
@@ -1547,16 +1549,9 @@ impl Hunt {
                 }
             }
             if let Some(t) = self.next_try()? {
-                vain = 0;
                 self.attempt(&t)?;
                 self.save();
                 continue;
-            }
-            vain = if self.book.next_screen().is_some() { vain + 1 } else { 0 };
-            if vain > 40 {
-                vain = 0;
-                let left = self.book.give_up();
-                self.say(&format!("Round and round for nothing: {left} things given up."));
             }
             if self.app.is_none() || self.book.next_screen().is_some() {
                 continue;
@@ -1658,6 +1653,15 @@ impl Hunt {
     }
 
     /// The next thing to try here; or a step on the way to a screen with something left.
+    /// The hunt sets out for a screen, unless it did so too often for nothing.
+    fn gives_up(&mut self, goal: usize, weight: u32) -> bool {
+        let left = self.book.set_out(goal, weight);
+        if left > 0 {
+            self.say(&format!("Screen {}: {left} things there can't be got at any more.", goal + 1));
+        }
+        left > 0
+    }
+
     fn next_try(&mut self) -> Result<Option<Try>, String> {
         let Some(at) = self.at else {
             self.app = None;
@@ -1668,7 +1672,10 @@ impl Hunt {
         }
         // What was listed once and is not to be had now (greyed out since) is not waited for.
         self.book.stand_idle(at);
-        if let Some(way) = self.book.way_to_work(at) {
+        if let Some((way, goal)) = self.book.way_to_work(at) {
+            if self.gives_up(goal, 1) {
+                return Ok(None);
+            }
             for step in &way {
                 if !matches!(self.act(step)?.after, After::Seen(_)) {
                     break;
@@ -1686,7 +1693,7 @@ impl Hunt {
         if route.is_empty() && goal == at {
             return Ok(None);
         }
-        if !self.begin()? || self.app.is_none() {
+        if self.gives_up(goal, 3) || !self.begin()? || self.app.is_none() {
             return Ok(None);
         }
         for step in &route {

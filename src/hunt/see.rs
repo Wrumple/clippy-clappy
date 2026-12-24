@@ -186,9 +186,30 @@ impl Seen {
     }
 
     /// The controls that make it this screen: rows of a list are its contents.
+    /// The rows of the lists a page makes of plain buttons, by the number of the control: which
+    /// list, and which row of it. Five or more under each other, as wide as each other, half of
+    /// them with a number in them (a time, a score); or five or more marks on one line, too small
+    /// for a word. What they say changes with what is shown, and each is more of the same.
+    pub fn rows(&self) -> BTreeMap<usize, (usize, usize)> {
+        let mut lists: BTreeMap<(&str, bool, i32, i32), Vec<usize>> = BTreeMap::new();
+        for (i, t) in self.things.iter().enumerate().filter(|(_, t)| self.page && matches!(t.kind, Kind::Button | Kind::Link)) {
+            let (r, mark) = (t.rect, t.rect.r - t.rect.l <= 14);
+            lists.entry((t.kind.label(), mark, if mark { r.t } else { r.l }, if mark { 0 } else { r.r - r.l })).or_default().push(i);
+        }
+        let counted = |of: &[usize]| of.iter().filter(|&&i| plain(&self.things[i].name).contains('#')).count() * 2 >= of.len();
+        let lists = lists.into_iter().filter(|((_, mark, ..), of)| of.len() >= 5 && (*mark || counted(of)));
+        lists.enumerate().flat_map(|(list, (_, of))| of.into_iter().enumerate().map(move |(n, i)| (i, (list, n)))).collect()
+    }
+
+    /// The controls that are left out: a list is tried by its first rows.
+    pub fn more_of_the_same(&self) -> BTreeSet<usize> {
+        self.rows().into_iter().filter(|(_, (_, n))| *n >= ROWS).map(|(i, _)| i).collect()
+    }
+
     pub fn keys(&self) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> =
-            self.things.iter().filter(|t| !matches!(t.kind, Kind::ListItem | Kind::TreeItem) && t.visible).map(Thing::key).collect();
+        let rows = self.rows();
+        let own = |i: usize, t: &Thing| !matches!(t.kind, Kind::ListItem | Kind::TreeItem) && t.visible && !rows.contains_key(&i);
+        let mut out: BTreeSet<String> = self.things.iter().enumerate().filter(|(i, t)| own(*i, t)).map(|(_, t)| t.key()).collect();
         if self.is_message() {
             out.extend(self.labels.iter().map(|l| format!("says|{}", plain(&l.text))));
         }
@@ -421,6 +442,7 @@ pub fn texts() -> Vec<(&'static str, String)> {
 pub fn tries(seen: &Seen, held: &dyn Fn(&Thing) -> bool) -> Vec<Try> {
     let mut out: Vec<Try> = Vec::new();
     let mut rows = 0;
+    let listed = seen.rows();
     if seen.files {
         let cancel = Try { id: "files|cancel".into(), steps: vec![Step::File(false)] };
         // One that picks a folder has no file name.
@@ -435,10 +457,16 @@ pub fn tries(seen: &Seen, held: &dyn Fn(&Thing) -> bool) -> Vec<Try> {
         }
     };
     let usable: Vec<(usize, &Thing)> = seen.things.iter().enumerate().filter(|(_, t)| t.enabled && !held(t)).collect();
-    let buttons: Vec<(usize, &Thing)> = usable.iter().filter(|(_, t)| t.kind == Kind::Button && !t.toggles && t.visible).copied().collect();
+    let buttons: Vec<(usize, &Thing)> = usable.iter().filter(|(_, t)| t.kind == Kind::Button && !t.toggles && t.visible).filter(|(i, _)| !listed.contains_key(i)).copied().collect();
     let mut later: Vec<Try> = Vec::new();
     for &(i, t) in &usable {
         let (key, to) = (t.key(), seen.target(i));
+        if let Some(&(list, row)) = listed.get(&i) {
+            if row < ROWS {
+                add(&mut out, format!("press|row {}|list {list}", row + 1), vec![Step::Press(to)]);
+            }
+            continue;
+        }
         match t.kind {
             Kind::Button | Kind::Link | Kind::MenuItem => {
                 add(&mut out, format!("press|{key}"), vec![Step::Press(to.clone())]);
@@ -623,6 +651,27 @@ pub mod tests {
         assert_eq!((twice(&window), twice(&page)), (3, 1), "{page:?}");
         assert!(window.iter().any(|i| i.ends_with(">button||border")) && !page.iter().any(|i| i.ends_with(">button||border")));
         assert!(page.iter().any(|i| i.ends_with(">button||clear all")) && page.contains(&"press|button||border".to_string()));
+    }
+
+    #[test]
+    fn a_list_of_buttons_in_a_page_is_tried_by_its_first_rows() {
+        let view = |clock: i32, who: &str| {
+            let mut all: Vec<Thing> = ["Library", "Search", "Players", "Teams", "Report", "About"].iter().enumerate().map(|(i, n)| thing(Kind::Button, n, (0, 30 * i as i32))).collect();
+            all.extend((0..12).map(|i| thing(Kind::Button, &format!("{clock}:{i} {who} {}", ["wall", "hatch", "camera"][i % 3]), (400, 30 * i as i32))));
+            all.extend((0..6).map(|i| {
+                let mut mark = thing(Kind::Button, &format!("{who} mark {}", ["a", "b", "c", "d", "e", "f"][i]), (100 + 20 * i as i32, 700));
+                mark.rect.r = mark.rect.l + 10;
+                mark
+            }));
+            Seen { page: true, ..screen("App", all) }
+        };
+        let (a, b) = (view(2, "Ann"), view(1, "Bob"));
+        assert_eq!((a.keys(), a.keys().len()), (b.keys(), 6), "another round is the same screen");
+        let ids = |s: &Seen| tries(s, &|_| false).into_iter().map(|t| t.id).filter(|i| i.starts_with("press|")).collect::<Vec<_>>();
+        assert_eq!((ids(&a), ids(&a).len()), (ids(&b), 12), "{:?}", ids(&a));
+        assert_eq!(a.more_of_the_same().len(), 12);
+        // A window tells its lists apart itself.
+        assert!(Seen { page: false, ..a }.rows().is_empty());
     }
 
     #[test]

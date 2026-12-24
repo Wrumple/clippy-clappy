@@ -41,6 +41,8 @@ pub struct Screen {
     pub lost: u32,
     /// How often the hunt stood here with things left that were not to be had.
     pub idle: u32,
+    /// How often the hunt set out for this screen since something new was tried there.
+    pub chased: u32,
     /// As it was first seen, for whoever reads about it.
     pub tree: String,
 }
@@ -236,14 +238,19 @@ impl Book {
         }
     }
 
-    /// Everything that is left is given up: the hunt goes round without trying any of it.
-    pub fn give_up(&mut self) -> usize {
-        let mut all = 0;
-        for i in 0..self.screens.len() {
-            let rest: Vec<String> = self.screens[i].todo.iter().filter(|id| !self.done(i, id)).cloned().collect();
-            all += rest.len();
-            self.screens[i].missed.extend(rest);
+    /// The hunt sets out for a screen; a walk from the start weighs more than a step from beside
+    /// it. When that was done often and nothing new was tried there, what is left is given up, and
+    /// this says how much. Only a new try there clears the count: passing by says nothing.
+    pub fn set_out(&mut self, screen: usize, weight: u32) -> usize {
+        self.screens[screen].chased += weight;
+        if self.screens[screen].chased <= 12 {
+            return 0;
         }
+        let rest: Vec<String> = self.screens[screen].todo.iter().filter(|id| !self.done(screen, id)).cloned().collect();
+        let s = &mut self.screens[screen];
+        s.chased = 0;
+        let all = rest.len();
+        s.missed.extend(rest);
         all
     }
 
@@ -275,7 +282,7 @@ impl Book {
     }
 
     /// The first step of the shortest way from a screen to one where something is left to try.
-    pub fn way_to_work(&self, from: usize) -> Option<Vec<Step>> {
+    pub fn way_to_work(&self, from: usize) -> Option<(Vec<Step>, usize)> {
         let mut first: BTreeMap<usize, Vec<Step>> = BTreeMap::new();
         let mut queue = VecDeque::from([from]);
         let mut known = BTreeSet::from([from]);
@@ -284,7 +291,7 @@ impl Book {
                 if known.insert(*to) {
                     let start = first.get(&at).unwrap_or(steps).clone();
                     if self.left(*to) > 0 {
-                        return Some(start);
+                        return Some((start, *to));
                     }
                     first.insert(*to, start);
                     queue.push_back(*to);
@@ -306,7 +313,7 @@ impl Book {
         for s in &mut self.screens {
             s.tried.clear();
             s.missed.clear();
-            (s.lost, s.idle) = (0, 0);
+            (s.lost, s.idle, s.chased) = (0, 0, 0);
         }
     }
 
@@ -334,7 +341,7 @@ impl Book {
             .map(|s| {
                 let ways: Vec<Value> = s.ways.iter().map(|(steps, to)| json!({"steps": list_json(steps), "to": to})).collect();
                 json!({"title": s.title, "window": s.window, "keys": set(&s.keys), "route": list_json(&s.route), "todo": set(&s.todo), "tried": set(&s.tried), "missed": set(&s.missed), "held": s.held,
-                    "vetted": set(&s.vetted), "stays": set(&s.stays), "alive": set(&s.alive), "ways": ways, "first": s.first.as_ref().map(|r| list_json(r)), "lost": s.lost, "idle": s.idle, "tree": s.tree})
+                    "vetted": set(&s.vetted), "stays": set(&s.stays), "alive": set(&s.alive), "ways": ways, "first": s.first.as_ref().map(|r| list_json(r)), "lost": s.lost, "idle": s.idle, "chased": s.chased, "tree": s.tree})
             })
             .collect();
         let bugs: Vec<Value> = self
@@ -373,6 +380,7 @@ impl Book {
                 ways: s["ways"].as_array()?.iter().map(|w| Some((list_from(&w["steps"])?, n(&w["to"]) as usize))).collect::<Option<_>>()?,
                 lost: n(&s["lost"]) as u32,
                 idle: n(&s["idle"]) as u32,
+                chased: n(&s["chased"]) as u32,
                 tree: text(&s["tree"]),
             })
         });
@@ -527,7 +535,7 @@ mod tests {
     fn it_goes_to_where_something_is_left_and_stops_when_nothing_is() {
         let mut b = book();
         assert_eq!((b.left(0), b.left(1)), (0, 2));
-        assert_eq!(b.way_to_work(0).map(|w| w.len()), Some(1));
+        assert_eq!(b.way_to_work(0).map(|w| (w.0.len(), w.1)), Some((1, 1)));
         assert_eq!(b.next_screen(), Some(1));
         b.screens[1].tried = b.screens[1].todo.clone();
         assert_eq!((b.way_to_work(0), b.next_screen()), (None, None));
@@ -552,15 +560,31 @@ mod tests {
     #[test]
     fn a_way_that_leads_elsewhere_now_is_not_walked_in_circles() {
         let mut b = book();
-        let (way, again) = (b.way_to_work(0).unwrap(), Step::Esc);
+        let (way, again) = (b.way_to_work(0).unwrap().0, Step::Esc);
         b.screens.push(Screen { window: "other".into(), ..Screen::default() });
         b.led_to(0, &way, Some(2));
         assert_eq!(b.way_to_work(0), None, "it leads to the third screen, where nothing is left");
         b.led_to(0, &way, Some(0));
         assert!(b.screens[0].ways.is_empty(), "it leads nowhere");
         b.led_to(0, std::slice::from_ref(&again), Some(1));
-        assert_eq!(b.way_to_work(0), Some(vec![again]));
-        assert_eq!((b.give_up(), b.left(1)), (2, 0));
+        assert_eq!(b.way_to_work(0), Some((vec![again], 1)));
+    }
+
+    #[test]
+    fn a_screen_that_is_only_passed_by_is_given_up() {
+        let mut b = book();
+        let mut walks = 0;
+        while b.next_screen() == Some(1) && walks < 50 {
+            walks += 1;
+            if b.set_out(1, 3) == 0 {
+                // It ends elsewhere, but came by: that puts the route right and clears the count of misses.
+                b.lose(1);
+                b.screens[1].lost = 0;
+                // The hunt runs in short pieces.
+                b = Book::from_json(&b.to_json()).unwrap();
+            }
+        }
+        assert_eq!((walks, b.left(1), b.screens[1].missed.len()), (5, 0, 2));
     }
 
     #[test]

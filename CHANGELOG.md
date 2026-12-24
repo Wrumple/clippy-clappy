@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.26.10
+
+- **`--hunt` really stops walking in circles.** 0.26.9 fixed one cause and not the main one: passing by a screen on the way to another cleared the count of how often it couldn't be got at, so it was never given up. Each screen now counts how often the hunt set out for it, the count is kept between runs, and only a new try there clears it.
+- **`--hunt` reads a list of buttons in a web page as a list.** Every line of a feed ("2:34 A > B") was a control of its own, and the same view with other lines another screen, so the list of things to try grew without end. Its first three rows are tried now, as with any list.
+
 ## 0.26.9
 
 - **`--hunt` does not walk in circles.** A press remembered as the way to another window was walked for ever once it led to a third one: 20 minutes in which nothing was tried. The way is put right now, and 40 vain looks in a row give up what is left.
