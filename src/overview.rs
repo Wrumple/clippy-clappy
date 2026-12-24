@@ -149,9 +149,13 @@ fn mentions(prompt: &str) -> bool {
 /// Claude's yes or no; `None`: it could not be asked.
 pub type Judge<'a> = &'a mut dyn FnMut(&[(&str, &str)]) -> Option<bool>;
 
-const JUDGE: &str = "Someone talks to Clippy, an assistant that operates their Windows PC. Clippy also passes messages to \
-their \"overview agent\", which knows what their other coding agents are doing. Is the new sentence meant for the overview agent \
-(a question or a word for it, or a follow-up to its last answer), and not something for Clippy to do on the PC? Answer yes or no.";
+const JUDGE: &str = "Someone talks to Clippy, an assistant that operates their Windows PC: it opens apps, clicks, types, moves \
+windows, finds files, plays music. Clippy also passes messages to their \"overview agent\", the manager of their coding agents: it \
+knows what each of them is doing, reads the project's files, answers questions about the project, and starts, stops and instructs \
+agents. Its last answer is below, if they have just talked. Is the new sentence for the overview agent? Yes: a question or a word \
+about its answer, the agents, the project or its plans, or something it could see to itself, also when only the talk so far says \
+what is meant. No: something to do, find or explain on this PC's screen or in its apps, windows, files, sound or settings. Answer yes \
+or no.";
 
 /// What Clippy keeps of the talk with the overview. Off until the host says it has one.
 #[derive(Default)]

@@ -22,6 +22,7 @@ TALK = [
     ("and which one of them takes the longest?", "and which one of them takes the longest?"),
     ("what time is it", None),
     ("tell the overview to hold the merge until I'm back", "hold the merge until I'm back"),
+    ("and which day is the release? It is in notes.md.", "and which day is the release? It is in notes.md."),
     ("ask the overview", None),
     ("is the recorder done?", "is the recorder done?"),
 ]

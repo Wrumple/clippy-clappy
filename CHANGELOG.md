@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.1
+
+- **What you add after an answer reaches the overview more often.** "And which day is the release? It is in notes.md", "open a new one for the tests" and a plain "yes" were taken for work on the PC. Claude is now told what the overview can do. On 40 sentences it gets all 40 right, 36 before.
+
 ## 0.27.0
 
 Clippy as a second way to talk to the overview agent of the program that runs it (Siege Vault 1.958.0).
