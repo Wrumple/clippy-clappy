@@ -83,7 +83,7 @@ pub fn short(text: &str, most: usize) -> String {
 
 /// The class of a window without the parts made up at each start (`HwndWrapper[App;;<guid>]`,
 /// `WindowsForms10.Window.8.app.0.1a2b3c_r3_ad1`).
-fn plain_class(class: &str) -> String {
+pub fn plain_class(class: &str) -> String {
     let base = class.split('[').next().unwrap_or(class);
     plain(base.split(".app.").next().unwrap_or(base))
 }

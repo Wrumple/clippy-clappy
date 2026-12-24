@@ -2,7 +2,7 @@
 //! showed before and after it. Each one says what was to be expected and what was seen.
 
 use super::app::Crash;
-use super::see::{Seen, Thing, differs, plain, short};
+use super::see::{Seen, Thing, differs, plain, plain_class, short};
 use super::step::{Expect, Step};
 use crate::controls::Kind;
 use std::collections::HashSet;
@@ -302,7 +302,7 @@ pub fn moved(step: &Step, before: &Seen, after: &Seen, beside: Beside, restless:
         }
         Step::Twice(t) => {
             for w in after.windows.iter().filter(|w| w.captioned) {
-                let same = |all: &Seen| all.windows.iter().filter(|x| x.captioned && x.title == w.title && plain(&x.class) == plain(&w.class) && x.rect.w() == w.rect.w()).count();
+                let same = |all: &Seen| all.windows.iter().filter(|x| x.captioned && x.title == w.title && plain_class(&x.class) == plain_class(&w.class) && x.rect.w() == w.rect.w()).count();
                 if same(after) >= 2 && same(before) == 0 {
                     out.push(Found {
                         rule: Rule::TwoWindows,
@@ -462,6 +462,10 @@ mod tests {
         assert!(moved(&step, &s, &one, Beside::default(), &HashSet::new()).is_empty());
         let mut two = one.clone();
         two.windows.push(window("Limits", true));
+        assert_eq!(rules(&moved(&step, &s, &two, Beside::default(), &HashSet::new())), [Rule::TwoWindows]);
+        // WPF makes up a class for every window it opens.
+        two.windows[1].class = "HwndWrapper[App.exe;;0b1c7a1e-6c1f-4c52-9d3a-1f0e2d3c4b5a]".into();
+        two.windows[2].class = "HwndWrapper[App.exe;;f7e6d5c4-b3a2-4190-8f7e-6d5c4b3a2910]".into();
         assert_eq!(rules(&moved(&step, &s, &two, Beside::default(), &HashSet::new())), [Rule::TwoWindows]);
     }
 

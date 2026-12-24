@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.5
+
+- **`--hunt` sees a WPF window that opens twice.** WPF makes up a new class name for every window, so two of the same were two different ones to the rule. SteadyLink's dialog had opened twice in front of it and was not written down.
+- **`--hunt` says so when a program shows it nothing to press.** One whose window lists only its frame was reported as "2 of 2 things tried", with no bug found.
+- **`--hunt`: `"web_view": true`** in the spec, for a program that draws with a web view. The walls around a program under test (clipboard, sign-out, display settings) stop the view's page from starting, so the window stayed empty. They are off for it then; without the setting the hunt says what is missing.
+
 ## 0.26.4
 
 - **`--yield-after` ends a fix agent too** when the file stays, and none is started while it is there. The bug is sent again later, and the lost try is not counted.

@@ -159,6 +159,8 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// Its settings, temporary files and saved files go in here.
     pub data: PathBuf,
+    /// It draws with a web view, whose pages have a sandbox that does not start behind walls.
+    pub web_view: bool,
 }
 
 /// How it ended when nobody asked it to.
@@ -218,7 +220,8 @@ impl App {
             }
             Ok((child, job, held))
         };
-        let (child, job, walled) = match make(true)? {
+        let (child, job, walled) = match make(!launch.web_view)? {
+            (child, job, true) if launch.web_view => (child, job, false),
             (child, job, true) => (child, job, true),
             // Windows allows no walls inside the job of whoever started the hunt.
             _ => {
@@ -272,6 +275,11 @@ impl App {
                 })
             })
             .collect()
+    }
+
+    /// It runs a web view.
+    pub fn draws_with_web_view(&self) -> bool {
+        self.pids().into_iter().filter_map(process_name).any(|n| draws_it(&n))
     }
 
     /// Processes it started that are not itself: a browser, a tool. Their names.

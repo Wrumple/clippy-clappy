@@ -58,6 +58,8 @@ pub struct Spec {
     pub seed: Option<PathBuf>,
     /// It may write to the user's real settings folder (it has none of the user's in it).
     pub real_data: bool,
+    /// It draws its window with a web view.
+    pub web_view: bool,
 }
 
 impl Spec {
@@ -76,7 +78,7 @@ impl Spec {
     }
 
     fn from_json(v: &Value, beside: &Path) -> Result<Self, String> {
-        const KNOWN: [&str; 13] = ["name", "about", "repo", "folder", "build", "run", "args", "env", "avoid", "allow", "seed", "real_data", "agent"];
+        const KNOWN: [&str; 14] = ["name", "about", "repo", "folder", "build", "run", "args", "env", "avoid", "allow", "seed", "real_data", "web_view", "agent"];
         let all = v.as_object().ok_or("the file has to hold a JSON object")?;
         if let Some(k) = all.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(format!("unknown setting {k:?} (known: {})", KNOWN.join(", ")));
@@ -103,6 +105,7 @@ impl Spec {
             allow: texts("allow")?,
             seed: place("seed"),
             real_data: v["real_data"].as_bool().unwrap_or(false),
+            web_view: v["web_view"].as_bool().unwrap_or(false),
         };
         if out.name.is_empty() || !out.name.chars().all(|c| c.is_alphanumeric() || "-_ .".contains(c)) || out.name.starts_with('.') {
             return Err("\"name\" has to be a plain name: letters, digits, - and _".into());
@@ -458,11 +461,12 @@ impl Hunt {
             cwd: self.exe.parent().unwrap_or(Path::new(".")).to_path_buf(),
             env: self.spec.env.iter().map(|(k, v)| (k.clone(), put(v))).collect(),
             data: data.clone(),
+            web_view: self.spec.web_view,
         };
         self.book.counts.starts += 1;
         let first = self.book.counts.starts == 1;
         let mut app = App::start(&launch)?;
-        if first && !app.walled {
+        if first && !app.walled && !self.spec.web_view {
             self.say("Note: Windows would not wall it off from the clipboard here; controls about the clipboard are left alone.");
         }
         let end = Instant::now() + Duration::from_secs(40);
@@ -1009,6 +1013,12 @@ impl Hunt {
             }
             After::Missing(why) => return Err(why),
             _ => return Err("it ended by itself right after the start (is another copy of it open?)".into()),
+        }
+        if self.book.screens.is_empty() && self.now.is_bare() {
+            if !self.spec.web_view && self.app.as_ref().is_some_and(App::draws_with_web_view) {
+                return Err("it draws with a web view, which shows nothing behind the walls of a test: say \"web_view\": true in its spec".into());
+            }
+            return Err("its window lists nothing but its frame: it draws its controls itself and does not name them to a screen reader, so there is nothing here to press".into());
         }
         if self.book.counts.starts <= 1 || self.book.screens.is_empty() {
             self.rest(Duration::from_secs(4));

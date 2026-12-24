@@ -37,6 +37,7 @@ It runs on a desktop of its own that is never shown. Your pointer, keyboard and 
 | `allow` | Controls to use although a word in their name says not to, by their whole name or id |
 | `seed` | A folder whose files its own folder starts with |
 | `real_data` | `true` when the program may write to your real settings folder |
+| `web_view` | `true` when the program draws with a web view (WebView2: Wails, Tauri). Its pages do not start behind the walls below |
 
 `--minutes`, `--passes` (times everything is tried, once for each new build), `--prompts` (bugs sent
 at most), `--no-fix`, `--no-judge` (asks Claude nothing), `--pause-while <file>` and `--fresh` set how
@@ -76,6 +77,9 @@ out finds that are meant to be so. What it points at has to show again from a fr
 - Your files. The program gets folders of its own through its environment, file windows are always
   answered with a name in the hunt's folder, and the hunt stops when your real settings folder for a
   program of that name changes.
+
+Windows also keeps the program from reading or changing the clipboard, signing you out and changing display and
+system settings. With `web_view` those walls are off; what names the clipboard is still left alone.
 
 > [!WARNING]
 > It is a program using a program. One that asks Windows directly for your folders, writes to the
