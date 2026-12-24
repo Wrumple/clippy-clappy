@@ -976,7 +976,9 @@ impl Hunt {
             .collect();
         let held = |t: &Thing| !s.vetted.contains(&t.key()) || s.held.contains_key(&t.key());
         let mut all = tries(&self.now, &held);
-        all.extend(pairs(&self.now, &s.stays, &held));
+        if !self.now.page {
+            all.extend(pairs(&self.now, &s.stays, &held));
+        }
         // A button that opened a window is pressed twice next: a short hunt gets to it too.
         all.sort_by_key(|t| !opens.contains(&t.id));
         all
@@ -1521,6 +1523,8 @@ impl Hunt {
 
     fn go(&mut self) -> Result<(), String> {
         let mut failed_starts = 0;
+        // Looks for something to try, one after the other, that found none.
+        let mut vain = 0;
         while !self.over() {
             self.tend()?;
             self.hear_doubts(false)?;
@@ -1543,9 +1547,16 @@ impl Hunt {
                 }
             }
             if let Some(t) = self.next_try()? {
+                vain = 0;
                 self.attempt(&t)?;
                 self.save();
                 continue;
+            }
+            vain = if self.book.next_screen().is_some() { vain + 1 } else { 0 };
+            if vain > 40 {
+                vain = 0;
+                let left = self.book.give_up();
+                self.say(&format!("Round and round for nothing: {left} things given up."));
             }
             if self.app.is_none() || self.book.next_screen().is_some() {
                 continue;
@@ -1666,10 +1677,8 @@ impl Hunt {
             if self.app.is_some() {
                 self.arrive();
             }
-            if self.at == Some(at) {
-                // It leads nowhere any more.
-                self.book.screens[at].ways.retain(|(s, _)| *s != way);
-            }
+            // It may lead elsewhere than it did, or nowhere.
+            self.book.led_to(at, &way, self.at);
             return Ok(None);
         }
         let Some(goal) = self.book.next_screen() else { return Ok(None) };

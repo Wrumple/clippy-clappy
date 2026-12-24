@@ -225,6 +225,28 @@ impl Book {
         }
     }
 
+    /// Steps from one screen that were to lead to another led to `to` (or out of the program).
+    pub fn led_to(&mut self, from: usize, steps: &[Step], to: Option<usize>) {
+        let ways = &mut self.screens[from].ways;
+        ways.retain(|(s, _)| s != steps);
+        if let Some(to) = to.filter(|t| *t != from)
+            && !ways.iter().any(|(_, t)| *t == to)
+        {
+            ways.push((steps.to_vec(), to));
+        }
+    }
+
+    /// Everything that is left is given up: the hunt goes round without trying any of it.
+    pub fn give_up(&mut self) -> usize {
+        let mut all = 0;
+        for i in 0..self.screens.len() {
+            let rest: Vec<String> = self.screens[i].todo.iter().filter(|id| !self.done(i, id)).cloned().collect();
+            all += rest.len();
+            self.screens[i].missed.extend(rest);
+        }
+        all
+    }
+
     /// Nothing that is listed here is to be had now. After the third time what is left is given
     /// up: it was there in another state (a control that is greyed out since, a list that was
     /// longer), or in the build before.
@@ -525,6 +547,20 @@ mod tests {
             b.stand_idle(1);
         }
         assert_eq!((b.next_screen(), b.left(1), b.screens[1].missed.len()), (None, 0, 2));
+    }
+
+    #[test]
+    fn a_way_that_leads_elsewhere_now_is_not_walked_in_circles() {
+        let mut b = book();
+        let (way, again) = (b.way_to_work(0).unwrap(), Step::Esc);
+        b.screens.push(Screen { window: "other".into(), ..Screen::default() });
+        b.led_to(0, &way, Some(2));
+        assert_eq!(b.way_to_work(0), None, "it leads to the third screen, where nothing is left");
+        b.led_to(0, &way, Some(0));
+        assert!(b.screens[0].ways.is_empty(), "it leads nowhere");
+        b.led_to(0, std::slice::from_ref(&again), Some(1));
+        assert_eq!(b.way_to_work(0), Some(vec![again]));
+        assert_eq!((b.give_up(), b.left(1)), (2, 0));
     }
 
     #[test]

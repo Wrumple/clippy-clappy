@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.9
+
+- **`--hunt` does not walk in circles.** A press remembered as the way to another window was walked for ever once it led to a third one: 20 minutes in which nothing was tried. The way is put right now, and 40 vain looks in a row give up what is left.
+- **`--hunt` gets through a web page.** Two controls one after the other and a second press on every button are left out there, and a text goes with the button on its own line. One page had over a thousand things to try, and most of what they found was meant to be so.
+- **`--hunt` does not call a web page's button dead.** A page shows most of what a button did by a colour, which isn't read.
+
 ## 0.26.8
 
 - **`--hunt` does not push a good fix into a bad one.** Where words on a window misled, a fix counted only when the words were gone. A number that got its unit ("+67" to "+67 pts") was turned down for that, and the next try changed what the number means. Claude now reads the window after the fix and says whether it was put right.

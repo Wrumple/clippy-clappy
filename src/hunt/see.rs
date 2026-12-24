@@ -128,6 +128,12 @@ fn is_folder_view(class: &str) -> bool {
 /// The id Chromium gives the page in a window.
 const PAGE: &str = "RootWebArea";
 
+/// A button that is worth two presses in a page, where nothing opens a second window: one that
+/// makes a thing makes two.
+fn makes_something(name: &str) -> bool {
+    split_words(name).iter().any(|w| ["add", "new", "create", "save", "import", "export", "apply", "duplicate", "ok", "start", "run", "pin"].contains(&w.as_str()))
+}
+
 /// Longest list of rows that is tried: the rest of a list is more of the same.
 const ROWS: usize = 3;
 
@@ -436,7 +442,7 @@ pub fn tries(seen: &Seen, held: &dyn Fn(&Thing) -> bool) -> Vec<Try> {
         match t.kind {
             Kind::Button | Kind::Link | Kind::MenuItem => {
                 add(&mut out, format!("press|{key}"), vec![Step::Press(to.clone())]);
-                if !seen.is_message() && t.kind != Kind::MenuItem {
+                if !seen.is_message() && t.kind != Kind::MenuItem && (!seen.page || makes_something(&t.name)) {
                     add(&mut later, format!("twice|{key}"), vec![Step::Twice(to)]);
                 }
             }
@@ -458,10 +464,11 @@ pub fn tries(seen: &Seen, held: &dyn Fn(&Thing) -> bool) -> Vec<Try> {
                 // What takes it: the nearest buttons after the box, and the window's last one.
                 let mut near = buttons.clone();
                 near.sort_by_key(|(_, b)| (b.rect.t < t.rect.t - 8, (b.rect.t - t.rect.t).abs() + (b.rect.l - t.rect.r).abs()));
+                // In a page that is the button of its own line; the last one is some link at its end.
+                near.retain(|(_, b)| !seen.page || (b.rect.t - t.rect.t).abs() < 60);
                 let mut take: Vec<usize> = near.iter().take(1).map(|b| b.0).collect();
-                if let Some((last, _)) = buttons.iter().max_by_key(|(_, b)| (b.rect.t, b.rect.l)).filter(|(l, _)| !take.contains(l)) {
-                    take.push(*last);
-                }
+                let last = buttons.iter().max_by_key(|(_, b)| (b.rect.t, b.rect.l)).filter(|(l, _)| !seen.page && !take.contains(l));
+                take.extend(last.map(|(l, _)| *l));
                 for (what, text) in texts() {
                     let typed = Step::Type(to.clone(), text);
                     add(&mut out, format!("type {what}|{key}"), vec![typed.clone()]);
@@ -603,6 +610,19 @@ pub mod tests {
         let mut s = screen("Save As", vec![thing(Kind::Button, "Save", (0, 0)), thing(Kind::Text, "File name:", (0, 40))]);
         s.files = true;
         assert_eq!(tries(&s, &|_| false).iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["files|save", "files|cancel"]);
+    }
+
+    #[test]
+    fn a_page_is_worked_through_without_what_only_windows_have() {
+        let mut s = screen("App", vec![thing(Kind::Text, "Filter", (10, 10)), thing(Kind::Button, "Clear all", (100, 10)), thing(Kind::Button, "Add team", (10, 200)), thing(Kind::Button, "Border", (10, 400))]);
+        let ids = |s: &Seen| tries(s, &|_| false).into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let twice = |all: &[String]| all.iter().filter(|i| i.starts_with("twice|")).count();
+        let window = ids(&s);
+        s.page = true;
+        let page = ids(&s);
+        assert_eq!((twice(&window), twice(&page)), (3, 1), "{page:?}");
+        assert!(window.iter().any(|i| i.ends_with(">button||border")) && !page.iter().any(|i| i.ends_with(">button||border")));
+        assert!(page.iter().any(|i| i.ends_with(">button||clear all")) && page.contains(&"press|button||border".to_string()));
     }
 
     #[test]

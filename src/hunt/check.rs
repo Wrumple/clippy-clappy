@@ -290,7 +290,8 @@ pub fn moved(step: &Step, before: &Seen, after: &Seen, beside: Beside, restless:
                 });
             }
             let acts = matches!(t.kind, Kind::Button | Kind::Link | Kind::MenuItem);
-            if acts && changed.is_empty() && !beside.picture && !beside.files && !beside.started {
+            // A page shows most of what a button did by a colour, which is not read here.
+            if acts && !before.page && changed.is_empty() && !beside.picture && !beside.files && !beside.started {
                 out.push(Found {
                     rule: Rule::Dead,
                     about: format!("{}|{}", before.window_key(), was.as_ref().map(Thing::key).unwrap_or_else(|| plain(&t.called()))),
