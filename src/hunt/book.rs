@@ -275,6 +275,13 @@ impl Book {
         self.bugs.iter().position(|b| b.key() == f.key())
     }
 
+    /// A rule that found this many things in a window which did not come again is wrong about
+    /// that window.
+    pub fn cries_wolf(&self, f: &Found) -> bool {
+        let window = |about: &str| about.split('|').take(2).collect::<Vec<_>>().join("|");
+        self.bugs.iter().filter(|b| b.state == State::Once && b.rule == f.rule && window(&b.about) == window(&f.about)).count() >= 4
+    }
+
     /// The next bug for an agent: proven, the worst first.
     pub fn next_bug(&self) -> Option<usize> {
         (0..self.bugs.len()).filter(|&i| self.bugs[i].state == State::Proven).min_by_key(|&i| (self.bugs[i].rule, self.bugs[i].n))
@@ -563,6 +570,13 @@ mod tests {
             b.bugs.push(bug);
         }
         assert_eq!(b.next_bug(), Some(1));
+        let find = |about: &str| Found { rule: Rule::OutOfReach, about: about.into(), title: String::new(), expected: String::new(), seen: String::new() };
+        for n in 0..4 {
+            assert!(!b.cries_wolf(&find("app|win|button||z")), "{n}");
+            b.bugs.push(Bug::new(9, Rule::OutOfReach, format!("app|win|button||{n}")));
+        }
+        assert!(b.cries_wolf(&find("app|win|button||z")) && !b.cries_wolf(&find("other|win|button||z")));
+        b.bugs.truncate(3);
         let again = Found { rule: Rule::Dead, about: "x3".into(), title: "other words".into(), expected: String::new(), seen: String::new() };
         assert_eq!(b.known(&again), Some(2));
     }

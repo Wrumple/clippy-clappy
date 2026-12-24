@@ -1027,6 +1027,9 @@ impl Hunt {
         let mut found = check::standing(&self.now, &[]);
         found.extend(check::standing_live(&self.now));
         for f in found {
+            if self.over() {
+                break;
+            }
             self.weigh(f, Vec::new())?;
         }
         Ok(true)
@@ -1087,6 +1090,10 @@ impl Hunt {
         let after = self.now.clone();
         let fresh = found.iter().filter(|f| self.book.known(f).is_none()).count() == 0;
         for f in found {
+            // It stays open: the next hunt does it again.
+            if self.over() {
+                return Ok(());
+            }
             if self.book.known(&f).is_none() {
                 self.weigh_by(f, vec![steps.clone(), trail.clone()])?;
             } else if let Some(i) = self.book.known(&f) {
@@ -1153,6 +1160,9 @@ impl Hunt {
     /// Shows a find a second time from a fresh start, by the shortest of `ways` that does, and
     /// writes it down. The program is started anew after this.
     fn weigh_by(&mut self, f: Found, ways: Vec<Vec<Step>>) -> Result<(), String> {
+        if self.book.cries_wolf(&f) {
+            return Ok(());
+        }
         self.say(&format!("Found: {}", f.title));
         let mut proof = None;
         for way in ways.iter().filter(|w| w.len() <= 40) {

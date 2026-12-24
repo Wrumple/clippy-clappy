@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.6
+
+- **`--hunt` keeps to its time** while it shows finds again, too: a window with many of them held it for minutes past its end.
+- **`--hunt` stops believing a rule that keeps being wrong.** When four finds of one rule in one window did not come again, the rule is left out for that window.
+- **`--hunt` does not call a web page's controls out of reach.** A page does not tell a screen reader which part of it scrolls, so every row further down a list was "out of reach". The page itself is no longer taken for a text field either.
+
 ## 0.26.5
 
 - **`--hunt` sees a WPF window that opens twice.** WPF makes up a new class name for every window, so two of the same were two different ones to the rule. SteadyLink's dialog had opened twice in front of it and was not written down.

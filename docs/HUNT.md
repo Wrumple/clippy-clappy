@@ -59,7 +59,7 @@ the bug is sent again later.
 | Opens twice | A double click opens two of the same window |
 | Input lost, setting forgotten | A box that keeps its old state; a setting back after a restart while others are kept |
 | Dead control | A press after which no text, control, window, picture or file is different |
-| Out of reach, controls overlap | Places of the controls, at the window's smallest size too |
+| Out of reach, controls overlap | Places of the controls, at the window's smallest size too. Out of reach is not judged in a web page |
 | Esc does nothing, nameless control | A dialog Esc does not close; a control a screen reader can't name |
 | Does not do what it says | A check Claude wrote from the program's own words, or words on a window Claude says are wrong |
 

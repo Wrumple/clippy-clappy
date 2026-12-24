@@ -99,6 +99,8 @@ pub struct Seen {
     /// A Windows "Save as" or "Open" window: what it lists is the user's own folder, so nothing
     /// of it but the file name and its buttons is kept.
     pub files: bool,
+    /// What it shows is a web page. A page does not say which part of it scrolls.
+    pub page: bool,
     live: Vec<Control>,
 }
 
@@ -122,6 +124,9 @@ fn lists_folders(hwnd: isize) -> bool {
 fn is_folder_view(class: &str) -> bool {
     ["SHELLDLL_DefView", "DUIViewWndClassName", "SHBrowseForFolder ShellNameSpace Control"].contains(&class)
 }
+
+/// The id Chromium gives the page in a window.
+const PAGE: &str = "RootWebArea";
 
 /// Longest list of rows that is tried: the rest of a list is more of the same.
 const ROWS: usize = 3;
@@ -150,6 +155,9 @@ impl Seen {
                 _ => false,
             });
         }
+        // The page itself is no field to type in.
+        out.page = out.live.iter().any(|c| c.id == PAGE);
+        out.live.retain(|c| c.id != PAGE);
         out.things = out.live.iter().map(Thing::of).collect();
         // A control says "File" and holds the text "File": one of them is enough.
         out.labels.retain(|l| !out.things.iter().any(|t| t.name == l.text && t.rect.contains((l.rect.l + l.rect.r) / 2, (l.rect.t + l.rect.b) / 2)));

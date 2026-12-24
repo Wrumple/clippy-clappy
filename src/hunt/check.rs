@@ -225,7 +225,7 @@ pub fn standing_live(seen: &Seen) -> Vec<Found> {
             nameless.push(format!("{} at {},{}", t.called(), t.rect.l - front.rect.l, t.rect.t - front.rect.t));
         }
         let (x, y) = ((t.rect.l + t.rect.r) / 2, (t.rect.t + t.rect.b) / 2);
-        if !t.name.is_empty() && !front.rect.contains(x, y) && !c.is_fitting() && !c.can_be_scrolled_to() {
+        if !seen.page && !t.name.is_empty() && !front.rect.contains(x, y) && !c.is_fitting() && !c.can_be_scrolled_to() {
             out.push(Found {
                 rule: Rule::OutOfReach,
                 about: format!("{screen}|{}", t.key()),
