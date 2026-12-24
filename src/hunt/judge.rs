@@ -158,6 +158,17 @@ impl Judge {
         said.and_then(|v| v.as_array().map(|a| a.iter().filter_map(|v| check_from(v, known)).take(8).collect())).unwrap_or_default()
     }
 
+    /// Whether words that were wrong are right now, though some of them are still there: "+67" that
+    /// became "+67 pts". `None`: no answer.
+    pub fn is_put_right(&mut self, report: &str, window: &str) -> Option<(bool, String)> {
+        let v = self.ask(&format!(
+            "This was reported about it:\n<report>\n{report}\n</report>\n\nA programmer changed it. The window after the same steps now:\n<window>\n{window}</window>\n\n\
+             Is what was reported put right? Words quoted in the report may still be part of better ones. Not put right: it says the same as before, or it now says something wrong or less.\n\
+             Answer: {{\"right\": true, \"why\": \"one sentence\"}}"
+        ))?;
+        Some((v["right"].as_bool()?, v["why"].as_str().unwrap_or_default().to_string()))
+    }
+
     /// Whether a find is a bug its author would fix. `None`: no answer; the find stands as it is.
     pub fn is_a_bug(&mut self, report: &str) -> Option<(bool, String)> {
         let v = self.ask(&format!(

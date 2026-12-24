@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.26.8
+
+- **`--hunt` does not push a good fix into a bad one.** Where words on a window misled, a fix counted only when the words were gone. A number that got its unit ("+67" to "+67 pts") was turned down for that, and the next try changed what the number means. Claude now reads the window after the fix and says whether it was put right.
+- **`--hunt` turns down a fix that changes what the program's own tests expect,** and tells the agent that such a find may be meant to be so.
+
 ## 0.26.7
 
 - **`--hunt` gives up what is no longer there.** Arriving at a screen again wiped its count of vain visits, so a hunt went back and forth to a screen of the build before the fix and tried nothing: 69 of 85 things for 20 minutes.

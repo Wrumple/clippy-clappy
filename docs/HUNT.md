@@ -90,6 +90,11 @@ system settings. With `web_view` those walls are off; what names the clipboard i
 The agent gets a git worktree and the branch `clippy-hunt/<name>`. It can read and edit files there and
 run nothing. Your checkout is not written to; merging is yours.
 
+A fix is turned down when it does not build, when the steps still show the bug, when it brings back one that
+was fixed, when a window can't be reached any more, and when it changes what an existing test expects. Your
+tests are not run unless `build` runs them. Read the branch before you merge it: the hunt sees what a window
+shows, not what it means.
+
 A bug's steps are cut to the ones that matter before it is written up. Other bugs an agent names while it
 reads the code are listed in the report, and Claude writes checks for them like for the program's own promises.
 

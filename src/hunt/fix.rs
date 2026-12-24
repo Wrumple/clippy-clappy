@@ -59,6 +59,11 @@ impl Tree {
         git(&self.root, &["rev-parse", "HEAD"])
     }
 
+    /// Tests of the program that say something else after an agent's changes.
+    pub fn tests_changed(&self) -> Vec<String> {
+        changed_tests(&self.diff())
+    }
+
     pub fn diff(&self) -> String {
         git(&self.root, &["diff", "HEAD"]).unwrap_or_default()
     }
@@ -144,12 +149,34 @@ pub fn prompt(name: &str, about: &str, bug: &Bug, tree: &str, last_try: Option<&
          - Change nothing else: no refactoring, no new features, and no removing, renaming or greying out of the control to make the bug go away.\n\
          - Follow the rules in AGENTS.md, CLAUDE.md or CONTRIBUTING.md if there are any here or above, such as a version bump, a changelog line, or a test beside the others.\n\
          - You can read and edit files here and nothing more. The tester builds it and does the steps again: that decides whether it is fixed.\n\
+         - Leave what existing tests expect as it is. Where they, a comment or a help text say that it is meant to be so, it is not a bug.\n\
+         - Where only words mislead, change the words and not what is counted or done.\n\
          - If this is not a bug, change nothing and begin your answer with NOT A BUG and the reason.\n\
          - Answer with one or two sentences: the cause, and what you changed.\n\
          - If you saw another bug on the way, leave it, and end with one line for each: ALSO: what a user does, and what goes wrong.\n",
     );
     if let Some(why) = last_try {
         out.push_str(&format!("\n## An earlier fix did not hold\nIts changes are still in the files. What the tester saw with them:\n{why}\n"));
+    }
+    out
+}
+
+/// Files of tests in a diff that lost or changed a line. New tests only add some.
+fn changed_tests(diff: &str) -> Vec<String> {
+    let (mut out, mut file) = (Vec::new(), None);
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("--- a/") {
+            let low = path.to_lowercase();
+            let name = low.rsplit('/').next().unwrap_or(&low);
+            let is = low.split('/').any(|p| p == "tests" || p == "test" || p == "__tests__") || ["_test.", ".test.", ".spec.", "tests."].iter().any(|s| name.contains(s)) || name.starts_with("test_");
+            file = is.then(|| path.trim().to_string());
+        } else if line.starts_with("--- ") {
+            file = None;
+        } else if line.starts_with('-')
+            && let Some(f) = file.take()
+        {
+            out.push(f);
+        }
     }
     out
 }
@@ -238,6 +265,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("app/a.txt")).unwrap(), "somebody's own work");
         assert!(Tree::open(&repo, "app", "x", &base.join("work")).is_ok(), "a second hunt goes on in the same tree");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_fix_that_rewrites_a_test_is_noticed_and_one_that_adds_a_test_is_not() {
+        let diff = "diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1 +1 @@\n-old\n+new\n--- a/src/a_test.go\n+++ b/src/a_test.go\n@@ -1 +1 @@\n-want 67\n+want 2\n-x\n--- a/web/b.test.ts\n+++ b/web/b.test.ts\n@@ -1 +1,2 @@\n ok\n+more\n--- /dev/null\n+++ b/tests/new.rs\n@@ -0,0 +1 @@\n+new\n";
+        assert_eq!(changed_tests(diff), ["src/a_test.go"]);
+        assert!(changed_tests("--- a/src/latest.rs\n+++ b/src/latest.rs\n-x\n").is_empty());
     }
 
     #[test]

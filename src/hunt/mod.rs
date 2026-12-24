@@ -1401,7 +1401,11 @@ impl Hunt {
         }
         let changed = tree.changed()?;
         let _ = std::fs::write(self.bug_folder(i).join(format!("change-{sent}.diff")), tree.diff());
-        if changed.is_empty() && said.trim_start().to_uppercase().starts_with("NOT A BUG") {
+        if said.trim_start().to_uppercase().starts_with("NOT A BUG") {
+            // What an earlier try of it changed goes too.
+            if !changed.is_empty() {
+                tree.undo()?;
+            }
             self.set(i, State::Disputed, &format!("The agent: {said}"));
             self.save();
             return Ok(());
@@ -1449,12 +1453,20 @@ impl Hunt {
             Ok(exe) => exe,
             Err(e) => return Ok(Err(format!("It does not build:\n{e}"))),
         };
+        let tests = tree.tests_changed();
+        if !tests.is_empty() {
+            return Ok(Err(format!(
+                "It changes what the program's own tests expect ({}). Put them back as they were. If they say that it is meant to be so, change nothing and answer NOT A BUG; else fix it so that they still hold.",
+                tests.join(", ")
+            )));
+        }
         let old = std::mem::replace(&mut self.exe, exe.clone());
         let bug = self.book.bugs[i].clone();
         let mut bad = None;
         for _ in 0..2 {
             match self.replay(&bug.steps, &bug.key())? {
                 Replay::Gone => {}
+                Replay::Shown(p) if self.put_right(&bug, &p.tree) => {}
                 Replay::Shown(p) => bad = Some(format!("The steps still show it. {}\nThe window then:\n{}", p.found.seen, short_tree(&p.tree))),
                 Replay::CantDo(why) => bad = Some(format!("The steps can't be done any more, so it can't be told whether it is fixed: {why}")),
             }
@@ -1472,11 +1484,20 @@ impl Hunt {
         })
     }
 
+    /// Words that misled may stay as a part of better ones: Claude reads the window again.
+    fn put_right(&mut self, bug: &Bug, tree: &str) -> bool {
+        let words = matches!(bug.steps.last(), Some(Step::Expect(Expect::NoText(_))));
+        let Some(judge) = self.judge.as_mut().filter(|_| words) else { return false };
+        judge.is_put_right(&bug.report(), tree).is_some_and(|(right, _)| right)
+    }
+
     /// The bugs fixed before stay fixed, and the screens there were can still be reached.
     fn still_works(&mut self, but: usize) -> Result<Option<String>, String> {
         let fixed: Vec<Bug> = self.book.bugs.iter().enumerate().filter(|(i, b)| *i != but && b.state == State::Fixed && !b.commit.is_empty()).map(|(_, b)| b.clone()).collect();
         for b in fixed.iter().rev().take(5) {
-            if let Replay::Shown(_) = self.replay(&b.steps, &b.key())? {
+            if let Replay::Shown(p) = self.replay(&b.steps, &b.key())?
+                && !self.put_right(b, &p.tree)
+            {
                 return Ok(Some(format!("It brings back a bug that was fixed: {} ({})", b.title, b.seen)));
             }
         }
