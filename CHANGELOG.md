@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.2
+
+- **The first thing you add after an overview answer goes out sooner.** Claude, who says whether it is for the overview, is started while the overview answers, not only once you have typed. That start took 2 to 4 of the 5 s.
+
 ## 0.27.1
 
 - **What you add after an answer reaches the overview more often.** "And which day is the release? It is in notes.md", "open a new one for the tests" and a plain "yes" were taken for work on the PC. Claude is now told what the overview can do. On 40 sentences it gets all 40 right, 36 before.

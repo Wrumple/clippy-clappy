@@ -172,9 +172,18 @@ impl ClaudeCliSession {
 
     /// Start the planner beside the caller: it is up by the time the window has been read.
     pub fn warm(&self) {
+        self.warm_for(Role::Plan);
+    }
+
+    /// Start the one that answers yes or no: it is up when the next sentence comes.
+    pub fn warm_check(&self) {
+        self.warm_for(Role::Check);
+    }
+
+    fn warm_for(&self, role: Role) {
         let mut all = self.running.borrow_mut();
-        if !all.iter().any(|r| r.role == Role::Plan)
-            && let Ok(r) = Running::start(Role::Plan, &self.model)
+        if !all.iter().any(|r| r.role == role)
+            && let Ok(r) = Running::start(role, &self.model)
         {
             all.push(r);
         }

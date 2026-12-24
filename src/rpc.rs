@@ -185,6 +185,9 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     macro_rules! overview {
         ($run_cfg:expr, $say:expr, $text:expr, $spoken:expr) => {{
             let spk = $run_cfg.speak_replies.then_some(&spk);
+            if link.on {
+                claude.warm_check(); // (whether the next sentence goes on with it is Claude's to say)
+            }
             talk(&mut link, $say, $text, $spoken, &tk, &ov, spk, &steer_rx, &heard_rx);
             task_over(&open, &steer_rx);
         }};
