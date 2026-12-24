@@ -6,7 +6,9 @@ use crate::capture::ScreenStream;
 use crate::config::{BackendKind, RunConfig};
 use crate::engine::{self, TaskEvent};
 use crate::overlay::{ClappyOverlay, StatusMode};
-use crate::providers::{self, VisionModelSession, lazy::LazySession};
+use crate::overview::{self, Say};
+use crate::providers::claude_cli::{self, ClaudeCliSession};
+use crate::providers::{self, PlanSlot, VisionModelSession, lazy::LazySession};
 use crate::takeover::{TakeoverEvent, TakeoverWatch};
 use crate::ears::{Attention, Said, VoiceEvent, VoiceListener};
 use crate::voice::Speaker;
@@ -15,7 +17,7 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn emit(v: Value) {
     let mut out = io::stdout().lock();
@@ -77,6 +79,10 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
 
     let (msg_tx, msg_rx) = mpsc::channel::<RpcMsg>();
     let (steer_tx, steer_rx) = mpsc::channel::<String>();
+    let (heard_tx, heard_rx) = mpsc::channel::<Value>();
+    let mut link = overview::Link::default();
+    // It answers one question here, "is this for the overview?", and runs only once that came up.
+    let claude = ClaudeCliSession::new(cfg.escalate_model.as_deref());
 
     // Optional initial voice listener
     let mut voice_listener: Option<VoiceListener> = None;
@@ -124,6 +130,11 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                     emit(json!({"ev": "error", "text": "not a JSON line"}));
                     continue;
                 };
+                // The overview's answer goes to who waits for it: the main loop is inside that wait.
+                if v["cmd"] == "overview_text" {
+                    let _ = heard_tx.send(v);
+                    continue;
+                }
                 if starts_task(&v) {
                     open_in.fetch_add(1, Ordering::AcqRel);
                 }
@@ -157,6 +168,8 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         "voice": voice_listener.is_some(),
         "speak": cfg.speak_replies,
         "record_rl": cfg.record_rl,
+        // it can speak to the host's overview agent once told that there is one, and has Claude for it
+        "overview": claude_cli::program().is_some(),
     }));
 
     macro_rules! prompt {
@@ -166,9 +179,25 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                 stream.watch(&m);
             }
             run_rpc_prompt(run_cfg, &mut session, &mut stream, &watcher, &tk, &ov, &spk, $text, &steer_rx);
-            // The last one done: a note that came too late for it is not the next one's.
-            if open.fetch_sub(1, Ordering::AcqRel) == 1 {
-                while steer_rx.try_recv().is_ok() {}
+            task_over(&open, &steer_rx);
+        }};
+    }
+    macro_rules! overview {
+        ($run_cfg:expr, $say:expr, $text:expr, $spoken:expr) => {{
+            let spk = $run_cfg.speak_replies.then_some(&spk);
+            talk(&mut link, $say, $text, $spoken, &tk, &ov, spk, &steer_rx, &heard_rx);
+            task_over(&open, &steer_rx);
+        }};
+    }
+    // Words for the overview go to the host; anything else is a command.
+    macro_rules! said {
+        ($run_cfg:expr, $text:expr, $spoken:expr) => {{
+            let run_cfg: &RunConfig = $run_cfg;
+            let text: &str = $text;
+            let mut judge = |m: &[(&str, &str)]| claude.plan_in(m, "", PlanSlot::Check)?.ok().map(|a| a == "yes");
+            match link.takes(text, Instant::now(), &mut judge) {
+                Some(say) => overview!(run_cfg, say, text, $spoken),
+                None => prompt!(run_cfg, text),
             }
         }};
     }
@@ -206,7 +235,7 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                         tk.resume();
                     }
                     open.fetch_add(1, Ordering::AcqRel);
-                    prompt!(&cfg, &text);
+                    said!(&cfg, &text, true);
                 }
                 VoiceEvent::Error(e) => {
                     voice_listener = None;
@@ -319,8 +348,16 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                         }
                         let mut one_cfg = cfg.clone();
                         one_cfg.pick = pick_of(&v["rect"]);
-                        prompt!(&one_cfg, &text);
+                        let spoken = v["spoken"].as_bool().unwrap_or(false);
+                        if v["to"] == "overview" {
+                            // written under the overview's own answer: for it, whatever it says
+                            let say = Say { project: v["project"].as_str().unwrap_or("").into(), words: text.clone() };
+                            overview!(one_cfg, say, &text, spoken);
+                        } else {
+                            said!(&one_cfg, &text, spoken);
+                        }
                     }
+                    "overview" => link.on = v["on"].as_bool().unwrap_or(false),
                     other => emit(json!({"ev": "error", "text": format!("unknown cmd {other:?}")})),
                 }
             }
@@ -356,6 +393,114 @@ fn live_note(v: &Value) -> Option<LiveNote> {
             (!text.is_empty()).then(|| LiveNote::Steer(text.to_string()))
         }
         _ => None,
+    }
+}
+
+/// A task is done. After the last one a note that came too late for it is not the next one's.
+fn task_over(open: &AtomicUsize, steer_rx: &mpsc::Receiver<String>) {
+    if open.fetch_sub(1, Ordering::AcqRel) == 1 {
+        while steer_rx.try_recv().is_ok() {}
+    }
+}
+
+/// The host says at once that it has the words; then the overview may take its time.
+const TAKEN: Duration = Duration::from_secs(12);
+/// Past this the answer is in the overview's own chat alone.
+const LONGEST: Duration = Duration::from_secs(900);
+
+/// `say` to the host's overview agent, and its answer as it writes it. "stop" ends the waiting, not
+/// the overview. Nothing is done on the PC meanwhile: the mouse and the keys are the user's, and no
+/// key of theirs ends it.
+#[allow(clippy::too_many_arguments)]
+fn talk(
+    link: &mut overview::Link,
+    say: Say,
+    prompt: &str,
+    spoken: bool,
+    tk: &crate::takeover::TakeoverHandle,
+    ov: &crate::overlay::OverlayHandle,
+    spk: Option<&crate::voice::SpeakerHandle>,
+    steer_rx: &mpsc::Receiver<String>,
+    heard_rx: &mpsc::Receiver<Value>,
+) {
+    emit(json!({"ev": "turn_start", "prompt": prompt}));
+    let t0 = Instant::now();
+    let reply = |text: &str| {
+        ov.set_caption(text);
+        emit(json!({"ev": "reply", "text": text, "ms": t0.elapsed().as_millis() as u64, "tier": "overview"}));
+        if let Some(s) = spk {
+            s.speak(text);
+        }
+        emit(json!({"ev": "done"}));
+    };
+    let fail = |why: &str| {
+        ov.set_caption(why);
+        emit(json!({"ev": "error", "text": why}));
+    };
+    if claude_cli::program().is_none() {
+        return fail(overview::NEEDS_CLAUDE);
+    }
+    if !link.on {
+        return fail(overview::NO_LINK);
+    }
+    if say.words.trim().is_empty() {
+        link.asks_what(&say.project, Instant::now());
+        return reply(overview::WHAT);
+    }
+    crate::history::note("(to the overview)", "overview", "");
+    while heard_rx.try_recv().is_ok() {} // (of a talk that was stopped)
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let id = format!("clippy-{at:x}");
+    ov.set_status(StatusMode::Acting, "Overview");
+    emit(json!({"ev": "overview_say", "id": id, "project": say.project, "text": say.words, "spoken": spoken}));
+    let mut stop = || tk.wants_quit() || steer_rx.try_iter().any(|n| n == "stop");
+    let came = wait_for(&id, t0, &mut stop, heard_rx, &mut |new| emit(json!({"ev": "token", "text": new})));
+    ov.set_status(StatusMode::Listening, "Ready");
+    match came {
+        Came::Answer { project, text } => {
+            link.answered(&project, &text, Instant::now());
+            reply(&text);
+        }
+        Came::Failed(why) => fail(&why),
+        Came::Stopped => emit(json!({"ev": "done"})),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Came {
+    Answer { project: String, text: String },
+    Failed(String),
+    Stopped,
+}
+
+/// The host's `overview_text` lines about `id`, until one is `done` or an `error`. `text` in a line is
+/// all of the answer so far; `show` gets what is new of it.
+fn wait_for(id: &str, t0: Instant, stop: &mut dyn FnMut() -> bool, heard: &mpsc::Receiver<Value>, show: &mut dyn FnMut(&str)) -> Came {
+    let (mut taken, mut shown) = (false, String::new());
+    loop {
+        if stop() {
+            return Came::Stopped;
+        }
+        if t0.elapsed() > if taken { LONGEST } else { TAKEN } {
+            return Came::Failed(if taken { overview::STILL } else { overview::NO_ANSWER }.into());
+        }
+        let line = match heard.recv_timeout(Duration::from_millis(60)) {
+            Ok(v) if v["id"] == id => v,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Came::Stopped,
+        };
+        taken = true;
+        if let Some(why) = line["error"].as_str().filter(|w| !w.is_empty()) {
+            return Came::Failed(why.into());
+        }
+        let text = line["text"].as_str().unwrap_or("");
+        if line["done"] == true {
+            return Came::Answer { project: line["project"].as_str().unwrap_or("").into(), text: text.into() };
+        }
+        if let Some(new) = overview::grown(&shown, text).filter(|n| !n.is_empty()) {
+            show(new);
+            shown = text.into();
+        }
     }
 }
 
@@ -425,6 +570,46 @@ mod tests {
         for bad in [json!(null), json!([1, 2, 3]), json!([10, 20, 10, 60]), json!("x")] {
             assert_eq!(pick_of(&bad), None, "{bad}");
         }
+    }
+
+    /// `lines` from the host, waited for as `c1`: what came, and what was shown on the way.
+    fn waited(lines: &[Value], stop: bool) -> (Came, Vec<String>) {
+        let (tx, rx) = mpsc::channel();
+        for l in lines {
+            tx.send(l.clone()).unwrap();
+        }
+        drop(tx);
+        let mut shown = Vec::new();
+        let came = wait_for("c1", Instant::now(), &mut || stop, &rx, &mut |t| shown.push(t.into()));
+        (came, shown)
+    }
+
+    #[test]
+    fn an_overviews_answer_is_shown_as_it_grows_and_kept_whole() {
+        let whole = "Two are at work.\nOne asks you something.";
+        let (came, shown) = waited(
+            &[
+                json!({"id": "old", "text": "of a talk before", "done": true}),
+                json!({"id": "c1", "text": "", "project": "content"}),
+                json!({"id": "c1", "text": "Two are"}),
+                json!({"id": "c1", "text": "Two are at work."}),
+                json!({"id": "c1", "text": whole, "project": "content", "done": true}),
+            ],
+            false,
+        );
+        assert_eq!(came, Came::Answer { project: "content".into(), text: whole.into() });
+        assert_eq!(shown, ["Two are", " at work."]);
+    }
+
+    #[test]
+    fn a_talk_that_fails_says_why_and_a_stop_ends_the_wait() {
+        let locked = json!({"id": "c1", "error": "This PC is locked out."});
+        assert_eq!(waited(&[locked], false).0, Came::Failed("This PC is locked out.".into()));
+        assert_eq!(waited(&[], true).0, Came::Stopped);
+        assert_eq!(waited(&[], false).0, Came::Stopped, "the host is gone");
+        let (_tx, rx) = mpsc::channel();
+        let long_ago = Instant::now().checked_sub(TAKEN + Duration::from_secs(1)).unwrap();
+        assert_eq!(wait_for("c1", long_ago, &mut || false, &rx, &mut |_| {}), Came::Failed(overview::NO_ANSWER.into()), "nobody took it");
     }
 
     #[test]

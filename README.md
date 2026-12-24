@@ -246,6 +246,11 @@ the task that is running, and `{"cmd":"steer","text":"..."}` gives it a note, wh
 model starts loading before Enter. `"rect":[left,top,right,bottom]` on a `send` says where the
 thing "circle this" speaks of is.
 
+A program with an overview agent, one chat that knows what your other coding agents are doing, can let
+you talk to it through Clippy: "ask the overview how the tests are doing".
+[docs/OVERVIEW_AGENT.md](docs/OVERVIEW_AGENT.md) has the lines for it. It needs Claude Code on the PC; no
+local model hears of it.
+
 ## How it works
 
 A sentence goes down these steps and stops at the first one that can settle it:

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.27.0
+
+Clippy as a second way to talk to the overview agent of the program that runs it (Siege Vault 1.957.0).
+
+- **"Ask the overview how the tests are doing"**, "tell the overview to hold the merge", "what does the overview say about ...": the words go to it over `--rpc` as they were said, and its answer is shown as it writes it ([overview.rs](src/overview.rs), [docs/OVERVIEW_AGENT.md](docs/OVERVIEW_AGENT.md)).
+- **"And the other one?"** within three minutes of an answer: Claude says whether that is for the overview. No local model is asked, and none gets a word meant for it, also when something fails.
+- **"Ask the overview"** alone is answered with "What should I tell it?".
+- **"Stop" ends the waiting,** not the overview. The mouse and the keyboard stay the user's meanwhile.
+- `history.jsonl` notes that the overview was spoken to, without the words or the answer.
+- **A test of it:** [e2e_overview.py](tests/e2e/e2e_overview.py), with nothing on the screen.
+
 ## 0.26.10
 
 - **`--hunt` really stops walking in circles.** 0.26.9 fixed one cause and not the main one: passing by a screen on the way to another cleared the count of how often it couldn't be got at, so it was never given up. Each screen now counts how often the hunt set out for it, the count is kept between runs, and only a new try there clears it.

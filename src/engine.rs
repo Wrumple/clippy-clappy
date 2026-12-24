@@ -829,6 +829,14 @@ pub fn execute_task_events(
     on_event: &mut dyn FnMut(TaskEvent),
 ) -> Result<(), String> {
     let _task = tk.task();
+    // Words for the overview agent are the host's to pass on (`rpc.rs`): here there is nobody to
+    // give them to, and carried out as a command they would be something else.
+    if cfg.inspect_hwnd.is_none() && cfg.windows.is_empty() && crate::overview::addressed(prompt).is_some() {
+        let why = crate::overview::NO_LINK.to_string();
+        ov.set_caption(&why);
+        on_event(TaskEvent::Blocked(why.clone()));
+        return Err(why);
+    }
     if !cfg.ask_claude || cfg.backend == BackendKind::ClaudeCode || providers::claude_cli::program().is_none() {
         return run_task(
             cfg, session, stream, watcher, tk, ov, speaker, prompt, steer_rx, last_external_hwnd, echo_stdout, on_event,
@@ -2539,7 +2547,8 @@ fn wait_for_model(session: &mut dyn VisionModelSession, on_event: &mut dyn FnMut
 /// Will `prompt`, or what it is becoming, need the model? Asked while it is typed.
 pub fn needs_model(prompt: &str) -> bool {
     let text = prompt.trim();
-    if text.split_whitespace().count() < 2 {
+    // (words for the overview agent never go to the local model)
+    if text.split_whitespace().count() < 2 || crate::overview::addressed(text).is_some() {
         return false;
     }
     if let Some(ask) = draw::parse(text) {

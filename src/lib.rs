@@ -21,6 +21,7 @@ pub mod ink;
 pub mod local_server;
 pub mod marks;
 pub mod overlay;
+pub mod overview;
 pub mod planner;
 pub mod playbook;
 pub mod privacy;
