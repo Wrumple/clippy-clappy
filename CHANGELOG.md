@@ -2,7 +2,7 @@
 
 ## 0.27.0
 
-Clippy as a second way to talk to the overview agent of the program that runs it (Siege Vault 1.957.0).
+Clippy as a second way to talk to the overview agent of the program that runs it (Siege Vault 1.958.0).
 
 - **"Ask the overview how the tests are doing"**, "tell the overview to hold the merge", "what does the overview say about ...": the words go to it over `--rpc` as they were said, and its answer is shown as it writes it ([overview.rs](src/overview.rs), [docs/OVERVIEW_AGENT.md](docs/OVERVIEW_AGENT.md)).
 - **"And the other one?"** within three minutes of an answer: Claude says whether that is for the overview. No local model is asked, and none gets a word meant for it, also when something fails.
