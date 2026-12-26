@@ -344,9 +344,11 @@ class Page:
             time.sleep(0.1)
         if left:
             time.sleep(3)  # a browser that is on its way out takes a new window with it
+        # Without the switches below Edge signs a new profile in with the PC's own account.
         profile = os.path.join(tempfile.gettempdir(), 'clappy-bench-edge')
         self.p = subprocess.Popen([EDGE, f'--user-data-dir={profile}', '--no-first-run', '--force-renderer-accessibility',
-                                   '--disable-sync', '--window-size=1300,900', f'--app={self.url}'])
+                                   '--disable-sync', '--disable-extensions', '--allow-browser-signin=false',
+                                   '--disable-features=msImplicitSignin', '--window-size=1300,900', f'--app={self.url}'])
         end = time.time() + 20
         self.hwnd = 0
         while time.time() < end and not (self.hwnd and self.said.is_set()):
