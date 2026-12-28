@@ -2,7 +2,7 @@
 
 ## 0.28.0
 
-- **It never pays.** "Buy a cable" fills the cart and the form, up to the last button. A press that pays, orders or bids is left to you, where a Yes / No box used to ask: a Yes on the screen could have been another program's click. For an agent that should buy, [Clippy](https://github.com/Wrumple/clippy) has `web action=buy`: it asks once, with item, seller and total.
+- **It never pays.** "Buy a cable" fills the cart and the form, up to the last button. A press that pays, orders or bids is left to you, where a Yes / No box used to ask: a Yes on the screen could have been another program's click. An agent that should buy does it with [Clippy](https://github.com/Wrumple/clippy), which asks its owner first.
 
 ## 0.27.2
 
