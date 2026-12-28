@@ -346,9 +346,11 @@ over whenever you like:
   a frame is scaled, encoded or sent to any model, and are never clicked or typed into.
 - **`--local-only`** (unless you add [`--ask-claude`](#asking-claude)) refuses every connection that is not to this PC, by host name and again by
   the address it resolves to. Cloud backends are refused before anything is sent.
+- **It never pays.** A shop is filled in up to the last button, and a press on one that reads like
+  paying, ordering or bidding is left to you.
 - **It asks first** in a Windows Yes / No box, with No as the default, before a press on a
-  button that reads like paying, ordering, bidding or deleting for good, and before a model
-  starts a program outside a short built-in list.
+  button that reads like deleting for good, and before a model starts a program outside a short
+  built-in list.
 - **It refuses** while the PC is locked or a full-screen game is in front, and never types into
   an open menu.
 
