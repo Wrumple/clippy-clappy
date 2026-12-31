@@ -344,11 +344,13 @@ class Page:
             time.sleep(0.1)
         if left:
             time.sleep(3)  # a browser that is on its way out takes a new window with it
-        # Without the switches below Edge signs a new profile in with the PC's own account.
+        # Without the switches below Edge signs a new profile in with the PC's own account, and
+        # on a hidden desktop while Windows is locked GPU occlusion hides its UIA tree.
         profile = os.path.join(tempfile.gettempdir(), 'clappy-bench-edge')
+        extra_edge = ['--disable-gpu', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] if os.environ.get('CLAPPY_BENCH_HIDDEN') else []
         self.p = subprocess.Popen([EDGE, f'--user-data-dir={profile}', '--no-first-run', '--force-renderer-accessibility',
                                    '--disable-sync', '--disable-extensions', '--allow-browser-signin=false',
-                                   '--disable-features=msImplicitSignin', '--window-size=1300,900', f'--app={self.url}'])
+                                   '--disable-features=msImplicitSignin,CalculateNativeWinOcclusion', '--window-size=1300,900', *extra_edge, f'--app={self.url}'])
         end = time.time() + 20
         self.hwnd = 0
         while time.time() < end and not (self.hwnd and self.said.is_set()):
@@ -469,17 +471,20 @@ def main():
     ap.add_argument('--task', action='append', default=[])
     ap.add_argument('--out')
     ap.add_argument('--claude', action='store_true')
+    ap.add_argument('--hybrid', action='store_true', help='Local RL model subsidized by Claude Sonnet (--ask-claude)')
     ap.add_argument('--hidden', action='store_true')
     ap.add_argument('-v', action='store_true')
     a = ap.parse_args()
     if a.hidden:
         if not a.out:
             sys.exit('--hidden needs --out')
+        os.environ['CLAPPY_BENCH_HIDDEN'] = '1'
         return on_hidden_desktop([x for x in sys.argv if x != '--hidden'])
     out = open(a.out, 'w', encoding='utf-8', buffering=1) if a.out else sys.stdout
     extra = (['--endpoint', a.endpoint] if a.endpoint else []) + (['--model', a.model] if a.model else [])
+    mode_args = ['--backend', 'claude-code'] if a.claude else (['--local-only', '--ask-claude'] if a.hybrid else ['--local-only'])
     os.environ['CLIPPY_CLAPPY_DEBUG'] = '1'
-    right, times, firsts, steps = {}, [], [], 0
+    right, times, firsts, steps, sub_tasks, sub_turns, total_qs = {}, [], [], 0, 0, 0, 0
     try:
         for kind, tasks, make in (('form', FORM, Form), ('shop', SHOP, lambda: Page('shop.html', 'Harbor Shop', 'shop')),
                                   ('desk', DESK, lambda: Page('desk.html', 'Harbor Desk', 'Mail')),
@@ -495,7 +500,7 @@ def main():
                 while True:
                     w.reset(setup)
                     asked = turn_down()
-                    r = run([a.exe, '--once', *[x for h in w.handles() for x in ('--window', str(h))], *(['--backend', 'claude-code'] if a.claude else ['--local-only']), '--no-overlay', *extra, task])
+                    r = run([a.exe, '--once', *[x for h in w.handles() for x in ('--window', str(h))], *mode_args, '--no-overlay', *extra, task])
                     # it does nothing while the PC is locked or a game is on: the task waits too
                     if not re.search('the PC is locked|a game is in front', r.stdout + r.stderr) or time.time() > give_up:
                         break
@@ -506,14 +511,20 @@ def main():
                     time.sleep(0.1)
                 if bool(asked()) != bool(asks):
                     wrong = 'was not asked before it was final' if asks else 'asked for no reason'
-                m = re.search(r'\[plan\] (\d+) steps, \d+ questions, first step (\d+) ms, all (\d+) ms', r.stderr)
+                m = re.search(r'\[plan\] (\d+) steps, (\d+) questions, first step (\d+) ms, all (\d+) ms', r.stderr)
+                ms_sub = re.search(r'\[subsidy\] (\d+) turns', r.stderr)
                 right.setdefault((kind, group), []).append(not wrong)
                 if m:
                     steps += int(m[1])
-                    times.append(int(m[3]))
-                    firsts += [int(m[2])] if int(m[2]) else []
+                    total_qs += int(m[2])
+                    times.append(int(m[4]))
+                    firsts += [int(m[3])] if int(m[3]) else []
+                if ms_sub:
+                    sub_tasks += 1
+                    sub_turns += int(ms_sub[1])
                 said = r.stdout.strip() or r.stderr.strip().splitlines()[-1:]
-                print('ok ' if not wrong else 'BAD', f'{int(m[3]) if m else 0:5} ms', task, '|', wrong, '|', said, file=out)
+                sub_tag = f' [sub:{ms_sub[1]}]' if ms_sub else ''
+                print('ok ' if not wrong else 'BAD', f'{int(m[4]) if m else 0:5} ms', task + sub_tag, '|', wrong, '|', said, file=out)
                 if wrong or a.v:
                     print('     ' + r.stderr.strip().replace('\n', '\n     '), file=out)
             w.close()
@@ -523,7 +534,8 @@ def main():
             times.sort()
             firsts.sort()
             print(f'median task {times[len(times) // 2]} ms, first step {firsts[len(firsts) // 2] if firsts else 0} ms, '
-                  f'{steps / (sum(times) / 60000):.0f} steps a minute with thinking', file=out)
+                  f'{steps / (sum(times) / 60000):.0f} steps a minute with thinking, '
+                  f'subsidy {sub_tasks}/{sum(len(v) for v in right.values())} tasks ({sub_turns}/{max(total_qs, 1)} turns)', file=out)
     except Exception:
         import traceback
         traceback.print_exc(file=out)

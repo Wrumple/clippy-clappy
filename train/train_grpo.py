@@ -132,16 +132,33 @@ def self_test() -> None:
 
 
 def _per_token_logps(model: Any, input_ids: Any, attention_mask: Any, prompt_len: int, torch_mod: Any) -> Any:
-    """Return log-probabilities for completion tokens [prompt_len .. seq_len-1], shape (B, comp_len)."""
-    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
-    # Shift by 1: logits[:, t] predicts input_ids[:, t+1]
-    shift_logits = logits[:, prompt_len - 1 : -1, :].float()
+    """Return log-probabilities for completion tokens [prompt_len .. seq_len-1], shape (B, comp_len).
+    Computes `lm_head` ONLY on completion positions (saving ~6x logits VRAM & FLOPs)."""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    backbone = getattr(base, "model", None)
+    lm_head = getattr(base, "lm_head", None)
+    if backbone is not None and lm_head is not None:
+        hidden = backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+        ).last_hidden_state
+        shift_logits = lm_head(hidden[:, prompt_len - 1 : -1, :]).float()
+    else:
+        logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+        shift_logits = logits[:, prompt_len - 1 : -1, :].float()
     shift_labels = input_ids[:, prompt_len:]
     log_probs = torch_mod.nn.functional.log_softmax(shift_logits, dim=-1)
     return torch_mod.gather(log_probs, dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
 
 
-def _load_vlm_or_lm(model_path: str, torch_mod: Any):
+def _load_vlm_or_lm(model_path: str, torch_mod: Any, quant8: bool = False):
+    if quant8:
+        import w8a16_loader
+
+        model, device, _ = w8a16_loader.load_vlm_or_lm_quant8(model_path, torch_mod)
+        return model, device
+
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
@@ -225,6 +242,7 @@ def main() -> None:
     ap.add_argument("--prompts", type=Path, default=HERE / "data" / "grpo_prompts.jsonl")
     ap.add_argument("--out", type=Path, default=HERE / "out" / "clappy-grpo-lora")
     ap.add_argument("--num-generations", type=int, default=6, help="Group size G per prompt")
+    ap.add_argument("--mini-batch-size", type=int, default=2, help="Micro-batch chunk size over G for logp/backward (keeps VRAM & WDDM TDR safe on iGPU/ROCm)")
     ap.add_argument("--max-steps", type=int, default=200, help="Max total prompts sampled")
     ap.add_argument("--target-updates", type=int, default=0, help="If > 0, keep mining prompts until this many non-flat gradient updates complete (capped by max-steps)")
     ap.add_argument("--mu", type=int, default=2, help="GRPO policy optimization epochs per rollout batch")
@@ -236,6 +254,8 @@ def main() -> None:
     ap.add_argument("--oracle-rescue", action="store_true", help="LUFFY-style 1-of-G verified oracle injection when all G rollouts fail (max reward < 0.5)")
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--save-steps", type=int, default=50)
+    ap.add_argument("--auto-resume", action="store_true", help="Resume policy from <out>/latest + grpo_state.json if present (KL ref still anchors to --init-lora)")
+    ap.add_argument("--quant8", action="store_true", help="Load frozen base weights in pure-PyTorch W8A16 Int8 (supports FP8 & BF16 HF checkpoints on 12-16 GB ROCm/CUDA)")
     ap.add_argument("--seed", type=int, default=202612)
     a = ap.parse_args()
 
@@ -268,15 +288,30 @@ def main() -> None:
     rng.shuffle(rows)
     print(f"Loaded {len(rows)} GRPO prompt episodes from {a.prompts}", flush=True)
 
-    base_model, device = _load_vlm_or_lm(a.model, torch)
+    base_model, device = _load_vlm_or_lm(a.model, torch, quant8=a.quant8)
     has_ref_adapter = False
-    if a.init_lora and a.init_lora.is_dir():
-        model = PeftModel.from_pretrained(base_model, str(a.init_lora), adapter_name="default", is_trainable=True)
-        # Load frozen copy of SFT LoRA as "ref" (~90 MB) so KL anchors to Stage-1 SFT, not untuned base.
-        model.load_adapter(str(a.init_lora), adapter_name="ref", is_trainable=False)
+    latest_dir = a.out / "latest"
+    state_file = latest_dir / "grpo_state.json"
+    resume_updates = 0
+    resume_row_idx = 0
+    resume_best = -999.0
+    policy_src = a.init_lora
+    if a.auto_resume and latest_dir.is_dir() and state_file.is_file():
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        resume_updates = int(st.get("updates", 0))
+        resume_row_idx = int(st.get("row_idx", 0))
+        resume_best = float(st.get("best_rolling", -999.0))
+        policy_src = latest_dir
+        print(f"Auto-resuming GRPO from {latest_dir} (updates={resume_updates}, row_idx={resume_row_idx}, best={resume_best:.3f})", flush=True)
+
+    if policy_src and policy_src.is_dir():
+        model = PeftModel.from_pretrained(base_model, str(policy_src), adapter_name="default", is_trainable=True)
+        # Load frozen copy of Stage-1 SFT LoRA as "ref" (~90 MB) so KL anchors to Stage-1 SFT, not untuned base.
+        ref_src = a.init_lora if (a.init_lora and a.init_lora.is_dir()) else policy_src
+        model.load_adapter(str(ref_src), adapter_name="ref", is_trainable=False)
         model.set_adapter("default")
         has_ref_adapter = True
-        print(f"Resumed trainable policy + frozen KL ref adapter from {a.init_lora}", flush=True)
+        print(f"Resumed trainable policy ({policy_src}) + frozen KL ref ({ref_src})", flush=True)
     else:
         lang_targets = r".*(?:language_model\.)?layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)$"
         lora_cfg = LoraConfig(
@@ -297,8 +332,8 @@ def main() -> None:
     sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=warmup, num_training_steps=sched_steps)
 
     a.out.mkdir(parents=True, exist_ok=True)
-    row_idx = 0
-    best_rolling = -999.0
+    row_idx = resume_row_idx % max(len(rows), 1)
+    best_rolling = resume_best
     rolling_rewards: list[float] = []
     rolling_safe: list[float] = []
     rolling_fmt: list[float] = []
@@ -306,7 +341,9 @@ def main() -> None:
     rolling_kls: list[float] = []
     t_log = time.perf_counter()
     skipped = 0
-    updates = 0
+    updates = resume_updates
+    for _ in range(resume_updates):
+        sched.step()
 
     for step in range(1, a.max_steps + 1):
         if a.target_updates > 0 and updates >= a.target_updates:
@@ -420,19 +457,27 @@ def main() -> None:
 
         adv = ((rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-4)).clamp(-3.0, 3.0)
 
-        # 2. Compute detached old_logps (current policy) & ref_logps (Stage-1 SFT anchor)
+        # 2. Compute detached old_logps (current policy) & ref_logps (Stage-1 SFT anchor) in micro-batches
+        mb = max(1, min(a.mini_batch_size, seq_ids.shape[0]))
         model.config.use_cache = False
         with torch.no_grad():
-            old_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
+            old_chunks = []
+            for s in range(0, seq_ids.shape[0], mb):
+                old_chunks.append(_per_token_logps(model, seq_ids[s : s + mb], full_mask[s : s + mb], prompt_len, torch))
+            old_logps = torch.cat(old_chunks, dim=0)
+            ref_chunks = []
             if has_ref_adapter:
                 model.set_adapter("ref")
-                ref_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
+                for s in range(0, seq_ids.shape[0], mb):
+                    ref_chunks.append(_per_token_logps(model, seq_ids[s : s + mb], full_mask[s : s + mb], prompt_len, torch))
                 model.set_adapter("default")
             else:
                 with model.disable_adapter():
-                    ref_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
+                    for s in range(0, seq_ids.shape[0], mb):
+                        ref_chunks.append(_per_token_logps(model, seq_ids[s : s + mb], full_mask[s : s + mb], prompt_len, torch))
+            ref_logps = torch.cat(ref_chunks, dim=0)
 
-        # 3. Clipped GRPO + Schulman KL policy optimization (mu inner epochs)
+        # 3. Clipped GRPO + Schulman KL policy optimization (mu inner epochs, micro-batched grad-accum)
         model.train()
         if hasattr(model, "gradient_checkpointing_enable"):
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -444,22 +489,28 @@ def main() -> None:
         denom = comp_mask.sum().clamp_min(1.0)
         for _ in range(a.mu):
             opt.zero_grad(set_to_none=True)
-            new_logps = _per_token_logps(model, seq_ids, full_mask, prompt_len, torch)
-            log_ratio = (new_logps - old_logps).clamp(-10.0, 10.0)
-            ratio = torch.exp(log_ratio)
-            unclipped = ratio * adv.unsqueeze(1)
-            clipped = torch.clamp(ratio, 1.0 - a.clip_eps, 1.0 + a.clip_eps) * adv.unsqueeze(1)
-            pg_loss = -torch.minimum(unclipped, clipped)
+            ep_loss = 0.0
+            ep_kl = 0.0
+            for s in range(0, seq_ids.shape[0], mb):
+                e = s + mb
+                new_lp = _per_token_logps(model, seq_ids[s:e], full_mask[s:e], prompt_len, torch)
+                log_ratio = (new_lp - old_logps[s:e]).clamp(-10.0, 10.0)
+                ratio = torch.exp(log_ratio)
+                unclipped = ratio * adv[s:e].unsqueeze(1)
+                clipped = torch.clamp(ratio, 1.0 - a.clip_eps, 1.0 + a.clip_eps) * adv[s:e].unsqueeze(1)
+                pg_loss = -torch.minimum(unclipped, clipped)
 
-            ref_diff = (ref_logps - new_logps).clamp(-10.0, 10.0)
-            kl = (torch.exp(ref_diff) - ref_diff - 1.0).clamp(0.0, 10.0)
+                ref_diff = (ref_logps[s:e] - new_lp).clamp(-10.0, 10.0)
+                kl = (torch.exp(ref_diff) - ref_diff - 1.0).clamp(0.0, 10.0)
 
-            loss = ((pg_loss + a.beta * kl) * comp_mask).sum() / denom
-            loss.backward()
+                chunk_loss = ((pg_loss + a.beta * kl) * comp_mask[s:e]).sum() / denom
+                chunk_loss.backward()
+                ep_loss += float(chunk_loss.item())
+                ep_kl += float(((kl * comp_mask[s:e]).sum() / denom).item())
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             opt.step()
-            last_kl = float(((kl * comp_mask).sum() / denom).item())
-            last_loss = float(loss.item())
+            last_kl = ep_kl
+            last_loss = ep_loss
 
         sched.step()
         updates += 1
@@ -494,11 +545,11 @@ def main() -> None:
                 tokenizer.save_pretrained(str(best_dir))
 
         if a.save_steps > 0 and updates % a.save_steps == 0 and step < a.max_steps:
-            ckpt = a.out / f"step-{step}"
-            ckpt.mkdir(parents=True, exist_ok=True)
+            latest_dir.mkdir(parents=True, exist_ok=True)
             model.set_adapter("default")
-            model.save_pretrained(str(ckpt), selected_adapters=["default"])
-            tokenizer.save_pretrained(str(ckpt))
+            model.save_pretrained(str(latest_dir), selected_adapters=["default"])
+            tokenizer.save_pretrained(str(latest_dir))
+            state_file.write_text(json.dumps({"updates": updates, "row_idx": row_idx, "best_rolling": best_rolling}), encoding="utf-8")
 
     model.set_adapter("default")
     model.save_pretrained(str(a.out), selected_adapters=["default"])

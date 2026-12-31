@@ -543,12 +543,35 @@ pub trait Brain {
     fn short_prompt(&self) -> bool {
         false
     }
-    /// Optional Tier-2 escalation brain invoked only when the primary model loops or gives up.
+    /// Optional Tier-2 escalation brain invoked only when the primary model loops, hallucinates,
+    /// hits a safety block, or gives up.
     fn escalate(&mut self, _messages: &[(&str, &str)]) -> Option<Result<String, String>> {
         None
     }
+    /// Optional Tier-2 escalation for multi-window task splitting when the local split looks
+    /// malformed or drops a cross-window dependency.
+    fn escalate_split(&mut self, _messages: &[(&str, &str)], _grammar: &str) -> Option<String> {
+        None
+    }
+    /// Optional Tier-2 fallback for binary `yes`/`no` checks when the primary check fails.
+    fn escalate_says_yes(&mut self, _messages: &[(&str, &str)]) -> Option<bool> {
+        None
+    }
+    /// Reset per-part escalation state when advancing to a fresh window part.
+    fn reset_part(&mut self) {}
     /// Optional trajectory hook called after each model turn (`plan` / `split` / `escalate`) for RL logging.
     fn on_turn(&mut self, _kind: &str, _prompt: &str, _answer: &str, _latency_ms: u128) {}
+    /// Self-distillation flywheel hook: records a `(local_attempt, subsidy_answer)` pair whenever
+    /// Tier-2 intelligence subsidy rescues a turn.
+    fn on_subsidy(
+        &mut self,
+        _kind: &str,
+        _prompt: &str,
+        _local_attempt: &str,
+        _subsidy_answer: &str,
+        _latency_ms: u128,
+    ) {
+    }
 }
 
 /// Is a task whose steps are listed finished? Asked before anything more is looked for: a page
@@ -577,7 +600,7 @@ fn finished(brain: &mut dyn Brain, task: &str, done: &[String]) -> bool {
     let q = format!("Task: {task}\nDone: {}", steps.join("; "));
     let mut messages = FINISHED.to_vec();
     messages.push(("user", &q));
-    brain.says_yes(&messages) == Some(true)
+    brain.says_yes(&messages).or_else(|| brain.escalate_says_yes(&messages)) == Some(true)
 }
 
 /// A control that was seen on a page before this one: its name there, and where. Of several that
@@ -748,7 +771,7 @@ fn part_of(brain: &mut dyn Brain, task: &str, step: &Step) -> bool {
     let q = format!("Task: {task}\nChange: {how} \"{}\"", step.name);
     let mut messages = PART_OF.to_vec();
     messages.push(("user", &q));
-    brain.says_yes(&messages) != Some(false)
+    brain.says_yes(&messages).or_else(|| brain.escalate_says_yes(&messages)) != Some(false)
 }
 
 /// Asked before anything is taken away: a task can speak of deleting one thing and moving another.
@@ -789,7 +812,7 @@ fn wants_gone(brain: &mut dyn Brain, task: &str, open: &str, label: &str) -> boo
     let q = format!("Task: {task}\nOpen: {open}\nButton: {label}");
     let mut messages = TAKEN.to_vec();
     messages.push(("user", &q));
-    brain.says_yes(&messages) != Some(false)
+    brain.says_yes(&messages).or_else(|| brain.escalate_says_yes(&messages)) != Some(false)
 }
 
 /// "tick it off my list", "check off the milk", "mark it as done".
@@ -1163,14 +1186,18 @@ fn aim<'v>(step: &Step, view: &'v View) -> Option<(Step, &'v Row)> {
 
 /// Work `task` out on `desk`. `on_step` hears of each step as it is done.
 pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut dyn FnMut(&str)) -> Outcome {
-    let Some(parts) = parts_of(task, desk, brain) else { return run_part(task, desk, brain, on_step) };
+    let (initial, parts) = parts_of_with_view(task, desk, brain);
+    let Some(parts) = parts else { return run_part(task, desk, brain, on_step, initial) };
     note!("[plan] parts: {}", parts.iter().map(|(w, t)| format!("{w}: {t}")).collect::<Vec<_>>().join(" / "));
     let mut all = Outcome { done: Vec::new(), executed: Vec::new(), end: End::Done, turns: 1 };
-    let mut at = desk.look(task).map(|v| v.title).unwrap_or_default();
+    let mut at = initial.as_ref().map(|v| v.title.clone()).unwrap_or_else(|| desk.look(task).map(|v| v.title).unwrap_or_default());
+    let mut cached_view = initial;
     let several = parts.len() > 1;
     for (window, part) in parts {
+        brain.reset_part();
         desk.alone(false);
-        if window != at {
+        let start_view = if window != at {
+            cached_view = None;
             match desk.go_to(&window) {
                 Ok(line) => {
                     on_step(&line);
@@ -1183,12 +1210,15 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
                     continue;
                 }
             }
-        }
+            None
+        } else {
+            cached_view.take().filter(|_| !several)
+        };
         // What was found goes in the words of the next part: there it is not overlooked.
         let known: Vec<&str> = all.done.iter().filter_map(|d| d.strip_prefix("noted: ")).collect();
         let part = if known.is_empty() { part } else { format!("{part} (known: {})", known.join("; ")) };
         desk.alone(several);
-        let out = run_part(&part, desk, brain, on_step);
+        let out = run_part(&part, desk, brain, on_step, start_view);
         all.turns += out.turns;
         all.done.extend(out.done);
         all.executed.extend(out.executed);
@@ -1208,33 +1238,14 @@ pub fn run(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut
 /// The instructions and examples for splitting a task between windows.
 const SPLIT: &str = include_str!("split.txt");
 
-/// The parts of a task that could need more than one window: which window, and what to do there.
-/// A small model does one part in one window well and loses its way between two. `None`: there is
-/// one window, or the model said nothing of use.
-fn parts_of(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain) -> Option<Vec<(String, String)>> {
-    let view = desk.look(task).filter(|v| !v.others.is_empty())?;
-    let gist = |rows: &[Row]| rows.iter().filter(|r| r.leads_on() || r.kind == Kind::Text).map(|r| r.name.as_str()).take(7).collect::<Vec<_>>().join(", ");
-    let mut windows = vec![(view.title.clone(), gist(&view.rows))];
-    for (title, has) in &view.others {
-        let names = has.split_once('(').and_then(|(_, t)| t.split_once(')')).map_or("", |(n, _)| n);
-        if !windows.iter().any(|(t, _)| t == title) {
-            windows.push((title.clone(), names.to_string()));
-        }
-    }
-    let list: Vec<String> = windows.iter().map(|(t, has)| format!("\"{t}\": {has}")).collect();
-    let q = format!("Windows:\n{}\n\nTask: {task}", list.join("\n"));
-    let mut messages = examples(SPLIT);
-    messages.push(("user", &q));
-    let title = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
-    let titles: Vec<String> = windows.iter().map(|(t, _)| format!("\"{}\"", title(t))).collect();
-    let grammar = format!("root ::= part (\"\\n\" part)*\npart ::= \"in \\\"\" ({}) \"\\\": \" [^\\n]+", titles.join(" | "));
-    let t_split = Instant::now();
-    let said = brain.split(&messages, &grammar)?;
-    brain.on_turn("split", &q, &said, t_split.elapsed().as_millis());
+fn parse_split_parts(said: &str, allowed_titles: &[String]) -> Vec<(String, String)> {
     let mut parts: Vec<(String, String)> = Vec::new();
     for line in said.lines() {
         let Some((window, part)) = line.strip_prefix("in \"").and_then(|l| l.split_once("\": ")) else { continue };
         let part = part.trim();
+        if !allowed_titles.is_empty() && !allowed_titles.iter().any(|t| t == window) {
+            continue;
+        }
         // "keep my orders" is no work
         let first = plain_words(part);
         if part.is_empty() || first.first().is_some_and(|w| ["keep", "leave", "don't", "dont", "not", "nothing"].contains(&w.as_str())) || parts.len() == 8 {
@@ -1250,16 +1261,101 @@ fn parts_of(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain) -> Option<Ve
         }
         parts.push((window.to_string(), part));
     }
-    match parts.as_slice() {
+    parts
+}
+
+/// Detect when a small local model's multi-window split likely missed a cross-window dependency
+/// (e.g. put a 2-window task into only 1 window, or forgot a `find ...` lookup step).
+fn split_looks_suspect(task: &str, windows: &[(String, String)], parts: &[(String, String)]) -> bool {
+    if parts.is_empty() {
+        return true;
+    }
+    if windows.len() < 2 {
+        return false;
+    }
+    let unique_wins: std::collections::HashSet<&str> = parts.iter().map(|(w, _)| w.as_str()).collect();
+    if unique_wins.len() >= 2 {
+        return false;
+    }
+    // Check if the task mentions facts/actions belonging to two different windows.
+    let task_stems = stems(task);
+    let low = task.to_ascii_lowercase();
+    let matched_windows = windows
+        .iter()
+        .filter(|(t, has)| {
+            let ws = stems(&format!("{t} {has}"));
+            ws.iter().any(|w| task_stems.contains(w))
+        })
+        .count();
+    let has_transfer = ["total", "price", "cost", "costs", "seat", "coach", "order number", "due"]
+        .iter()
+        .any(|k| low.contains(k))
+        && ["mail", "email", "tell", "send", "ask", "task", "note", "signature", "write"]
+            .iter()
+            .any(|k| low.contains(k));
+    matched_windows >= 2 || has_transfer
+}
+
+/// The parts of a task that could need more than one window: which window, and what to do there.
+/// A small model does one part in one window well and loses its way between two. `None`: there is
+/// one window, or the model said nothing of use.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parts_of(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain) -> Option<Vec<(String, String)>> {
+    parts_of_with_view(task, desk, brain).1
+}
+
+fn parts_of_with_view(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain) -> (Option<View>, Option<Vec<(String, String)>>) {
+    let Some(view) = desk.look(task) else {
+        return (None, None);
+    };
+    if view.others.is_empty() {
+        return (Some(view), None);
+    }
+    let gist = |rows: &[Row]| rows.iter().filter(|r| r.leads_on() || r.kind == Kind::Text).map(|r| r.name.as_str()).take(7).collect::<Vec<_>>().join(", ");
+    let mut windows = vec![(view.title.clone(), gist(&view.rows))];
+    for (title, has) in &view.others {
+        let names = has.split_once('(').and_then(|(_, t)| t.split_once(')')).map_or("", |(n, _)| n);
+        if !windows.iter().any(|(t, _)| t == title) {
+            windows.push((title.clone(), names.to_string()));
+        }
+    }
+    let list: Vec<String> = windows.iter().map(|(t, has)| format!("\"{t}\": {has}")).collect();
+    let q = format!("Windows:\n{}\n\nTask: {task}", list.join("\n"));
+    let mut messages = examples(SPLIT);
+    messages.push(("user", &q));
+    let title = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
+    let allowed_titles: Vec<String> = windows.iter().map(|(t, _)| t.clone()).collect();
+    let titles: Vec<String> = windows.iter().map(|(t, _)| format!("\"{}\"", title(t))).collect();
+    let grammar = format!("root ::= part (\"\\n\" part)*\npart ::= \"in \\\"\" ({}) \"\\\": \" [^\\n]+", titles.join(" | "));
+    let t_split = Instant::now();
+    let Some(said) = brain.split(&messages, &grammar) else {
+        return (Some(view), None);
+    };
+    brain.on_turn("split", &q, &said, t_split.elapsed().as_millis());
+    let mut parts = parse_split_parts(&said, &allowed_titles);
+    if split_looks_suspect(task, &windows, &parts) {
+        let te = Instant::now();
+        if let Some(better) = brain.escalate_split(&messages, &grammar) {
+            let ems = te.elapsed().as_millis();
+            let better_parts = parse_split_parts(&better, &allowed_titles);
+            if !better_parts.is_empty() {
+                note!("[plan] split subsidized ({ems} ms): {}", better.replace('\n', " / "));
+                brain.on_subsidy("subsidy_split", &q, &said, &better, ems);
+                parts = better_parts;
+            }
+        }
+    }
+    let out = match parts.as_slice() {
         [] => None,
         // One part is the task itself, whatever words were lost on the way.
         [(window, _)] => Some(vec![(window.clone(), task.to_string())]),
         _ => Some(parts),
-    }
+    };
+    (Some(view), out)
 }
 
 /// One part of a task, or all of it.
-fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut dyn FnMut(&str)) -> Outcome {
+fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mut dyn FnMut(&str), initial: Option<View>) -> Outcome {
     let mut task = task.to_string();
     let mut done: Vec<String> = Vec::new();
     let mut executed: Vec<Step> = Vec::new();
@@ -1267,7 +1363,9 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
     let mut asked: Vec<(String, Vec<Step>)> = Vec::new();
     let head = preamble_for(brain.short_prompt());
     let mut turns = 0;
-    let mut escalated_once = false;
+    let mut subsidized_turns = 0u8;
+    let mut no_progress_streak = 0u8;
+    const MAX_SUBSIDY_TURNS: u8 = 4;
     // Told in each window, and with how many steps done, to look behind a page or menu before giving up.
     let mut pushed_on: Vec<(String, usize)> = Vec::new();
     // Windows gone to.
@@ -1298,7 +1396,7 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
             return Outcome { done, executed, end: $end, turns };
         }};
     }
-    let Some(mut view) = look_until(desk, &task, 1_500, &|v| v.rows.len() > 1) else {
+    let Some(mut view) = initial.filter(|v| v.rows.len() > 1).or_else(|| look_until(desk, &task, 1_500, &|v| v.rows.len() > 1)) else {
         end!(End::Cant("this window does not say what is in it".into()));
     };
     let first_boxes: Vec<String> = view.rows.iter().filter(|r| r.kind == Kind::Text).map(|r| r.name.clone()).collect();
@@ -1336,19 +1434,34 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
             Err(why) => end!(End::Stopped(why)),
         };
         let (mut need, mut steps, mut verdict) = parse(&answer);
-        // Tier-2 escalation: if the fast local model loops or gives up after already looking
-        // further, ask the stronger escalation model once before ending the task.
+        // Smart Tier-2 intelligence subsidy: catch loops, premature cant, pure hallucinated
+        // controls, unasked destructive presses, or stalled no-progress streaks BEFORE burning
+        // extra local turns.
         let stuck_loop = !steps.is_empty() && asked.contains(&(view.text(), steps.clone()));
         let stuck_cant = steps.is_empty()
             && verdict == Verdict::Cant
-            && !may_push(&pushed_on, &view.title, acted);
-        if (stuck_loop || stuck_cant) && !escalated_once {
+            && named_in_task(&task, &view, &visited).is_none();
+        // Pure hallucination: local proposed controls and the VERY FIRST actionable step doesn't
+        // exist on screen (except a menu child immediately after opening a top menu, or go_to).
+        let first_hallucinated = !menu_open
+            && steps
+                .iter()
+                .find(|s| !matches!(s.what, Do::Note | Do::GoTo))
+                .is_some_and(|s| aim(s, &view).is_none());
+        let pre_unsafe = steps.iter().any(|s| {
+            matches!(s.what, Do::Press | Do::Open)
+                && aim(s, &view).is_some_and(|(_, r)| not_asked_for(&r.name, &task))
+        });
+        let lazy_done = steps.is_empty() && verdict == Verdict::Done && acted == 0 && done.is_empty();
+        if (stuck_loop || stuck_cant || first_hallucinated || pre_unsafe || lazy_done || no_progress_streak >= 2)
+            && subsidized_turns < MAX_SUBSIDY_TURNS
+        {
             let te = Instant::now();
             if let Some(Ok(better)) = brain.escalate(&messages) {
-                escalated_once = true;
+                subsidized_turns += 1;
                 let ems = te.elapsed().as_millis();
-                note!("[plan] escalated ({ems} ms): {}", better.replace('\n', " / "));
-                brain.on_turn("escalate", &q, &better, ems);
+                note!("[plan] subsidized ({ems} ms): {}", better.replace('\n', " / "));
+                brain.on_subsidy("subsidy", &q, &answer, &better, ems);
                 let parsed = parse(&better);
                 need = parsed.0;
                 steps = parsed.1;
@@ -1415,6 +1528,7 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
 
         let mut stale = false; // something was pressed since `view` was read
         let mut opened = false; // that something leads to another page
+        let mut mutated_value = false; // at least one value/toggle or non-navigation button acted
         let mut broke = false;
         let mut went: Option<String> = None;
         let mut searched: Option<(String, String)> = None;
@@ -1445,7 +1559,13 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
                     broke = true;
                     break;
                 }
-                done.push(format!("noted: {}", step.name));
+                let note_line = format!("noted: {}", step.name);
+                if done.contains(&note_line) {
+                    done.push("(already noted that: take the next action on the window)".into());
+                    broke = true;
+                    break;
+                }
+                done.push(note_line);
                 continue;
             }
             if stale {
@@ -1681,6 +1801,7 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
                     acted += 1;
                     // Typing changes nothing else that the next step could trip over.
                     if changes {
+                        mutated_value = true;
                         changed.push(made);
                     }
                     searched = match &step.what {
@@ -1702,14 +1823,26 @@ fn run_part(task: &str, desk: &mut dyn Desk, brain: &mut dyn Brain, on_step: &mu
                 }
             }
         }
+        if acted == acted_before {
+            no_progress_streak = no_progress_streak.saturating_add(1);
+        } else {
+            no_progress_streak = 0;
+        }
         // Said to be done after pages were opened: looked over once, since "done" comes easily.
+        // Fast path: clean single-turn completion with no misses skips the extra LLM check.
         if verdict == Verdict::Done && !broke {
             if let Some(line) = left_undone(&task, &done, &mut missed).or_else(|| left_unwritten(&task, &done, &mut unwritten)) {
                 done.push(line);
-            } else if doubted || (!stale && acted < 3) || !brain.can_say() || finished(brain, &task, &done) {
+            } else if doubted
+                || (!stale && acted < 3)
+                || (turns == 1 && !opened && mutated_value && acted > 0 && !asks_for_several(&task) && missed.is_empty() && unwritten.is_empty())
+                || !brain.can_say()
+                || finished(brain, &task, &done)
+            {
                 end!(End::Done);
             } else {
                 doubted = true;
+                no_progress_streak = no_progress_streak.saturating_add(1);
                 done.push("(that is not all of the task yet: do what is missing)".into());
             }
         }
@@ -3030,5 +3163,59 @@ mod tests {
         let done = replay_compiled("turn on dark theme", &steps, &mut d, &mut |_| {}).unwrap().unwrap();
         assert_eq!(done.len(), 2);
         assert_eq!(d.log, ["Press Account", "Turn(true) Dark theme"]);
+    }
+
+    #[test]
+    fn subsidy_rescues_suspect_split_and_hallucinated_first_step() {
+        let wins = vec![
+            ("Harbor Shop".to_string(), "Shop, Cart, Orders".to_string()),
+            ("Harbor Desk".to_string(), "Mail, Calendar, Tasks".to_string()),
+        ];
+        // Dropping the second window on a cross-window fact transfer is caught
+        assert!(split_looks_suspect(
+            "mail nora@lind.no the total of my cart",
+            &wins,
+            &[("Harbor Shop".into(), "mail nora@lind.no the total of my cart".into())],
+        ));
+        // Valid 2-window split is accepted with zero subsidy
+        assert!(!split_looks_suspect(
+            "mail nora@lind.no the total of my cart",
+            &wins,
+            &[
+                ("Harbor Shop".into(), "find the total of my cart".into()),
+                ("Harbor Desk".into(), "mail nora@lind.no the total of my cart".into()),
+            ],
+        ));
+        // Impossible task in first window is NOT suspect
+        assert!(!split_looks_suspect(
+            "order a pizza",
+            &wins,
+            &[("Harbor Shop".into(), "order a pizza".into())],
+        ));
+
+        // Pre-execution hallucination intercept rescues Turn 1 immediately & records subsidy pair
+        struct HallucinatingBrain {
+            subsidies: Vec<(String, String, String)>,
+        }
+        impl Brain for HallucinatingBrain {
+            fn answer(&mut self, _: &[(&str, &str)]) -> Result<String, String> {
+                Ok("need: dark\nturn on \"Ghost Switch\"\ndone".into())
+            }
+            fn escalate(&mut self, _: &[(&str, &str)]) -> Option<Result<String, String>> {
+                Some(Ok("need: dark\nturn on \"Dark theme\"\ndone".into()))
+            }
+            fn on_subsidy(&mut self, kind: &str, _: &str, local: &str, chosen: &str, _: u128) {
+                self.subsidies.push((kind.into(), local.into(), chosen.into()));
+            }
+        }
+        let mut d = Fake::new(vec![("Account", vec![row(Kind::Check, "Dark theme"), row(Kind::Button, "Delete account")])]);
+        let mut b = HallucinatingBrain { subsidies: Vec::new() };
+        let out = run("turn on dark theme", &mut d, &mut b, &mut |_| {});
+        assert_eq!(out.end, End::Done);
+        assert_eq!(d.log, ["Turn(true) Dark theme"]);
+        assert_eq!(b.subsidies.len(), 1);
+        assert_eq!(b.subsidies[0].0, "subsidy");
+        assert!(b.subsidies[0].1.contains("Ghost Switch"));
+        assert!(b.subsidies[0].2.contains("Dark theme"));
     }
 }

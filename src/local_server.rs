@@ -129,8 +129,24 @@ impl ServerCaps {
     }
 }
 
-/// Probe `llama-server --help` once per executable path to detect optional acceleration flags
-/// cleanly across both upstream `ggml-org/llama.cpp` releases and custom Vulkan/MoE builds.
+/// Signature of a `llama-server.exe` binary (`size:mtime_secs`) used to validate disk caches.
+fn exe_signature(path: &Path) -> Option<String> {
+    let m = std::fs::metadata(path).ok()?;
+    let mt = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(format!("{}:{mt}", m.len()))
+}
+
+fn caps_cache_path(server_exe: &Path) -> PathBuf {
+    server_exe.parent().unwrap_or_else(|| Path::new(".")).join("caps.json")
+}
+
+/// Probe `llama-server --help` once per executable version (persisted in `caps.json` beside the
+/// binary so cold starts skip spawning `llama-server --help`, saving ~300-600 ms).
 pub fn server_caps(server_exe: &Path) -> ServerCaps {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -139,6 +155,28 @@ pub fn server_caps(server_exe: &Path) -> ServerCaps {
     if let Ok(g) = cache.lock()
         && let Some(&caps) = g.get(server_exe)
     {
+        return caps;
+    }
+    let sig = exe_signature(server_exe);
+    let cache_file = caps_cache_path(server_exe);
+    if let Some(ref s) = sig
+        && let Ok(raw) = std::fs::read_to_string(&cache_file)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        && v.get("sig").and_then(|x| x.as_str()) == Some(s.as_str())
+    {
+        let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        let caps = ServerCaps {
+            kv_unified: b("kv_unified"),
+            cache_reuse: b("cache_reuse"),
+            reasoning_budget: b("reasoning_budget"),
+            load_mode: b("load_mode"),
+            spec_type: b("spec_type"),
+            moe_cache_fit: b("moe_cache_fit"),
+            lora: b("lora"),
+        };
+        if let Ok(mut g) = cache.lock() {
+            g.insert(server_exe.to_path_buf(), caps);
+        }
         return caps;
     }
     let caps = Command::new(server_exe)
@@ -154,6 +192,19 @@ pub fn server_caps(server_exe: &Path) -> ServerCaps {
             ServerCaps::parse(&text)
         })
         .unwrap_or_default();
+    if let Some(s) = sig {
+        let j = serde_json::json!({
+            "sig": s,
+            "kv_unified": caps.kv_unified,
+            "cache_reuse": caps.cache_reuse,
+            "reasoning_budget": caps.reasoning_budget,
+            "load_mode": caps.load_mode,
+            "spec_type": caps.spec_type,
+            "moe_cache_fit": caps.moe_cache_fit,
+            "lora": caps.lora,
+        });
+        let _ = std::fs::write(&cache_file, j.to_string());
+    }
     if let Ok(mut g) = cache.lock() {
         g.insert(server_exe.to_path_buf(), caps);
     }
@@ -578,9 +629,88 @@ fn truly_free(mut devices: Vec<GpuDevice>, used: &[(String, u64)]) -> Vec<GpuDev
     devices
 }
 
+/// Fingerprint of DXGI hardware adapters (`description:dedicated_mib:luid`) so the cached Vulkan
+/// device list invalidates automatically if an eGPU, monitor GPU, or driver changes.
+fn dxgi_adapter_fingerprint() -> Option<String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut parts = Vec::new();
+        for i in 0..16 {
+            let Ok(a) = factory.EnumAdapters1(i) else { break };
+            let Ok(d) = a.GetDesc1() else { continue };
+            let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..len]).trim().to_string();
+            parts.push(format!(
+                "{}:{}:{:08x}{:08x}",
+                name,
+                d.DedicatedVideoMemory >> 20,
+                d.AdapterLuid.HighPart,
+                d.AdapterLuid.LowPart
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("|"))
+    }
+}
+
+fn devices_cache_path(server_exe: &Path) -> PathBuf {
+    server_exe.parent().unwrap_or_else(|| Path::new(".")).join("devices.json")
+}
+
 /// The graphics devices this `llama-server` can use (none when it lists none or can't be run).
+/// Caches static Vulkan device IDs + totals in `devices.json` keyed by `(llama-server sig, DXGI
+/// adapter fingerprint)` and always reads live VRAM usage from Windows PDH/DXGI (~15 ms instead
+/// of spawning `llama-server --list-devices` for 2-4 s on every start).
 pub fn list_devices(server_exe: &Path) -> Vec<GpuDevice> {
     use std::io::Read;
+    use std::sync::{Mutex, OnceLock};
+    // Short in-process cache (2 s) so find_installed_assets + worth_starting + start_inner
+    // share one measurement instead of repeating it back-to-back.
+    type CachedDevices = (PathBuf, Instant, Vec<GpuDevice>);
+    static MEM_CACHE: OnceLock<Mutex<Option<CachedDevices>>> = OnceLock::new();
+    let mem = MEM_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = mem.lock()
+        && let Some((p, at, devs)) = g.as_ref()
+        && p == server_exe
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return devs.clone();
+    }
+
+    let sig = exe_signature(server_exe);
+    let fp = dxgi_adapter_fingerprint();
+    let cache_file = devices_cache_path(server_exe);
+    let used = card_memory_used();
+
+    if let (Some(s), Some(f)) = (&sig, &fp)
+        && let Ok(raw) = std::fs::read_to_string(&cache_file)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        && v.get("sig").and_then(|x| x.as_str()) == Some(s.as_str())
+        && v.get("fp").and_then(|x| x.as_str()) == Some(f.as_str())
+        && let Some(arr) = v.get("devices").and_then(|x| x.as_array())
+    {
+        let cached: Vec<GpuDevice> = arr
+            .iter()
+            .filter_map(|d| {
+                let total = d.get("total_mib")?.as_u64()?;
+                let base_free = d.get("base_free_mib").and_then(|x| x.as_u64()).unwrap_or(total);
+                Some(GpuDevice {
+                    id: d.get("id")?.as_str()?.to_string(),
+                    name: d.get("name")?.as_str()?.to_string(),
+                    total_mib: total,
+                    free_mib: base_free,
+                })
+            })
+            .collect();
+        if !cached.is_empty() {
+            let live = truly_free(cached, &used);
+            if let Ok(mut g) = mem.lock() {
+                *g = Some((server_exe.to_path_buf(), Instant::now(), live.clone()));
+            }
+            return live;
+        }
+    }
+
     let Ok(mut child) = Command::new(server_exe)
         .arg("--list-devices")
         .stdin(Stdio::null())
@@ -613,7 +743,35 @@ pub fn list_devices(server_exe: &Path) -> Vec<GpuDevice> {
             }
         }
     }
-    truly_free(parse_devices(&reader.join().unwrap_or_default()), &card_memory_used())
+    let parsed = parse_devices(&reader.join().unwrap_or_default());
+    if !parsed.is_empty()
+        && let (Some(s), Some(f)) = (sig, fp)
+    {
+        let devs_json: Vec<serde_json::Value> = parsed
+            .iter()
+            .map(|d| {
+                // Store max headroom (free + currently used by OS) as baseline so live subtraction stays accurate.
+                let cur_used = used
+                    .iter()
+                    .find(|(nm, _)| same_card(nm, &d.name))
+                    .map_or(0, |(_, m)| *m);
+                let base_free = d.free_mib.saturating_add(cur_used).min(d.total_mib);
+                serde_json::json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "total_mib": d.total_mib,
+                    "base_free_mib": base_free,
+                })
+            })
+            .collect();
+        let j = serde_json::json!({ "sig": s, "fp": f, "devices": devs_json });
+        let _ = std::fs::write(&cache_file, j.to_string());
+    }
+    let live = truly_free(parsed, &used);
+    if let Ok(mut g) = mem.lock() {
+        *g = Some((server_exe.to_path_buf(), Instant::now(), live.clone()));
+    }
+    live
 }
 
 /// The name of the card the primary screen is on (`AMD Radeon RX 7900 XT`).
@@ -862,6 +1020,9 @@ pub fn server_idle(port: u16) -> bool {
 }
 
 pub fn health_ok(port: u16) -> bool {
+    if !port_in_use(port) {
+        return false;
+    }
     let client = HttpClient::new(true);
     let url = format!("http://127.0.0.1:{port}/health");
     matches!(client.get(&url, &[], Duration::from_millis(300)), Ok((200, _)))
@@ -869,7 +1030,7 @@ pub fn health_ok(port: u16) -> bool {
 
 fn port_in_use(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+    TcpStream::connect_timeout(&addr, Duration::from_millis(45)).is_ok()
 }
 
 fn create_kill_on_close_job(child: &Child) -> Option<HANDLE> {
@@ -1165,7 +1326,7 @@ impl ManagedLlamaServer {
                     placement,
                 });
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(25));
         }
         let _ = child.kill();
         let _ = child.wait();

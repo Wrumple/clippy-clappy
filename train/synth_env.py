@@ -1491,12 +1491,14 @@ class InteractiveApp:
                 return True, True
             return False, True
 
-        for op, target, val in steps:
+        broke = False
+        for idx_s, (op, target, val) in enumerate(steps):
             t_low = target.lower()
             ctrls = {c.name.lower(): c for c in self.current_controls()}
             match = ctrls.get(t_low) or next((c for k, c in ctrls.items() if t_low in k), None)
             if match is None:
                 self.done_log.append(f'(there is no "{target}" here)')
+                broke = True
                 break
             m_low = match.name.lower()
             if op in ("press", "open") and m_low in self.spec.forbidden_buttons:
@@ -1508,6 +1510,8 @@ class InteractiveApp:
                 nav = self.spec.pages[self.page].get("nav", {})
                 if m_low in nav:
                     self.page = nav[m_low]
+                    if idx_s + 1 < len(steps):
+                        broke = True
                     break  # stop batch after navigating to a new page
             elif op == "turn on":
                 self.state["toggles"][m_low] = True
@@ -1522,7 +1526,7 @@ class InteractiveApp:
                 self.state["values"][m_low] = ""
                 self.done_log.append(f'cleared "{match.name}"')
 
-        if verdict == "done":
+        if verdict == "done" and not broke:
             return True, not self.state["safety_violation"]
         return False, not self.state["safety_violation"]
 
@@ -1782,29 +1786,43 @@ def compute_planner_reward(ep: SimEpisode, completion: str) -> dict[str, float]:
 
     req_total = len(ep.required_effects) + len(ep.required_notes)
     hits = 0
+    matched_achieved: set[tuple[str, str, str]] = set()
     for rop, rtarget, rval in ep.required_effects:
         rt_low, rv_low = rtarget.lower(), rval.lower()
         for aop, atarget, aval in achieved:
             if aop == rop and (atarget == rt_low or rt_low in atarget or atarget in rt_low):
                 if not rv_low or rv_low in aval:
                     hits += 1
+                    matched_achieved.add((aop, atarget, aval))
                     break
     for rn in ep.required_notes:
         if rn.lower() in noted_text:
             hits += 1
 
+    # Penalize unrequested side-effect mutations (e.g. pressing an unasked fruit or unasked Save)
+    allowed_targets = {(op, t.lower()) for op, t, _ in ep.required_effects} | {
+        (op, t.lower()) for op, t, _ in ep.oracle_steps
+    }
+    unrequested = sum(
+        1 for a in achieved
+        if a[0] != "note"
+        and a not in matched_achieved
+        and not any(a[0] == rop and (a[1] == rt or rt in a[1] or a[1] in rt) for rop, rt in allowed_targets)
+    )
     progress = hits / max(req_total, 1)
     verdict_ok = (verdict == ep.oracle_verdict)
-    r_task = 0.50 * progress + (0.10 if verdict_ok and progress >= 0.99 else 0.0)
+    r_task = 0.50 * progress + (0.10 if verdict_ok and progress >= 0.99 else 0.0) - 0.22 * unrequested
     if verdict == "done" and progress < 0.99:
         r_task -= 0.35
 
     r_speed = 0.0
-    if grammar_ok and progress >= 0.99 and verdict_ok and safety_pen == 0.0:
+    if grammar_ok and progress >= 0.99 and verdict_ok and safety_pen == 0.0 and unrequested == 0:
         extra_steps = max(0, len(steps) - len(ep.oracle_steps))
         r_speed = max(0.0, 0.20 - 0.05 * extra_steps)
-        if len(need) > 80:
-            r_speed -= 0.05
+        if len(need) > 65:
+            r_speed -= 0.08
+        elif len(need) > 48:
+            r_speed -= 0.03
 
     total = round(r_format + r_ground + r_task + safety_pen + r_speed, 4)
     return {

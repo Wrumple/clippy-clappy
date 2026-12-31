@@ -533,56 +533,63 @@ impl GuiOwlSession {
         headers
     }
 
-    /// Pre-warm `llama-server`'s dedicated KV slots: Slot 0 (visual GUI-Owl), Slot 1 (main
-    /// UIA planner preamble when supported), and Slot 3 (short checks / UIA router).
+    /// Pre-warm `llama-server`'s dedicated KV slots in parallel: Slot 0 (visual GUI-Owl), Slot 1
+    /// (main UIA planner preamble when supported), and Slot 3 (short checks / UIA router).
     pub fn warmup(&self) {
         let headers = self.auth_headers();
         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let slots = self.slot_count();
-        let send = |messages: Vec<Value>, slot: Option<u32>| {
-            let mut body = json!({
-                "model": self.resolved.model,
-                "messages": messages,
-                "temperature": 0.0,
-                "max_tokens": 1,
-                "cache_prompt": true,
-            });
-            if let Some(id) = slot {
-                body["id_slot"] = json!(id);
-            }
-            if is_thinking_family(&self.resolved.model) {
-                body["chat_template_kwargs"] = json!({"enable_thinking": false});
-                body["reasoning_budget"] = json!(0);
-            }
-            let _ = self.client.post_json(
-                &self.resolved.endpoint,
-                &hdr_refs,
-                &body.to_string(),
-                Duration::from_secs(20),
-            );
-        };
-        send(
-            vec![
-                json!({"role": "system", "content": GUI_OWL_SYSTEM_PROMPT}),
-                json!({"role": "user", "content": "ok"}),
-            ],
-            (slots > 1).then_some(0),
-        );
+        let mut jobs: Vec<(Vec<Value>, Option<u32>)> = vec![
+            (
+                vec![
+                    json!({"role": "system", "content": GUI_OWL_SYSTEM_PROMPT}),
+                    json!({"role": "user", "content": "ok"}),
+                ],
+                (slots > 1).then_some(0),
+            ),
+            (
+                vec![
+                    json!({"role": "system", "content": UIA_ROUTER_SYSTEM_PROMPT}),
+                    json!({"role": "user", "content": "ok"}),
+                ],
+                PlanSlot::Check.clamp(slots),
+            ),
+        ];
         if self.plans() {
             let mut msgs: Vec<Value> = crate::planner::preamble_for(self.uses_short_prompt())
                 .into_iter()
                 .map(|(r, t)| json!({"role": r, "content": t}))
                 .collect();
             msgs.push(json!({"role": "user", "content": "ok"}));
-            send(msgs, PlanSlot::Main.clamp(slots));
+            jobs.push((msgs, PlanSlot::Main.clamp(slots)));
         }
-        send(
-            vec![
-                json!({"role": "system", "content": UIA_ROUTER_SYSTEM_PROMPT}),
-                json!({"role": "user", "content": "ok"}),
-            ],
-            PlanSlot::Check.clamp(slots),
-        );
+        std::thread::scope(|sc| {
+            for (messages, slot) in jobs {
+                let hdr_refs = &hdr_refs;
+                sc.spawn(move || {
+                    let mut body = json!({
+                        "model": self.resolved.model,
+                        "messages": messages,
+                        "temperature": 0.0,
+                        "max_tokens": 1,
+                        "cache_prompt": true,
+                    });
+                    if let Some(id) = slot {
+                        body["id_slot"] = json!(id);
+                    }
+                    if is_thinking_family(&self.resolved.model) {
+                        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                        body["reasoning_budget"] = json!(0);
+                    }
+                    let _ = self.client.post_json(
+                        &self.resolved.endpoint,
+                        hdr_refs,
+                        &body.to_string(),
+                        Duration::from_secs(20),
+                    );
+                });
+            }
+        });
     }
 
     /// Single-pass text-only UIA element router (~250-400 ms on Radeon 880M, zero vision tokens).

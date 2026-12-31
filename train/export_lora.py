@@ -32,6 +32,7 @@ def find_converter(explicit: Path | None) -> Path:
     if explicit and explicit.is_file():
         return explicit
     candidates = [
+        Path(r"X:\AI\clippy-clappy\tools\llama.cpp\convert_lora_to_gguf.py"),
         Path.home() / "SiegeVault-AI" / "convert" / "llama.cpp-b13494" / "convert_lora_to_gguf.py",
         Path.home() / "llama.cpp" / "convert_lora_to_gguf.py",
         ROOT.parent / "llama.cpp" / "convert_lora_to_gguf.py",
@@ -44,6 +45,7 @@ def find_converter(explicit: Path | None) -> Path:
 
 def find_convert_python() -> str:
     for p in (
+        Path(r"X:\AI\clippy-clappy\train-venv\Scripts\python.exe"),
         Path(r"Z:\clippy-train-venv\Scripts\python.exe"),
         Path.home() / "SiegeVault-AI" / "convert" / "venv" / "Scripts" / "python.exe",
     ):
@@ -53,15 +55,40 @@ def find_convert_python() -> str:
 
 
 def export_lora(lora_dir: Path, out_file: Path, base_model: str, converter: Path | None, outtype: str, install: bool) -> None:
+    import tempfile
+
     script = find_converter(converter)
     py = find_convert_python()
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [py, str(script), str(lora_dir), "--outfile", str(out_file), "--outtype", outtype]
-    if base_model:
-        cmd += ["--base", base_model]
-    print("Running:", " ".join(cmd))
-    env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
-    subprocess.run(cmd, env=env, check=True)
+    tmp_ctx = None
+    effective_base = base_model
+    # If base_model is a local FP8/quantized HF dir, provide a tiny config-only copy without
+    # `quantization_config` so convert_lora_to_gguf.py inspects clean architecture hparams.
+    if base_model and Path(base_model).is_dir():
+        bdir = Path(base_model)
+        cfg_file = bdir / "config.json"
+        if cfg_file.is_file():
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if "quantization_config" in raw:
+                tmp_ctx = tempfile.TemporaryDirectory()
+                tdir = Path(tmp_ctx.name)
+                raw.pop("quantization_config", None)
+                (tdir / "config.json").write_text(json.dumps(raw, indent=2), encoding="utf-8")
+                for extra in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.json", "generation_config.json"):
+                    src = bdir / extra
+                    if src.is_file():
+                        shutil.copy2(src, tdir / extra)
+                effective_base = str(tdir)
+    try:
+        cmd = [py, str(script), str(lora_dir), "--outfile", str(out_file), "--outtype", outtype]
+        if effective_base:
+            cmd += ["--base", effective_base]
+        print("Running:", " ".join(cmd))
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+        subprocess.run(cmd, env=env, check=True)
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
     print(f"Exported GGUF LoRA: {out_file} ({out_file.stat().st_size / (1024 * 1024):.1f} MiB)")
     if install:
         dest = Path(os.environ.get("LOCALAPPDATA", "")) / "ClippyClappy" / "models" / out_file.name

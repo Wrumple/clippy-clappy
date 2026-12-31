@@ -188,9 +188,16 @@ pub fn start_local_server_detached(lora: Option<&std::path::Path>) -> Result<(),
     srv.detach();
     // Pre-warm Slot 0 (vision) + Slot 1 (planner.txt) right after boot so the first command hits
     // a hot KV cache instead of paying cold prefill.
+    let lora_note = assets
+        .lora_gguf
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|n| format!(" + lora:{n}"))
+        .unwrap_or_default();
     let resolved = ResolvedBackend {
         kind: BackendKind::Local,
-        label: format!("llama.cpp ({model})"),
+        label: format!("llama.cpp ({model}{lora_note})"),
         endpoint,
         model,
         api_key: None,
@@ -859,7 +866,11 @@ pub fn execute_task_events(
     let Some(claude) = keep.0.as_mut() else { return Err("Claude is not there".into()) };
     let mut held: Option<String> = None;
     let mut acted = false;
-    if !(is_hard(prompt) || is_question(prompt)) {
+    // When a specialist Clippy Clappy RL model is active (`uses_short_prompt`), let it handle even
+    // long form/multi-step prompts locally first — mid-flight `SessionBrain` subsidy rescues any
+    // hard turn cleanly with far fewer cloud calls and lower latency. Only world questions bypass.
+    let bypass_to_claude = is_question(prompt) || (is_hard(prompt) && !session.uses_short_prompt());
+    if !bypass_to_claude {
         let mut listen = |ev: TaskEvent| match ev {
             TaskEvent::Blocked(why) if !acted && another_may(&why) => held = Some(why),
             ev => {
@@ -2153,10 +2164,14 @@ fn is_about_looks(task: &str) -> bool {
 struct SessionBrain<'a> {
     primary: &'a mut dyn VisionModelSession,
     escalate: Option<Box<dyn VisionModelSession>>,
-    /// The stronger model was needed once in this task: it sees the rest of it through.
+    /// Consecutive/repeated local failures in the current window part: 1st rescue hands back to
+    /// the fast local model; 2nd failure in the same part lets the stronger model finish that part.
+    local_failures: u8,
     taken_over: bool,
+    subsidy_calls: u32,
     short_prompt: bool,
     recorded: Option<Vec<rl::PlannerTurnRecord>>,
+    subsidy_pairs: Vec<rl::PlannerTurnRecord>,
 }
 
 impl planner::Brain for SessionBrain<'_> {
@@ -2168,7 +2183,17 @@ impl planner::Brain for SessionBrain<'_> {
         self.short_prompt
     }
 
+    fn reset_part(&mut self) {
+        self.local_failures = 0;
+        self.taken_over = false;
+    }
+
     fn says_yes(&mut self, messages: &[(&str, &str)]) -> Option<bool> {
+        if self.taken_over
+            && let Some(ans) = self.escalate_says_yes(messages)
+        {
+            return Some(ans);
+        }
         let said = self
             .primary
             .plan_in(messages, r#"root ::= "yes" | "no""#, PlanSlot::Check)?
@@ -2176,14 +2201,31 @@ impl planner::Brain for SessionBrain<'_> {
         Some(said.trim().eq_ignore_ascii_case("yes"))
     }
 
+    fn escalate_says_yes(&mut self, messages: &[(&str, &str)]) -> Option<bool> {
+        let said = self
+            .escalate
+            .as_ref()?
+            .plan_in(messages, r#"root ::= "yes" | "no""#, PlanSlot::Check)?
+            .ok()?;
+        self.subsidy_calls += 1;
+        Some(said.trim().eq_ignore_ascii_case("yes"))
+    }
+
     fn split(&mut self, messages: &[(&str, &str)], grammar: &str) -> Option<String> {
         self.primary.plan_in(messages, grammar, PlanSlot::Split)?.ok()
     }
 
+    fn escalate_split(&mut self, messages: &[(&str, &str)], grammar: &str) -> Option<String> {
+        let said = self.escalate.as_ref()?.plan_in(messages, grammar, PlanSlot::Split)?.ok()?;
+        self.subsidy_calls += 1;
+        Some(said)
+    }
+
     fn answer(&mut self, messages: &[(&str, &str)]) -> Result<String, String> {
         if self.taken_over
-            && let Some(Ok(said)) = self.escalate(messages)
+            && let Some(Ok(said)) = self.escalate.as_ref().and_then(|e| e.plan_in(messages, planner::GRAMMAR, PlanSlot::Main))
         {
+            self.subsidy_calls += 1;
             return Ok(said);
         }
         self.primary
@@ -2193,7 +2235,15 @@ impl planner::Brain for SessionBrain<'_> {
 
     fn escalate(&mut self, messages: &[(&str, &str)]) -> Option<Result<String, String>> {
         let said = self.escalate.as_ref()?.plan_in(messages, planner::GRAMMAR, PlanSlot::Main);
-        self.taken_over = matches!(said, Some(Ok(_)));
+        if matches!(said, Some(Ok(_))) {
+            self.subsidy_calls += 1;
+            self.local_failures = self.local_failures.saturating_add(1);
+            // Subsidize-then-hand-back: 1st rescue fixes the hard turn and returns control to the
+            // fast local RL model; 2nd failure in the same part hands the rest of that part over.
+            if self.local_failures >= 2 {
+                self.taken_over = true;
+            }
+        }
         said
     }
 
@@ -2203,9 +2253,31 @@ impl planner::Brain for SessionBrain<'_> {
                 kind: kind.to_string(),
                 prompt: prompt.to_string(),
                 answer: answer.to_string(),
+                local_attempt: None,
                 latency_ms,
             });
         }
+    }
+
+    fn on_subsidy(
+        &mut self,
+        kind: &str,
+        prompt: &str,
+        local_attempt: &str,
+        subsidy_answer: &str,
+        latency_ms: u128,
+    ) {
+        let rec = rl::PlannerTurnRecord {
+            kind: kind.to_string(),
+            prompt: prompt.to_string(),
+            answer: subsidy_answer.to_string(),
+            local_attempt: Some(local_attempt.to_string()),
+            latency_ms,
+        };
+        if let Some(log) = &mut self.recorded {
+            log.push(rec.clone());
+        }
+        self.subsidy_pairs.push(rec);
     }
 }
 
@@ -2362,9 +2434,12 @@ fn run_planner(
     let mut brain = SessionBrain {
         primary: session,
         escalate: escalate_sess,
+        local_failures: 0,
         taken_over: false,
+        subsidy_calls: 0,
         short_prompt,
         recorded: (cfg.record_rl && !cfg.dry_run).then(Vec::new),
+        subsidy_pairs: Vec::new(),
     };
     let mut first_ms = None;
     let start_window = if background {
@@ -2397,6 +2472,11 @@ fn run_planner(
             planner::End::Stopped(_) => ("stopped", false),
         };
         rl::record_planner_episode(task, &model_label, &turns, &out.done, outcome_kind, ok, ms, false);
+    } else if !cfg.dry_run && out.end == planner::End::Done && !brain.subsidy_pairs.is_empty() {
+        rl::record_subsidy_pairs(task, &model_label, &brain.subsidy_pairs, false);
+    }
+    if brain.subsidy_calls > 0 {
+        eprintln!("[subsidy] {} turns", brain.subsidy_calls);
     }
     eprintln!("[plan] {} steps, {} questions, first step {} ms, all {ms} ms", out.done.len(), out.turns, first_ms.unwrap_or(0));
     let said = out.done.iter().map(|d| sentence(d)).collect::<Vec<_>>().join(". ");
@@ -2428,17 +2508,32 @@ fn sentence(s: &str) -> String {
 }
 
 /// One task in one window, wherever that window is and with the pointer left to its owner
-/// (`--window`).
+/// (`--window`). When `--ask-claude` is set, uses local RL planning first with live Sonnet
+/// intelligence subsidy on hard splits/stuck turns, and falls back to Claude if no local model fits.
 fn run_in_window(cfg: &RunConfig, prompt: &str) -> Result<(), String> {
     let mut session = crate::providers::lazy::LazySession::new(cfg.clone());
-    session.ensure()?;
-    if !session.plans() {
-        return Err("--window needs a model that plans (e.g. Qwen4-35B-A3B, Qwen3.5, GUI-Owl-1.5-8B, Qwen3-VL-8B, or a cloud model)".into());
-    }
     let takeover = TakeoverWatch::start()?;
     let _task = takeover.handle().task();
     let ov = OverlayHandle::disabled();
     let monitor = monitors().first().map(|m| m.rect).unwrap_or_default();
+    if let Err(err) = session.ensure() {
+        if cfg.ask_claude && cfg.backend != BackendKind::ClaudeCode && providers::claude_cli::program().is_some() {
+            let mut claude = ClaudeCliSession::new(cfg.escalate_model.as_deref());
+            return run_planner(cfg, prompt, &mut claude, monitor, &takeover.handle(), &ov, None, true, &mut |_| {})
+                .unwrap_or_else(|| Err("Can't do that here".into()))
+                .map(|_| ());
+        }
+        return Err(err);
+    }
+    if !session.plans() {
+        if cfg.ask_claude && cfg.backend != BackendKind::ClaudeCode && providers::claude_cli::program().is_some() {
+            let mut claude = ClaudeCliSession::new(cfg.escalate_model.as_deref());
+            return run_planner(cfg, prompt, &mut claude, monitor, &takeover.handle(), &ov, None, true, &mut |_| {})
+                .unwrap_or_else(|| Err("Can't do that here".into()))
+                .map(|_| ());
+        }
+        return Err("--window needs a model that plans (e.g. Qwen4-35B-A3B, Qwen3.5, GUI-Owl-1.5-8B, Qwen3-VL-8B, or a cloud model)".into());
+    }
     run_planner(cfg, prompt, &mut session, monitor, &takeover.handle(), &ov, None, true, &mut |_| {})
         .unwrap_or_else(|| Err("Can't do that here".into()))
         .map(|_| ())

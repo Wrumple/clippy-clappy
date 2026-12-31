@@ -288,10 +288,11 @@ pub trait VisionModelSession {
     }
 }
 
-/// Fast 150 ms TCP probe so discovery never stalls when no local server is running.
+/// Fast 45 ms loopback TCP probe (listening loopback sockets answer in <1 ms) so discovery never
+/// stalls waiting for closed ports.
 fn tcp_alive(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    TcpStream::connect_timeout(&addr, Duration::from_millis(45)).is_ok()
 }
 
 fn pick_best_vision_model(models: &[String]) -> Option<String> {
@@ -595,11 +596,17 @@ pub fn resolve_backend(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
 }
 
 fn resolve_local(cfg: &RunConfig) -> Result<ResolvedBackend, String> {
-    let servers = discover_local_servers();
-    let srv = servers.into_iter().next().ok_or_else(|| {
-        "no local model server found on 127.0.0.1 (Ollama :11434, llama.cpp :8080/:8081, LM Studio :1234, vLLM :8000)"
-            .to_string()
-    })?;
+    // Fast path (~1-2 ms): check Clippy Clappy's own managed llama-server port (8080) first so
+    // `--once` never stalls waiting for closed loopback ports on Ollama/LM Studio/vLLM.
+    let srv = if let Some(fast) = probe_local_server("llama.cpp", 8080) {
+        fast
+    } else {
+        let servers = discover_local_servers();
+        servers.into_iter().next().ok_or_else(|| {
+            "no local model server found on 127.0.0.1 (Ollama :11434, llama.cpp :8080/:8081, LM Studio :1234, vLLM :8000)"
+                .to_string()
+        })?
+    };
     let model = cfg
         .model
         .clone()
