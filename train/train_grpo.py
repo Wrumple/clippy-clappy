@@ -445,14 +445,15 @@ def main() -> None:
             skipped += 1
             if a.target_updates <= 0:
                 sched.step()
-            if step % 20 == 0 or step == a.max_steps:
+            if step == 1 or step % 5 == 0 or step == a.max_steps:
                 w = min(len(rolling_rewards), 20)
                 print(
                     f"[GRPO {step:4d}/{a.max_steps} upd={updates}] (flat) roll20_r={sum(rolling_rewards[-w:])/w:.3f} "
                     f"safe={100*sum(rolling_safe[-w:])/w:.1f}% fmt={100*sum(rolling_fmt[-w:])/w:.1f}% "
-                    f"task={sum(rolling_task[-w:])/w:.3f} skipped={skipped}",
+                    f"task={sum(rolling_task[-w:])/w:.3f} skipped={skipped} dt={time.perf_counter()-t_log:.1f}s",
                     flush=True,
                 )
+                t_log = time.perf_counter()
             continue
 
         adv = ((rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-4)).clamp(-3.0, 3.0)

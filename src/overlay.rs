@@ -51,6 +51,9 @@ impl StatusMode {
     }
 }
 
+/// One polyline stroke: `(points, rgb, logical_width_px)`.
+pub type InkStroke = (Vec<(i32, i32)>, (u8, u8, u8), f32);
+
 #[derive(Clone, Debug)]
 pub enum Shape {
     Box {
@@ -85,6 +88,35 @@ pub enum Shape {
         k: f32,
         at: (f32, f32),
     },
+    /// Floating Skydive-style on-screen text or sticky note card anchored at `(x, y)` (center).
+    Text {
+        text: String,
+        x: i32,
+        y: i32,
+        size_px: f32,
+        rgb: (u8, u8, u8),
+        card: bool,
+    },
+    /// Numbered step badge + pill callout + animated curved arrow pointing at `anchor`.
+    Callout {
+        anchor: Rect,
+        from: (i32, i32),
+        text: String,
+        number: Option<u32>,
+        rgb: (u8, u8, u8),
+    },
+    /// Multi-step animated Skydive workflow / flowchart diagram inside `area`.
+    Workflow {
+        title: String,
+        steps: Vec<String>,
+        area: Rect,
+        rgb: (u8, u8, u8),
+    },
+    /// Arbitrary multi-stroke vector paths drawn stroke-by-stroke on the overlay.
+    Polyline {
+        strokes: Vec<InkStroke>,
+        label: Option<String>,
+    },
 }
 
 impl Shape {
@@ -93,6 +125,10 @@ impl Shape {
         match self {
             Shape::Mark { .. } => MARK_MS,
             Shape::Drawing { scene, .. } => scene.takes_ms(),
+            Shape::Text { .. } => 140.0,
+            Shape::Callout { .. } => 300.0,
+            Shape::Workflow { steps, .. } => 360.0 + 110.0 * steps.len().min(8) as f32,
+            Shape::Polyline { .. } => 360.0,
             _ => 0.0,
         }
     }
@@ -822,6 +858,70 @@ fn caption_ttl(text: &str) -> Duration {
     Duration::from_millis(ms.clamp(3_000, 12_000))
 }
 
+/// Word-wrap `text` into lines that fit within `max_w` pixels at `px_size` (capped at `max_lines`).
+fn wrap_lines(raster: Option<&TextRaster>, text: &str, px_size: f32, max_w: i32, max_lines: usize) -> Vec<String> {
+    let measure = |s: &str| -> i32 {
+        raster.map_or_else(|| (s.chars().count() as f32 * px_size * 0.56) as i32, |r| r.measure_width(s, px_size))
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.lines() {
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if !cur.is_empty() && measure(&cand) > max_w {
+                lines.push(cur);
+                cur = word.to_string();
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+        }
+    }
+    if lines.is_empty() && !text.is_empty() {
+        lines.push(text.to_string());
+    }
+    lines
+}
+
+/// Draw a subtle glass card (`fill` + colored accent bar + rim) with optional rounded corners.
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_card(
+    pm: &mut PixmapMut<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    rgb: (u8, u8, u8),
+    alpha: f32,
+    scale: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    // Soft drop shadow
+    if let Some(sh) = rounded_rect(x + 2.0 * scale, y + 4.0 * scale, w, h, r) {
+        let mut sp = Paint { anti_alias: true, ..Paint::default() };
+        sp.set_color(bgra(0, 0, 0, (115.0 * a) as u8));
+        pm.fill_path(&sh, &sp, FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(p) = rounded_rect(x, y, w, h, r) {
+        let mut fill = Paint { anti_alias: true, ..Paint::default() };
+        fill.set_color(bgra(15, 19, 28, (236.0 * a) as u8));
+        pm.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
+        let mut rim = Paint { anti_alias: true, ..Paint::default() };
+        rim.set_color(bgra(rgb.0, rgb.1, rgb.2, (195.0 * a) as u8));
+        let st = Stroke { width: (1.75 * scale).max(1.5), ..Stroke::default() };
+        pm.stroke_path(&p, &rim, &st, Transform::identity(), None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_annotations(
     buf: &mut [u8],
@@ -837,7 +937,10 @@ fn draw_annotations(
     buf.fill(0);
     let (ox, oy) = origin;
     type LabelTag = (i32, i32, String, (u8, u8, u8));
+    /// Deferred rich text draws executed after vector fills (`x, y, max_w, box_h, text, px_size, rgb`).
+    type RichText = (i32, i32, i32, i32, String, f32, (u8, u8, u8));
     let mut labels: Vec<LabelTag> = Vec::new();
+    let mut rich_texts: Vec<RichText> = Vec::new();
     if let Some(mut pm) = PixmapMut::from_bytes(buf, w as u32, h as u32) {
         for ls in shapes {
             let (age, alpha) = (ls.age_ms(now), ls.alpha(now));
@@ -953,6 +1056,295 @@ fn draw_annotations(
                         labels.push((from.0 - ox, from.1 - oy - (30.0 * scale) as i32, lbl.clone(), *rgb));
                     }
                 }
+                Shape::Text { text, x, y, size_px, rgb, card } => {
+                    let appear = ink::ease((age / 140.0).min(1.0)) * alpha;
+                    let fs = (*size_px * scale).clamp(14.0, 96.0);
+                    let max_text_w = ((w as f32 * 0.62).clamp(240.0 * scale, 760.0 * scale)) as i32;
+                    let lines = wrap_lines(raster, text, fs, max_text_w, 5);
+                    let line_h = (fs * 1.32).round() as i32;
+                    let widest = lines
+                        .iter()
+                        .map(|l| raster.map_or((l.len() as f32 * fs * 0.56) as i32, |r| r.measure_width(l, fs)))
+                        .max()
+                        .unwrap_or(60)
+                        .min(max_text_w);
+                    let pad_x = (18.0 * scale).round() as i32;
+                    let pad_y = (12.0 * scale).round() as i32;
+                    let bar_w = if *card { (5.0 * scale).round() as i32 } else { 0 };
+                    let cw = widest + pad_x * 2 + bar_w + (6.0 * scale) as i32;
+                    let ch = lines.len() as i32 * line_h + pad_y * 2;
+                    let cx = (x - ox - cw / 2).clamp(8, (w - cw - 8).max(8));
+                    let cy = (y - oy - ch / 2).clamp(8, (h - ch - 8).max(8));
+                    if *card {
+                        draw_glass_card(&mut pm, cx as f32, cy as f32, cw as f32, ch as f32, 12.0 * scale, *rgb, appear, scale);
+                        if let Some(bar) = rounded_rect(
+                            (cx + (6.0 * scale) as i32) as f32,
+                            (cy + (8.0 * scale) as i32) as f32,
+                            bar_w as f32,
+                            (ch - (16.0 * scale) as i32).max(8) as f32,
+                            2.5 * scale,
+                        ) {
+                            let mut bp = Paint { anti_alias: true, ..Paint::default() };
+                            bp.set_color(bgra(rgb.0, rgb.1, rgb.2, (255.0 * appear) as u8));
+                            pm.fill_path(&bar, &bp, FillRule::Winding, Transform::identity(), None);
+                        }
+                    } else if let Some(p) = rounded_rect(cx as f32, cy as f32, cw as f32, ch as f32, 10.0 * scale) {
+                        let mut sh = Paint { anti_alias: true, ..Paint::default() };
+                        sh.set_color(bgra(10, 14, 22, (165.0 * appear) as u8));
+                        pm.fill_path(&p, &sh, FillRule::Winding, Transform::identity(), None);
+                    }
+                    let txt_rgb = if *card { (248, 250, 252) } else { *rgb };
+                    for (i, ln) in lines.into_iter().enumerate() {
+                        rich_texts.push((
+                            cx + pad_x + bar_w + (4.0 * scale) as i32,
+                            cy + pad_y + i as i32 * line_h,
+                            widest + 8,
+                            line_h,
+                            ln,
+                            fs,
+                            txt_rgb,
+                        ));
+                    }
+                }
+                Shape::Callout { anchor, from, text, number, rgb } => {
+                    let share = ink::ease((age / 300.0).min(1.0));
+                    // Highlight box around anchor
+                    let ar = Rect::new(anchor.l - ox, anchor.t - oy, anchor.r - ox, anchor.b - oy);
+                    if let Some(bp) = rounded_rect(
+                        ar.l as f32 - 4.0 * scale,
+                        ar.t as f32 - 4.0 * scale,
+                        ar.w().max(12) as f32 + 8.0 * scale,
+                        ar.h().max(12) as f32 + 8.0 * scale,
+                        8.0 * scale,
+                    ) {
+                        let mut fill = Paint { anti_alias: true, ..Paint::default() };
+                        fill.set_color(bgra(rgb.0, rgb.1, rgb.2, (36.0 * share * alpha) as u8));
+                        pm.fill_path(&bp, &fill, FillRule::Winding, Transform::identity(), None);
+                        let mut rim = Paint { anti_alias: true, ..Paint::default() };
+                        rim.set_color(bgra(rgb.0, rgb.1, rgb.2, (245.0 * share * alpha) as u8));
+                        let st = Stroke { width: 2.5 * scale, ..Stroke::default() };
+                        pm.stroke_path(&bp, &rim, &st, Transform::identity(), None);
+                    }
+                    // Curved hand-drawn arrow from pill origin to anchor
+                    let (lines, width) = mark_lines(Mark::Arrow, *anchor, Some(*from), scale);
+                    let mut pb = PathBuilder::new();
+                    let shaft_share = (share * 1.25).min(1.0);
+                    for (i, l) in lines.iter().enumerate() {
+                        let q = if i == 0 { shaft_share } else { ((share - 0.8) * 5.0).clamp(0.0, 1.0) };
+                        if q <= 0.0 { continue; }
+                        for (n, (px, py)) in ink::part_of_line(l, q).into_iter().enumerate() {
+                            let (px, py) = (px - ox as f32, py - oy as f32);
+                            if n == 0 { pb.move_to(px, py) } else { pb.line_to(px, py) }
+                        }
+                    }
+                    if let Some(p) = pb.finish() {
+                        let mut halo = Paint { anti_alias: true, ..Paint::default() };
+                        halo.set_color(bgra(255, 255, 255, (195.0 * alpha) as u8));
+                        let mut ink_p = Paint { anti_alias: true, ..Paint::default() };
+                        ink_p.set_color(bgra(rgb.0, rgb.1, rgb.2, (255.0 * alpha) as u8));
+                        let st_h = Stroke { width: (width + 2.5) * scale, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                        let st_i = Stroke { width: (width - 0.5).max(3.0) * scale, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                        pm.stroke_path(&p, &halo, &st_h, Transform::identity(), None);
+                        pm.stroke_path(&p, &ink_p, &st_i, Transform::identity(), None);
+                    }
+                    // Pill card with optional numbered badge at `from`
+                    let fs = 14.5 * scale;
+                    let tw = raster.map_or((text.len() as f32 * fs * 0.56) as i32, |r| r.measure_width(text, fs)).min((300.0 * scale) as i32);
+                    let badge_w = if number.is_some() { (30.0 * scale).round() as i32 } else { 0 };
+                    let pad_x = (12.0 * scale).round() as i32;
+                    let cw = tw + pad_x * 2 + badge_w + 4;
+                    let ch = (34.0 * scale).round() as i32;
+                    let cx = (from.0 - ox - cw / 2).clamp(6, (w - cw - 6).max(6));
+                    let cy = (from.1 - oy - ch / 2).clamp(6, (h - ch - 6).max(6));
+                    draw_glass_card(&mut pm, cx as f32, cy as f32, cw as f32, ch as f32, (ch as f32) * 0.5, *rgb, alpha, scale);
+                    if let Some(num) = number {
+                        let br = 11.0 * scale;
+                        let bcx = cx as f32 + pad_x as f32 + br * 0.7;
+                        let bcy = cy as f32 + ch as f32 * 0.5;
+                        if let Some(cp) = PathBuilder::from_circle(bcx, bcy, br) {
+                            let mut cp_p = Paint { anti_alias: true, ..Paint::default() };
+                            cp_p.set_color(bgra(rgb.0, rgb.1, rgb.2, (255.0 * alpha) as u8));
+                            pm.fill_path(&cp, &cp_p, FillRule::Winding, Transform::identity(), None);
+                        }
+                        rich_texts.push((
+                            (bcx - 5.0 * scale) as i32,
+                            cy,
+                            (22.0 * scale) as i32,
+                            ch,
+                            num.to_string(),
+                            13.0 * scale,
+                            (15, 23, 42),
+                        ));
+                    }
+                    rich_texts.push((
+                        cx + pad_x + badge_w,
+                        cy,
+                        tw + 8,
+                        ch,
+                        text.clone(),
+                        fs,
+                        (248, 250, 252),
+                    ));
+                }
+                Shape::Workflow { title, steps, area, rgb } => {
+                    if steps.is_empty() {
+                        continue;
+                    }
+                    let n = steps.len().min(8);
+                    let cols = if n <= 4 { n } else { n.div_ceil(2) };
+                    let rows = n.div_ceil(cols);
+                    let gap_x = (42.0 * scale).round() as i32;
+                    let gap_y = (36.0 * scale).round() as i32;
+                    let max_area_w = (area.w() as f32 * 0.86).clamp(320.0 * scale, 1180.0 * scale) as i32;
+                    let card_w = ((max_area_w - gap_x * (cols as i32 - 1)) / cols as i32).clamp((155.0 * scale) as i32, (250.0 * scale) as i32);
+                    let card_h = (82.0 * scale).round() as i32;
+                    let hdr_h = (36.0 * scale).round() as i32;
+                    let grid_w = cols as i32 * card_w + (cols as i32 - 1) * gap_x;
+                    let grid_h = rows as i32 * card_h + (rows as i32 - 1) * gap_y;
+                    let pad = (22.0 * scale).round() as i32;
+                    let panel_w = grid_w + pad * 2;
+                    let panel_h = hdr_h + (16.0 * scale) as i32 + grid_h + pad * 2;
+                    let px0 = (area.l + (area.w() - panel_w) / 2 - ox).clamp(8, (w - panel_w - 8).max(8));
+                    let py0 = (area.t + (area.h() - panel_h) / 2 - oy).clamp(8, (h - panel_h - 8).max(8));
+
+                    // Frosted backdrop panel
+                    let p_appear = ink::ease((age / 160.0).min(1.0)) * alpha;
+                    if let Some(bg_p) = rounded_rect(px0 as f32, py0 as f32, panel_w as f32, panel_h as f32, 16.0 * scale) {
+                        let mut f = Paint { anti_alias: true, ..Paint::default() };
+                        f.set_color(bgra(10, 14, 22, (226.0 * p_appear) as u8));
+                        pm.fill_path(&bg_p, &f, FillRule::Winding, Transform::identity(), None);
+                        let mut rim = Paint { anti_alias: true, ..Paint::default() };
+                        rim.set_color(bgra(rgb.0, rgb.1, rgb.2, (160.0 * p_appear) as u8));
+                        let st = Stroke { width: 1.8 * scale, ..Stroke::default() };
+                        pm.stroke_path(&bg_p, &rim, &st, Transform::identity(), None);
+                    }
+                    // Title banner
+                    let title_fs = 17.0 * scale;
+                    rich_texts.push((px0 + pad, py0 + pad / 2, panel_w - pad * 2, hdr_h, title.clone(), title_fs, *rgb));
+
+                    // Step cards & sequential animated connector arrows
+                    let step_fs = 13.5 * scale;
+                    let mut centers: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(n); // (x, y, w, h)
+                    let gx0 = px0 + pad;
+                    let gy0 = py0 + pad + hdr_h + (8.0 * scale) as i32;
+                    for (i, step_text) in steps.iter().take(n).enumerate() {
+                        let r_idx = i / cols;
+                        let c_idx = i % cols;
+                        let cx = gx0 + c_idx as i32 * (card_w + gap_x);
+                        let cy = gy0 + r_idx as i32 * (card_h + gap_y);
+                        let delay = 70.0 + i as f32 * 95.0;
+                        let a_step = ink::ease(((age - delay) / 170.0).clamp(0.0, 1.0)) * alpha;
+                        centers.push((cx as f32, cy as f32, card_w as f32, card_h as f32));
+                        if a_step <= 0.01 {
+                            continue;
+                        }
+                        draw_glass_card(&mut pm, cx as f32, cy as f32, card_w as f32, card_h as f32, 11.0 * scale, *rgb, a_step, scale);
+                        // Numbered step pill
+                        let br = 12.0 * scale;
+                        let bcx = cx as f32 + 18.0 * scale;
+                        let bcy = cy as f32 + 20.0 * scale;
+                        if let Some(cp) = PathBuilder::from_circle(bcx, bcy, br) {
+                            let mut cp_p = Paint { anti_alias: true, ..Paint::default() };
+                            cp_p.set_color(bgra(rgb.0, rgb.1, rgb.2, (255.0 * a_step) as u8));
+                            pm.fill_path(&cp, &cp_p, FillRule::Winding, Transform::identity(), None);
+                        }
+                        rich_texts.push((
+                            (bcx - 4.5 * scale) as i32,
+                            (bcy - 11.0 * scale) as i32,
+                            (20.0 * scale) as i32,
+                            (22.0 * scale) as i32,
+                            (i + 1).to_string(),
+                            13.0 * scale,
+                            (15, 23, 42),
+                        ));
+                        let wrapped = wrap_lines(raster, step_text, step_fs, card_w - (24.0 * scale) as i32, 2);
+                        let lh = (step_fs * 1.3).round() as i32;
+                        for (li, line) in wrapped.into_iter().enumerate() {
+                            rich_texts.push((
+                                cx + (12.0 * scale) as i32,
+                                cy + (36.0 * scale) as i32 + li as i32 * lh,
+                                card_w - (22.0 * scale) as i32,
+                                lh,
+                                line,
+                                step_fs,
+                                (241, 245, 249),
+                            ));
+                        }
+                    }
+                    // Connector arrows between consecutive step cards
+                    for i in 0..centers.len().saturating_sub(1) {
+                        let delay = 130.0 + i as f32 * 95.0;
+                        let q = ink::ease(((age - delay) / 170.0).clamp(0.0, 1.0));
+                        if q <= 0.01 {
+                            continue;
+                        }
+                        let (x0, y0, w0, h0) = centers[i];
+                        let (x1, y1, w1, h1) = centers[i + 1];
+                        let same_row = (y0 - y1).abs() < 4.0;
+                        let (sx, sy, tx, ty) = if same_row {
+                            (x0 + w0 + 3.0 * scale, y0 + h0 * 0.5, x1 - 5.0 * scale, y1 + h1 * 0.5)
+                        } else {
+                            (x0 + w0 * 0.5, y0 + h0 + 3.0 * scale, x1 + w1 * 0.5, y1 - 5.0 * scale)
+                        };
+                        let pts = if same_row {
+                            vec![(sx, sy), (tx, ty)]
+                        } else {
+                            let mid_y = f32::midpoint(sy, ty);
+                            vec![(sx, sy), (sx, mid_y), (tx, mid_y), (tx, ty)]
+                        };
+                        let drawn = ink::part_of_line(&pts, q);
+                        let mut pb = PathBuilder::new();
+                        for (k_i, (ax, ay)) in drawn.iter().enumerate() {
+                            if k_i == 0 { pb.move_to(*ax, *ay) } else { pb.line_to(*ax, *ay) }
+                        }
+                        if q > 0.88 {
+                            let head = 9.0 * scale;
+                            let (px, py) = pts.get(pts.len().saturating_sub(2)).copied().unwrap_or((sx, sy));
+                            let ang = (ty - py).atan2(tx - px);
+                            pb.move_to(tx, ty);
+                            pb.line_to(tx + head * (ang + 2.6).cos(), ty + head * (ang + 2.6).sin());
+                            pb.move_to(tx, ty);
+                            pb.line_to(tx + head * (ang - 2.6).cos(), ty + head * (ang - 2.6).sin());
+                        }
+                        if let Some(p) = pb.finish() {
+                            let mut ap = Paint { anti_alias: true, ..Paint::default() };
+                            ap.set_color(bgra(rgb.0, rgb.1, rgb.2, (245.0 * alpha) as u8));
+                            let st = Stroke { width: 2.8 * scale, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                            pm.stroke_path(&p, &ap, &st, Transform::identity(), None);
+                        }
+                    }
+                }
+                Shape::Polyline { strokes, label } => {
+                    let q = ink::ease((age / 360.0).min(1.0));
+                    for (pts, rgb, width) in strokes {
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        let fpts: Vec<(f32, f32)> = pts.iter().map(|&(px, py)| ((px - ox) as f32, (py - oy) as f32)).collect();
+                        let drawn = ink::part_of_line(&fpts, q);
+                        let mut pb = PathBuilder::new();
+                        for (k_i, &(px, py)) in drawn.iter().enumerate() {
+                            if k_i == 0 { pb.move_to(px, py) } else { pb.line_to(px, py) }
+                        }
+                        if let Some(p) = pb.finish() {
+                            let w_px = (*width).clamp(1.5, 16.0) * scale;
+                            let mut halo = Paint { anti_alias: true, ..Paint::default() };
+                            halo.set_color(bgra(255, 255, 255, (195.0 * alpha) as u8));
+                            let mut ink_p = Paint { anti_alias: true, ..Paint::default() };
+                            ink_p.set_color(bgra(rgb.0, rgb.1, rgb.2, (255.0 * alpha) as u8));
+                            let st_h = Stroke { width: w_px + 2.5 * scale, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                            let st_i = Stroke { width: w_px, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                            pm.stroke_path(&p, &halo, &st_h, Transform::identity(), None);
+                            pm.stroke_path(&p, &ink_p, &st_i, Transform::identity(), None);
+                        }
+                    }
+                    if let Some(lbl) = label
+                        && !lbl.is_empty()
+                        && let Some(&(fx, fy)) = strokes.first().and_then(|s| s.0.first())
+                    {
+                        labels.push((fx - ox, fy - oy - (28.0 * scale) as i32, lbl.clone(), (56, 189, 248)));
+                    }
+                }
             }
         }
         for r in ripples {
@@ -979,6 +1371,9 @@ fn draw_annotations(
         }
     }
     if let Some(r) = raster {
+        for (tx, ty, max_w, box_h, txt, fs, rgb) in rich_texts {
+            r.draw_into(buf, w as usize, h as usize, tx, ty, max_w.max(12), box_h.max(8), &txt, fs, rgb);
+        }
         let tag_fs = 13.0 * scale;
         let pad_x = (9.0 * scale).round() as i32;
         for (tx, ty, txt, rgb) in labels {
@@ -1051,6 +1446,36 @@ fn union_bounds(shapes: &[LiveShape], ripples: &[Ripple], monitor: Rect, scale: 
                 from.0.max(to.0) + tag_w,
                 from.1.max(to.1) + pad,
             )),
+            Shape::Text { x, y, size_px, text, .. } => {
+                let est_w = ((text.chars().count() as f32 * size_px * 0.62 * scale) as i32).clamp((220.0 * scale) as i32, (820.0 * scale) as i32);
+                let est_h = ((size_px * 6.5 * scale) as i32).max((120.0 * scale) as i32);
+                add(Rect::new(x - est_w / 2 - pad, y - est_h / 2 - pad, x + est_w / 2 + pad, y + est_h / 2 + pad));
+            }
+            Shape::Callout { anchor, from, .. } => {
+                let half_w = (210.0 * scale) as i32;
+                let half_h = (56.0 * scale) as i32;
+                add(Rect::new(
+                    anchor.l.min(from.0 - half_w) - pad,
+                    anchor.t.min(from.1 - half_h) - pad,
+                    anchor.r.max(from.0 + half_w) + pad,
+                    anchor.b.max(from.1 + half_h) + pad,
+                ));
+            }
+            Shape::Workflow { area, .. } => add(*area),
+            Shape::Polyline { strokes, .. } => {
+                let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                for (pts, _, _) in strokes {
+                    for &(px, py) in pts {
+                        l = l.min(px);
+                        t = t.min(py);
+                        r = r.max(px);
+                        b = b.max(py);
+                    }
+                }
+                if l <= r && t <= b {
+                    add(Rect::new(l - pad, t - pad, r + tag_w, b + pad));
+                }
+            }
         }
     }
     for rp in ripples {
@@ -1282,17 +1707,16 @@ pub fn render_preview_png(path: &std::path::Path) -> Result<(), String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let (w, h) = (960u32, 540u32);
+    let (w, h) = (1280u32, 720u32);
     let mut bg = Image::new(w, h);
-    bg.fill(Rect::new(0, 0, w as i32, h as i32), [32, 26, 20]);
+    bg.fill(Rect::new(0, 0, w as i32, h as i32), [28, 24, 20]);
     let raster = TextRaster::new();
     let mut overlay_buf = vec![0u8; (w * h * 4) as usize];
 
     for (m, d, cap, lvl, ox, oy) in [
-        (StatusMode::Listening, "GUI-Owl-1.5-4B", "", 0.6f32, 20, 20),
-        (StatusMode::Acting, "Click Settings", "", 0.2f32, 340, 20),
-        (StatusMode::Paused, "Mouse moved", "", NO_MIC, 660, 20),
-        (StatusMode::Listening, "GUI-Owl-1.5-4B", "Opened Notepad, typed \"hello world\"", NO_MIC, 20, 470),
+        (StatusMode::Listening, "Qwen3-VL-8B Astra R3", "", 0.6f32, 20, 18),
+        (StatusMode::Acting, "Sketching workflow", "", 0.2f32, 360, 18),
+        (StatusMode::Listening, "Qwen3-VL-8B Astra R3", "Drew waving stick figure + workflow", NO_MIC, 20, 662),
     ] {
         let text = pill_text(&m, d, cap);
         let tw = raster.as_ref().map_or(200, |r| r.measure_width(&text, PILL_FONT)) as f32;
@@ -1303,51 +1727,66 @@ pub fn render_preview_png(path: &std::path::Path) -> Result<(), String> {
     }
 
     let now = Instant::now();
-    let shapes = vec![
+    let done_born = now - Duration::from_secs(2);
+    let mut shapes = vec![
+        // Floating Skydive screen text banner
         LiveShape {
-            born: now,
-            shape: Shape::Box {
-                rect: Rect::new(80, 120, 360, 230),
-                label: Some("Search".into()),
+            born: done_born,
+            shape: Shape::Text {
+                text: "Skydive Canvas: Live Screen Text & Instant Workflows".into(),
+                x: 640,
+                y: 110,
+                size_px: 26.0,
+                rgb: parse_color(Some("cyan")),
+                card: true,
+            },
+            expires: now + Duration::from_secs(10),
+        },
+        // Numbered Skydive UI callout pointing to a target button
+        LiveShape {
+            born: done_born,
+            shape: Shape::Callout {
+                anchor: Rect::new(980, 180, 1180, 232),
+                from: (820, 210),
+                text: "Click Export PDF".into(),
+                number: Some(1),
+                rgb: parse_color(Some("green")),
+            },
+            expires: now + Duration::from_secs(10),
+        },
+        // 4-step animated Workflow diagram
+        LiveShape {
+            born: done_born,
+            shape: Shape::Workflow {
+                title: "Workflow: Checkout -> Receipt".into(),
+                steps: vec![
+                    "Open Cart".into(),
+                    "Apply Promo Code".into(),
+                    "Verify Shipping".into(),
+                    "Confirm Order".into(),
+                ],
+                area: Rect::new(60, 410, 1220, 640),
                 rgb: parse_color(Some("cyan")),
             },
             expires: now + Duration::from_secs(10),
         },
-        LiveShape {
-            born: now,
-            shape: Shape::Circle {
-                cx: 560,
-                cy: 210,
-                radius: 44,
-                label: Some("Settings".into()),
-                rgb: parse_color(Some("amber")),
-            },
-            expires: now + Duration::from_secs(10),
-        },
     ];
-    let mut shapes = shapes;
-    for (i, (mark, r)) in [
-        (Mark::Ring, Rect::new(660, 120, 800, 160)),
-        (Mark::Box, Rect::new(700, 210, 860, 250)),
-        (Mark::Arrow, Rect::new(600, 330, 700, 366)),
-        (Mark::Underline, Rect::new(420, 420, 560, 446)),
-        (Mark::Highlight, Rect::new(740, 420, 900, 446)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let rgb = parse_color(Some(if mark == Mark::Highlight { "amber" } else { "red" }));
-        let from = (mark == Mark::Arrow).then_some((470, 290));
-        shapes.push(LiveShape {
-            shape: Shape::Mark { mark, rect: r, from, rgb },
-            born: now - Duration::from_millis(400 + i as u64),
-            expires: now + Duration::from_secs(10),
-        });
+    // Hand-drawn animated vector stick figures (standing, waving, celebrating!)
+    for (idx, pose) in ["stick figure", "waving stick figure", "celebrating stick figure"].into_iter().enumerate() {
+        if let Ok(sc) = crate::draw::scene(pose) {
+            let cell = Rect::new(60 + idx as i32 * 210, 180, 240 + idx as i32 * 210, 380);
+            let (k, at) = sc.fit(cell, 0.85);
+            shapes.push(LiveShape {
+                born: done_born,
+                shape: Shape::Drawing { scene: Arc::new(sc), k, at },
+                expires: now + Duration::from_secs(10),
+            });
+        }
     }
     let ripples = vec![Ripple {
-        cx: 220,
-        cy: 360,
-        label: "Click".into(),
+        cx: 1080,
+        cy: 206,
+        label: "Target".into(),
         started: now - Duration::from_millis(140),
     }];
     draw_annotations(&mut overlay_buf, w as i32, h as i32, (0, 0), 1.0, &shapes, &ripples, now, raster.as_ref());

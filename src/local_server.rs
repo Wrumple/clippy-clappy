@@ -928,7 +928,13 @@ pub fn running_state() -> Option<(String, String, String)> {
 
 fn same_file_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
-    norm(a) == norm(b)
+    if norm(a) == norm(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => norm(&ca) == norm(&cb),
+        _ => false,
+    }
 }
 
 /// Ends the installed model server (`%LOCALAPPDATA%\ClippyClappy\llama\llama-server.exe`), started

@@ -555,7 +555,16 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
                 }
             }
             // What it drew goes with the program: leave time to see it.
-            if matches!(draw::parse(prompt), Some(draw::Ask::Mark { .. } | draw::Ask::Draw { paint: false, .. })) {
+            if matches!(
+                draw::parse(prompt),
+                Some(
+                    draw::Ask::Mark { .. }
+                        | draw::Ask::Draw { paint: false, .. }
+                        | draw::Ask::Text { .. }
+                        | draw::Ask::Callout { .. }
+                        | draw::Ask::Workflow { .. }
+                )
+            ) {
                 std::thread::sleep(Duration::from_secs(8));
             }
             // A camera view this command opened stays up until its window is closed.
@@ -2649,6 +2658,7 @@ pub fn needs_model(prompt: &str) -> bool {
     if let Some(ask) = draw::parse(text) {
         return match ask {
             draw::Ask::Draw { subject, .. } => draw::scene(&subject).is_err() && !draw::half_typed(&subject),
+            draw::Ask::Workflow { steps, .. } => steps.is_empty(),
             _ => false,
         };
     }
@@ -2711,15 +2721,27 @@ fn run_draw(
             let scene = match draw::scene(&subject) {
                 Ok(s) => s,
                 Err(missing) => {
-                    // no picture by that name: the model says which ones show it
+                    // Arbitrary subject: ask model for compact animated vector strokes first,
+                    // falling back to emoji pictograms only if vector JSON wasn't returned.
                     wait_for_model(session, on_event)?;
-                    let (said, _) = session.think(
-                        "You pick emoji. Answer with 1 to 3 emoji that together picture what the user names. Emoji only, no words.",
+                    let (vec_raw, _) = session.think(
+                        "You are an instant vector sketcher. Output ONLY compact JSON: \
+                         {\"strokes\":[{\"color\":\"cyan\",\"lines\":[[[x,y],[x2,y2],...]]}]} \
+                         with coordinates 0..100 (x right, y down), 3 to 12 clean strokes that clearly depict the subject. No prose.",
                         &subject,
-                        12,
+                        220,
                     )?;
-                    eprintln!("[draw] no picture for {missing:?}: the model says {said:?}");
-                    draw::scene_of(&said).ok_or_else(|| format!("No picture for \"{subject}\""))?
+                    eprintln!("[draw] custom vector for {missing:?}: {}", vec_raw.chars().take(120).collect::<String>());
+                    if let Some(sc) = draw::scene_from_vector_json(&vec_raw) {
+                        sc
+                    } else {
+                        let (said, _) = session.think(
+                            "You pick emoji. Answer with 1 to 3 emoji that together picture what the user names. Emoji only, no words.",
+                            &subject,
+                            12,
+                        )?;
+                        draw::scene_of(&said).ok_or_else(|| format!("No picture for \"{subject}\""))?
+                    }
                 }
             };
             if paint {
@@ -2741,6 +2763,113 @@ fn run_draw(
             ov.clear();
             ov.annotate(Shape::Drawing { scene: std::sync::Arc::new(scene), k, at }, DRAWING_FOR);
             Ok(format!("Drew {}", draw::with_article(&subject)))
+        }
+        Ask::Text { text, at, rgb, size } => {
+            let rgb = rgb.unwrap_or((56, 189, 248));
+            let (mx, my) = (screen.w(), screen.h());
+            let (x, y) = match at {
+                draw::ScreenSpot::Center => (screen.l + mx / 2, screen.t + my / 2),
+                draw::ScreenSpot::Top => (screen.l + mx / 2, screen.t + (my as f32 * 0.14) as i32),
+                draw::ScreenSpot::Bottom => (screen.l + mx / 2, screen.t + (my as f32 * 0.84) as i32),
+                draw::ScreenSpot::TopLeft => (screen.l + (mx as f32 * 0.22) as i32, screen.t + (my as f32 * 0.16) as i32),
+                draw::ScreenSpot::TopRight => (screen.l + (mx as f32 * 0.78) as i32, screen.t + (my as f32 * 0.16) as i32),
+                draw::ScreenSpot::BottomLeft => (screen.l + (mx as f32 * 0.22) as i32, screen.t + (my as f32 * 0.82) as i32),
+                draw::ScreenSpot::BottomRight => (screen.l + (mx as f32 * 0.78) as i32, screen.t + (my as f32 * 0.82) as i32),
+            };
+            ov.annotate(
+                Shape::Text { text: text.clone(), x, y, size_px: size.px(), rgb, card: true },
+                DRAWING_FOR,
+            );
+            Ok(format!("Put \"{text}\" on screen"))
+        }
+        Ask::Callout { target, text, number, rgb } => {
+            let front = || ground::resolve_window("foreground", &cfg.extra_private).map(|w| w.rect.intersect(&screen));
+            let anchor = match &target {
+                Target::This => cfg.pick.or_else(front).ok_or_else(|| "Nothing is picked".to_string())?,
+                Target::Named(name) => {
+                    let found = marks::find(name, false, screen, &cfg.extra_private);
+                    if let Some(first) = found.first() {
+                        first.rect
+                    } else {
+                        point_with_model(cfg, name, session, stream, on_event)?.rect
+                    }
+                }
+            };
+            let from = marks::arrow_start(anchor, screen, scale);
+            let rgb = rgb.unwrap_or((52, 211, 153));
+            ov.annotate(
+                Shape::Callout { anchor, from, text: text.clone(), number, rgb },
+                DRAWING_FOR,
+            );
+            Ok(format!("Labelled with \"{text}\""))
+        }
+        Ask::Workflow { title, mut steps, target_page, rgb } => {
+            let rgb = rgb.unwrap_or((56, 189, 248));
+            if steps.is_empty()
+                && let Some(goal) = &target_page
+            {
+                // Live page-aware workflow sketching: inspect foreground UIA controls (~15 ms),
+                // then ask the warm model for 3-6 crisp workflow steps tailored to this screen.
+                let ui_snap = ground::read_screen_ui(Some("foreground"), screen, 32, &cfg.extra_private);
+                let win_title = ui_snap["window"].as_str().unwrap_or("Desktop");
+                let ctrls: Vec<&str> = ui_snap["elements"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|e| e["name"].as_str()).take(24).collect())
+                    .unwrap_or_default();
+                wait_for_model(session, on_event)?;
+                let user_q = format!(
+                    "Active window: {win_title}\nVisible controls: {}\nWorkflow goal: {goal}",
+                    ctrls.join(", ")
+                );
+                let (reply, _) = session.think(
+                    "Output a crisp 3-to-6 step workflow as one line using ` -> ` arrows (e.g. `Open Settings -> Click Account -> Toggle Dark Mode -> Save`). Short action labels (2-5 words each), no prose.",
+                    &user_q,
+                    120,
+                )?;
+                steps = draw::parse_workflow_steps(&reply);
+                if steps.is_empty() {
+                    steps = vec![format!("Open {win_title}"), format!("Go to {goal}"), "Complete action".into()];
+                }
+            }
+            ov.clear();
+            // Position the workflow diagram cleanly on the lower-center band so live controls stay readable
+            let area = Rect::new(
+                screen.l + (screen.w() as f32 * 0.06) as i32,
+                screen.t + (screen.h() as f32 * 0.52) as i32,
+                screen.r - (screen.w() as f32 * 0.06) as i32,
+                screen.b - (screen.h() as f32 * 0.08) as i32,
+            );
+            ov.annotate(
+                Shape::Workflow { title: title.clone(), steps: steps.clone(), area, rgb },
+                DRAWING_FOR,
+            );
+            // Also drop numbered Skydive step callouts onto any real UI controls matching the steps!
+            let mut pinned = 0u32;
+            for (idx, st) in steps.iter().enumerate().take(4) {
+                let key = st
+                    .split_whitespace()
+                    .skip_while(|w| matches!(w.to_ascii_lowercase().as_str(), "click" | "press" | "open" | "go" | "to" | "select" | "toggle"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if key.len() >= 3
+                    && let Some(hit) = marks::find(&key, false, screen, &cfg.extra_private).into_iter().next()
+                {
+                    let from = marks::arrow_start(hit.rect, screen, scale);
+                    ov.annotate(
+                        Shape::Callout {
+                            anchor: hit.rect,
+                            from,
+                            text: st.clone(),
+                            number: Some(idx as u32 + 1),
+                            rgb: (52, 211, 153),
+                        },
+                        DRAWING_FOR,
+                    );
+                    pinned += 1;
+                }
+            }
+            let pin_note = if pinned > 0 { format!(" ({pinned} pinned on screen)") } else { String::new() };
+            Ok(format!("Sketched {}-step workflow: {}{pin_note}", steps.len(), steps.join(" -> ")))
         }
         Ask::Mark { mark, on, from, every, rgb } => {
             let front = || ground::resolve_window("foreground", &cfg.extra_private).map(|w| w.rect.intersect(&screen));

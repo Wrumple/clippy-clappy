@@ -30,11 +30,44 @@ pub enum Target {
     Named(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenSpot {
+    Center,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSize {
+    Small,
+    Medium,
+    Large,
+    Huge,
+}
+
+impl TextSize {
+    pub fn px(self) -> f32 {
+        match self {
+            Self::Small => 18.0,
+            Self::Medium => 26.0,
+            Self::Large => 36.0,
+            Self::Huge => 52.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     Clear,
     Mark { mark: Mark, on: Target, from: Option<Target>, every: bool, rgb: Option<Rgb> },
     Draw { subject: String, paint: bool },
+    Text { text: String, at: ScreenSpot, rgb: Option<Rgb>, size: TextSize },
+    Callout { target: Target, text: String, number: Option<u32>, rgb: Option<Rgb> },
+    Workflow { title: String, steps: Vec<String>, target_page: Option<String>, rgb: Option<Rgb> },
 }
 
 const COLOURS: &[(&str, Rgb)] = &[
@@ -111,6 +144,343 @@ fn mark_named(word: &str) -> Option<Mark> {
     })
 }
 
+fn extract_spot_and_color(raw: &str) -> (String, ScreenSpot, Option<Rgb>, TextSize) {
+    let mut s = raw.trim().to_string();
+    let mut spot = ScreenSpot::Center;
+    let mut rgb = None;
+    let mut size = TextSize::Medium;
+    loop {
+        let low = s.to_lowercase();
+        let mut changed = false;
+        for (phrase, sp) in [
+            (" on the top left of the screen", ScreenSpot::TopLeft),
+            (" on the top right of the screen", ScreenSpot::TopRight),
+            (" on the bottom left of the screen", ScreenSpot::BottomLeft),
+            (" on the bottom right of the screen", ScreenSpot::BottomRight),
+            (" in the top left corner", ScreenSpot::TopLeft),
+            (" in the top right corner", ScreenSpot::TopRight),
+            (" in the bottom left corner", ScreenSpot::BottomLeft),
+            (" in the bottom right corner", ScreenSpot::BottomRight),
+            (" at the top left", ScreenSpot::TopLeft),
+            (" at the top right", ScreenSpot::TopRight),
+            (" at the bottom left", ScreenSpot::BottomLeft),
+            (" at the bottom right", ScreenSpot::BottomRight),
+            (" on the top left", ScreenSpot::TopLeft),
+            (" on the top right", ScreenSpot::TopRight),
+            (" on the bottom left", ScreenSpot::BottomLeft),
+            (" on the bottom right", ScreenSpot::BottomRight),
+            (" top left", ScreenSpot::TopLeft),
+            (" top right", ScreenSpot::TopRight),
+            (" bottom left", ScreenSpot::BottomLeft),
+            (" bottom right", ScreenSpot::BottomRight),
+            (" at the top of the screen", ScreenSpot::Top),
+            (" at the bottom of the screen", ScreenSpot::Bottom),
+            (" on the top of the screen", ScreenSpot::Top),
+            (" on the bottom of the screen", ScreenSpot::Bottom),
+            (" in the center of the screen", ScreenSpot::Center),
+            (" in the middle of the screen", ScreenSpot::Center),
+            (" on the screen", ScreenSpot::Center),
+            (" on my screen", ScreenSpot::Center),
+            (" on screen", ScreenSpot::Center),
+            (" at the top", ScreenSpot::Top),
+            (" at the bottom", ScreenSpot::Bottom),
+        ] {
+            if low.ends_with(phrase) {
+                if sp != ScreenSpot::Center || spot == ScreenSpot::Center {
+                    spot = sp;
+                }
+                let cut = s.len() - phrase.len();
+                s.truncate(cut);
+                s = s.trim_end().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            let low2 = s.to_lowercase();
+            if let Some((head, last)) = low2.rsplit_once(' ')
+                && let Some(c) = colour(last)
+                && head.ends_with(" in")
+            {
+                rgb = Some(c);
+                let cut = s.len() - last.len() - 3;
+                s.truncate(cut);
+                s = s.trim_end().to_string();
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let low = s.to_lowercase();
+    for (pref, sz) in [
+        ("huge ", TextSize::Huge),
+        ("giant ", TextSize::Huge),
+        ("big ", TextSize::Large),
+        ("large ", TextSize::Large),
+        ("small ", TextSize::Small),
+        ("tiny ", TextSize::Small),
+    ] {
+        if low.starts_with(pref) {
+            size = sz;
+            s = s[pref.len()..].trim().to_string();
+            break;
+        }
+    }
+    (s, spot, rgb, size)
+}
+
+/// Split explicit workflow steps from `"Login -> Dashboard -> Export"` or `"1. Open, 2. Pick, 3. Save"`.
+pub fn parse_workflow_steps(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Arrow-separated steps on one or more lines: `A -> B -> C` or `A => B` or `A → B`
+    let has_arrow = trimmed.contains("->") || trimmed.contains('→') || trimmed.contains("=>");
+    let parts: Vec<String> = if has_arrow {
+        trimmed
+            .replace('→', "->")
+            .replace("=>", "->")
+            .split("->")
+            .flat_map(|chunk| chunk.lines())
+            .map(|s| s.trim().trim_matches(['"', '\'', '.', ',', ';']).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if trimmed.lines().count() >= 2 {
+        trimmed
+            .lines()
+            .map(|l| {
+                let l = l.trim();
+                let l = l.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | '*' | '•' | ' '));
+                l.trim().trim_matches(['"', '\'']).to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    parts
+        .into_iter()
+        .map(|s| {
+            let s = s.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | ' '));
+            s.chars().take(44).collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect()
+}
+
+/// Parse `"put \"Hello\" on screen"`, `"write Standup at 3pm on top right of screen"`, etc.
+fn parse_screen_text(orig_first: &str, low: &str) -> Option<Ask> {
+    let has_screen_cue = low.contains("on screen")
+        || low.contains("on the screen")
+        || low.contains("on my screen")
+        || low.contains("of the screen")
+        || low.contains("of my screen")
+        || low.contains("sticky note")
+        || low.starts_with("put text ")
+        || low.starts_with("show text ")
+        || low.starts_with("display text ");
+    if !has_screen_cue {
+        return None;
+    }
+    let stripped = strip_conversational_wrappers(orig_first);
+    let clean_orig = stripped
+        .trim_end_matches(['.', '!', '?'])
+        .trim();
+    let low_clean = clean_orig.to_lowercase();
+    let prefixes = [
+        "put a sticky note on screen saying",
+        "put a sticky note on the screen saying",
+        "put a sticky note on my screen saying",
+        "put a sticky note saying",
+        "put a note on screen saying",
+        "put a note on the screen saying",
+        "put a note on my screen saying",
+        "put the text",
+        "put text",
+        "show the text",
+        "show text",
+        "display the text",
+        "display text",
+        "write the text",
+        "write text",
+        "put",
+        "write",
+        "show",
+        "display",
+    ];
+    let matched = prefixes.iter().find(|p| {
+        low_clean.starts_with(*p)
+            && low_clean
+                .as_bytes()
+                .get(p.len())
+                .is_some_and(|b| *b == b' ' || *b == b':')
+    })?;
+    let rest_orig = clean_orig[matched.len()..].trim().trim_start_matches(':').trim();
+    let (body, spot, rgb, size) = extract_spot_and_color(rest_orig);
+    // Strip optional leading "saying " / "that says "
+    let body_low = body.to_lowercase();
+    let body = if let Some(r) = strip_any(&body_low, &["saying", "that says", "reading"]) {
+        let drop_n = body.len() - r.len();
+        body[drop_n..].trim().to_string()
+    } else {
+        body
+    };
+    let text = body
+        .trim_matches(['"', '\'', '\u{201C}', '\u{201D}'])
+        .trim()
+        .to_string();
+    // Don't hijack "put a green box around ..." or "put a red circle on ..."
+    let tl = text.to_lowercase();
+    if text.is_empty()
+        || tl.starts_with("a red ")
+        || tl.starts_with("a green ")
+        || tl.starts_with("a blue ")
+        || tl.starts_with("a yellow ")
+        || mark_named(tl.split_whitespace().next().unwrap_or("")).is_some()
+        || (tl.starts_with("a ") && mark_named(tl.split_whitespace().nth(1).unwrap_or("")).is_some())
+        || (tl.starts_with("an ") && mark_named(tl.split_whitespace().nth(1).unwrap_or("")).is_some())
+    {
+        return None;
+    }
+    Some(Ask::Text {
+        text: text.chars().take(160).collect(),
+        at: spot,
+        rgb,
+        size,
+    })
+}
+
+/// Parse `"label the Save button as Click here"` or `"callout Settings: Change theme"`.
+fn parse_callout(orig_first: &str) -> Option<Ask> {
+    let stripped = strip_conversational_wrappers(orig_first);
+    let clean_orig = stripped
+        .trim_end_matches(['.', '!', '?'])
+        .trim();
+    let low = clean_orig.to_lowercase();
+    let pref = [
+        "put a label on",
+        "put label on",
+        "add a callout to",
+        "add a label to",
+        "annotate",
+        "callout",
+        "label",
+    ]
+    .iter()
+    .find(|p| low.starts_with(*p) && low.as_bytes().get(p.len()).is_some_and(|b| *b == b' '))?;
+    let rest = clean_orig[pref.len()..].trim();
+    let rest_low = rest.to_lowercase();
+    for sep in [" saying ", " as ", " with ", ": "] {
+        if let Some(pos) = rest_low.find(sep) {
+            let lhs = rest[..pos].trim();
+            let rhs = rest[pos + sep.len()..]
+                .trim()
+                .trim_matches(['"', '\'', '\u{201C}', '\u{201D}'])
+                .trim();
+            if rhs.is_empty() {
+                return None;
+            }
+            let (t, _) = target(&lhs.to_lowercase())?;
+            return Some(Ask::Callout {
+                target: t,
+                text: rhs.chars().take(80).collect(),
+                number: None,
+                rgb: None,
+            });
+        }
+    }
+    None
+}
+
+/// Parse `"sketch out the workflow to Settings"` or `"draw a flowchart: Login -> Dashboard -> Export"`.
+fn parse_workflow(orig_first: &str) -> Option<Ask> {
+    let stripped = strip_conversational_wrappers(orig_first);
+    let clean_orig = stripped
+        .trim_end_matches(['.', '!', '?'])
+        .trim();
+    let low = clean_orig.to_lowercase();
+    let prefixes = [
+        "sketch out the workflow",
+        "sketch the workflow",
+        "sketch a workflow",
+        "sketch workflow",
+        "draw out the workflow",
+        "draw the workflow",
+        "draw a workflow",
+        "draw workflow",
+        "map out the workflow",
+        "map the workflow",
+        "show me the workflow",
+        "show the workflow",
+        "sketch out a flowchart",
+        "sketch a flowchart",
+        "sketch flowchart",
+        "draw a flowchart",
+        "draw the flowchart",
+        "draw flowchart",
+        "sketch out the steps",
+        "sketch the steps",
+        "draw the steps",
+    ];
+    let pref = prefixes.iter().find(|p| {
+        low.starts_with(*p)
+            && low
+                .as_bytes()
+                .get(p.len())
+                .is_none_or(|b| matches!(*b, b' ' | b':'))
+    })?;
+    let mut rest = clean_orig[pref.len()..].trim();
+    // Strip trailing "on screen" / "on the screen" / "on my screen"
+    for tail in [" on the screen", " on my screen", " on screen"] {
+        if rest.to_lowercase().ends_with(tail) {
+            rest = rest[..rest.len() - tail.len()].trim();
+        }
+    }
+    if let Some(colon) = rest.find(':') {
+        let head = rest[..colon].trim();
+        let after = rest[colon + 1..].trim();
+        let steps = parse_workflow_steps(after);
+        if steps.len() >= 2 {
+            let title = if head.is_empty() {
+                "Workflow".to_string()
+            } else {
+                let hl = head.to_lowercase();
+                let strip = strip_any(&hl, &["for", "to", "of", "about"]).unwrap_or(&hl);
+                let cut = head.len() - strip.len();
+                head[cut..].trim().to_string()
+            };
+            return Some(Ask::Workflow { title, steps, target_page: None, rgb: None });
+        }
+    }
+    let explicit = parse_workflow_steps(rest);
+    if explicit.len() >= 2 {
+        return Some(Ask::Workflow {
+            title: "Workflow".into(),
+            steps: explicit,
+            target_page: None,
+            rgb: None,
+        });
+    }
+    // Goal / page workflow: "sketch out the workflow to the billing page" / "for checkout"
+    let rlow = rest.to_lowercase();
+    let goal = strip_any(&rlow, &["to get to", "to reach", "to open", "to", "for", "of", "about"])
+        .map(|s| rest[rest.len() - s.len()..].trim())
+        .unwrap_or(rest);
+    if goal.is_empty() {
+        return None;
+    }
+    Some(Ask::Workflow {
+        title: format!("Workflow: {}", goal.chars().take(40).collect::<String>()),
+        steps: Vec::new(),
+        target_page: Some(goal.to_string()),
+        rgb: None,
+    })
+}
+
 /// What `prompt` asks to have drawn. `None`: it is about something else.
 pub fn parse(prompt: &str) -> Option<Ask> {
     let first = prompt.lines().next().unwrap_or("");
@@ -118,13 +488,23 @@ pub fn parse(prompt: &str) -> Option<Ask> {
     let low = clean.trim_end_matches(['.', '!', '?']).trim();
 
     if let Some(what) = strip_any(low, &["clear", "erase", "remove", "delete", "hide", "wipe"]) {
-        let drawn = ["drawing", "drawings", "marks", "mark", "annotations", "annotation", "ink", "doodle", "doodles", "sketch"];
-        let shapes = ["circle", "circles", "ring", "arrow", "arrows", "highlight", "highlights", "underline"];
+        let drawn = ["drawing", "drawings", "marks", "mark", "annotations", "annotation", "ink", "doodle", "doodles", "sketch", "workflow", "flowchart", "diagram", "text", "labels", "notes", "overlay", "canvas", "screen"];
+        let shapes = ["circle", "circles", "ring", "arrow", "arrows", "highlight", "highlights", "underline", "stick figure", "stick figures"];
         let w = no_article(what);
         return (drawn.contains(&w) || shapes.contains(&w)).then_some(Ask::Clear);
     }
-    if matches!(low, "stop drawing" | "clear screen drawings") {
+    if matches!(low, "stop drawing" | "clear screen drawings" | "clear the screen") {
         return Some(Ask::Clear);
+    }
+
+    if let Some(wf) = parse_workflow(first) {
+        return Some(wf);
+    }
+    if let Some(co) = parse_callout(first) {
+        return Some(co);
+    }
+    if let Some(tx) = parse_screen_text(first, low) {
+        return Some(tx);
     }
 
     let mark = |mark: Mark, rest: &str, rgb: Option<Rgb>| -> Option<Ask> {
@@ -239,7 +619,7 @@ const ALSO: &[(&str, &str)] = &[
     ("house", "\u{1F3E0}"), ("home", "\u{1F3E0}"), ("building", "\u{1F3E2}"), ("castle", "\u{1F3F0}"), ("city", "\u{1F3D9}"), ("church", "\u{26EA}"), ("tent", "\u{26FA}"),
     ("car", "\u{1F697}"), ("truck", "\u{1F69A}"), ("bus", "\u{1F68C}"), ("police car", "\u{1F693}"), ("race car", "\u{1F3CE}"), ("bike", "\u{1F6B2}"), ("motorbike", "\u{1F3CD}"), ("motorcycle", "\u{1F3CD}"),
     ("boat", "\u{26F5}"), ("sailboat", "\u{26F5}"), ("ship", "\u{1F6A2}"), ("plane", "\u{2708}"), ("airplane", "\u{2708}"), ("jet", "\u{2708}"), ("train", "\u{1F682}"), ("helicopter", "\u{1F681}"), ("ufo", "\u{1F6F8}"), ("spaceship", "\u{1F680}"),
-    ("person", "\u{1F9CD}"), ("man", "\u{1F468}"), ("woman", "\u{1F469}"), ("boy", "\u{1F466}"), ("girl", "\u{1F467}"), ("baby", "\u{1F476}"), ("stick figure", "\u{1F9CD}"), ("wizard", "\u{1F9D9}"), ("witch", "\u{1F9D9}"), ("ninja", "\u{1F977}"), ("zombie", "\u{1F9DF}"),
+    ("person", "\u{1F9CD}"), ("man", "\u{1F468}"), ("woman", "\u{1F469}"), ("boy", "\u{1F466}"), ("girl", "\u{1F467}"), ("baby", "\u{1F476}"), ("wizard", "\u{1F9D9}"), ("witch", "\u{1F9D9}"), ("ninja", "\u{1F977}"), ("zombie", "\u{1F9DF}"),
     ("cat", "\u{1F408}"), ("kitten", "\u{1F431}"), ("kitty", "\u{1F431}"), ("dog", "\u{1F415}"), ("puppy", "\u{1F436}"), ("bunny", "\u{1F430}"), ("rabbit", "\u{1F407}"), ("bear", "\u{1F43B}"), ("polar bear", "\u{1F43B}"), ("teddy bear", "\u{1F9F8}"), ("lion", "\u{1F981}"), ("wolf", "\u{1F43A}"), ("fox", "\u{1F98A}"), ("pig", "\u{1F416}"), ("cow", "\u{1F404}"), ("mouse", "\u{1F401}"), ("monkey", "\u{1F412}"), ("dinosaur", "\u{1F996}"), ("dino", "\u{1F996}"), ("t rex", "\u{1F996}"), ("t-rex", "\u{1F996}"), ("fish", "\u{1F41F}"), ("whale", "\u{1F40B}"), ("bug", "\u{1F41B}"), ("bee", "\u{1F41D}"), ("spider", "\u{1F577}"), ("dragon", "\u{1F409}"), ("horse", "\u{1F40E}"), ("chicken", "\u{1F414}"), ("bird", "\u{1F426}"), ("moose", "\u{1FACE}"),
     ("burger", "\u{1F354}"), ("cheeseburger", "\u{1F354}"), ("fries", "\u{1F35F}"), ("pizza", "\u{1F355}"), ("coffee", "\u{2615}"), ("cake", "\u{1F382}"), ("ice cream", "\u{1F366}"), ("donut", "\u{1F369}"), ("beer", "\u{1F37A}"), ("wine", "\u{1F377}"), ("egg", "\u{1F95A}"), ("apple", "\u{1F34E}"), ("taco", "\u{1F32E}"), ("food", "\u{1F354}"),
     ("ball", "\u{26BD}"), ("soccer ball", "\u{26BD}"), ("football", "\u{1F3C8}"), ("basketball", "\u{1F3C0}"), ("baseball", "\u{26BE}"), ("sword", "\u{1F5E1}"), ("swords", "\u{2694}"), ("gun", "\u{1F52B}"), ("bomb", "\u{1F4A3}"), ("explosion", "\u{1F4A5}"), ("fire", "\u{1F525}"), ("trophy", "\u{1F3C6}"), ("crown", "\u{1F451}"), ("gift", "\u{1F381}"), ("present", "\u{1F381}"), ("balloon", "\u{1F388}"), ("snowman", "\u{26C4}"), ("robot", "\u{1F916}"), ("ghost", "\u{1F47B}"), ("alien", "\u{1F47D}"), ("skull", "\u{1F480}"), ("poop", "\u{1F4A9}"), ("poo", "\u{1F4A9}"),
@@ -305,8 +685,121 @@ fn count_word(w: &str) -> Option<usize> {
     })
 }
 
+/// Hand-drawn vector stick figure (1.0 unit tall) with expressive poses, drawn stroke-by-stroke.
+pub fn stick_figure_sketch(pose: &str, rgb: Rgb) -> Sketch {
+    let p = pose.to_ascii_lowercase();
+    let head_cx = if p.contains("run") { 0.56 } else { 0.5 };
+    let head_cy = 0.16;
+    let head_r = 0.13;
+    let head: Vec<(f32, f32)> = (0..=48)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / 48.0;
+            (head_cx + head_r * a.cos(), head_cy + head_r * a.sin())
+        })
+        .collect();
+    // Friendly face: eyes + smile
+    let left_eye = vec![(head_cx - 0.045, head_cy - 0.025), (head_cx - 0.045, head_cy - 0.015)];
+    let right_eye = vec![(head_cx + 0.045, head_cy - 0.025), (head_cx + 0.045, head_cy - 0.015)];
+    let smile: Vec<(f32, f32)> = (0..=12)
+        .map(|i| {
+            let t = i as f32 / 12.0;
+            let a = 0.25 * std::f32::consts::PI + t * 0.5 * std::f32::consts::PI;
+            (head_cx + 0.065 * a.cos(), head_cy + 0.01 + 0.055 * a.sin())
+        })
+        .collect();
+
+    let mut lines: Vec<Vec<(f32, f32)>> = vec![head, left_eye, right_eye, smile];
+    let mut max_x = 0.95f32;
+    if p.contains("wav") {
+        // Waving stick figure: right arm raised waving + motion arcs
+        lines.push(vec![(0.5, 0.29), (0.5, 0.64)]); // torso
+        lines.push(vec![(0.5, 0.37), (0.28, 0.52)]); // left arm
+        lines.push(vec![(0.5, 0.37), (0.68, 0.26), (0.76, 0.12)]); // waving arm
+        lines.push(vec![(0.5, 0.64), (0.34, 0.98)]); // left leg
+        lines.push(vec![(0.5, 0.64), (0.66, 0.98)]); // right leg
+        lines.push(vec![(0.81, 0.08), (0.85, 0.13), (0.82, 0.18)]); // wave arc 1
+        lines.push(vec![(0.86, 0.05), (0.91, 0.13), (0.87, 0.21)]); // wave arc 2
+    } else if p.contains("run") {
+        // Running stick figure leaning forward + speed lines
+        lines.push(vec![(0.56, 0.29), (0.46, 0.62)]); // leaning torso
+        lines.push(vec![(0.53, 0.38), (0.74, 0.34), (0.84, 0.44)]); // front arm
+        lines.push(vec![(0.53, 0.38), (0.32, 0.46), (0.22, 0.38)]); // back arm
+        lines.push(vec![(0.46, 0.62), (0.66, 0.74), (0.74, 0.96)]); // front leg
+        lines.push(vec![(0.46, 0.62), (0.30, 0.78), (0.16, 0.88)]); // back leg
+        lines.push(vec![(0.06, 0.30), (0.24, 0.30)]); // speed line 1
+        lines.push(vec![(0.02, 0.50), (0.20, 0.50)]); // speed line 2
+        lines.push(vec![(0.08, 0.70), (0.22, 0.70)]); // speed line 3
+    } else if p.contains("jump") || p.contains("happy") || p.contains("celebrat") || p.contains("cheer") {
+        // Celebrating / jumping stick figure
+        lines.push(vec![(0.5, 0.29), (0.5, 0.62)]); // torso
+        lines.push(vec![(0.5, 0.38), (0.24, 0.14)]); // left arm up
+        lines.push(vec![(0.5, 0.38), (0.76, 0.14)]); // right arm up
+        lines.push(vec![(0.5, 0.62), (0.26, 0.86), (0.20, 0.96)]); // left leg out
+        lines.push(vec![(0.5, 0.62), (0.74, 0.86), (0.80, 0.96)]); // right leg out
+        lines.push(vec![(0.18, 0.06), (0.22, 0.10)]); // spark left
+        lines.push(vec![(0.82, 0.06), (0.78, 0.10)]); // spark right
+    } else if p.contains("point") {
+        // Pointing stick figure
+        lines.push(vec![(0.5, 0.29), (0.5, 0.64)]);
+        lines.push(vec![(0.5, 0.38), (0.30, 0.56)]);
+        lines.push(vec![(0.5, 0.38), (0.94, 0.36)]); // pointing arm
+        lines.push(vec![(0.88, 0.32), (0.96, 0.36), (0.88, 0.40)]); // finger/arrow hint
+        lines.push(vec![(0.5, 0.64), (0.34, 0.98)]);
+        lines.push(vec![(0.5, 0.64), (0.66, 0.98)]);
+        max_x = 1.02;
+    } else if p.contains("think") {
+        // Thinking stick figure with hand on chin + thought dots
+        lines.push(vec![(0.5, 0.29), (0.5, 0.64)]);
+        lines.push(vec![(0.5, 0.38), (0.30, 0.54), (0.44, 0.54)]); // arm on hip
+        lines.push(vec![(0.5, 0.38), (0.66, 0.44), (0.58, 0.26)]); // hand to chin
+        lines.push(vec![(0.5, 0.64), (0.35, 0.98)]);
+        lines.push(vec![(0.5, 0.64), (0.65, 0.98)]);
+        lines.push(vec![(0.72, 0.16), (0.74, 0.16)]);
+        lines.push(vec![(0.80, 0.10), (0.83, 0.10)]);
+        lines.push(vec![(0.90, 0.04), (0.94, 0.04)]);
+    } else if p.contains("danc") {
+        // Dancing stick figure
+        lines.push(vec![(0.5, 0.29), (0.46, 0.62)]);
+        lines.push(vec![(0.49, 0.38), (0.28, 0.30), (0.20, 0.16)]);
+        lines.push(vec![(0.49, 0.38), (0.70, 0.44), (0.82, 0.32)]);
+        lines.push(vec![(0.46, 0.62), (0.32, 0.78), (0.24, 0.96)]);
+        lines.push(vec![(0.46, 0.62), (0.64, 0.74), (0.76, 0.94)]);
+    } else if p.contains("sword") || p.contains("fight") {
+        // Sword-wielding stick figure
+        lines.push(vec![(0.5, 0.29), (0.5, 0.64)]);
+        lines.push(vec![(0.5, 0.38), (0.26, 0.46)]);
+        lines.push(vec![(0.5, 0.38), (0.76, 0.42)]);
+        lines.push(vec![(0.74, 0.36), (0.78, 0.48)]); // hilt guard
+        lines.push(vec![(0.76, 0.42), (1.06, 0.16)]); // blade
+        lines.push(vec![(0.5, 0.64), (0.30, 0.98)]);
+        lines.push(vec![(0.5, 0.64), (0.70, 0.98)]);
+        max_x = 1.1;
+    } else {
+        // Classic friendly standing stick figure
+        lines.push(vec![(0.5, 0.29), (0.5, 0.64)]); // torso
+        lines.push(vec![(0.5, 0.37), (0.26, 0.54)]); // left arm
+        lines.push(vec![(0.5, 0.37), (0.74, 0.54)]); // right arm
+        lines.push(vec![(0.5, 0.64), (0.32, 0.98)]); // left leg
+        lines.push(vec![(0.5, 0.64), (0.68, 0.98)]); // right leg
+    }
+    Sketch {
+        parts: vec![Part { lines, rgba: [rgb.0, rgb.1, rgb.2, 255], pen: Some(0.038) }],
+        size: (max_x, 1.0),
+    }
+}
+
 /// Shapes drawn as lines, 1 unit tall.
 fn shape(name: &str, rgb: Rgb) -> Option<Sketch> {
+    let low = name.trim().to_ascii_lowercase();
+    if low.contains("stick figure")
+        || low.contains("stickfigure")
+        || low.contains("stick man")
+        || low.contains("stickman")
+        || low.contains("stick person")
+        || low.contains("stick guy")
+    {
+        return Some(stick_figure_sketch(&low, rgb));
+    }
     let turn = |n: usize, from: f32, r: &dyn Fn(usize) -> f32| -> Vec<(f32, f32)> {
         (0..=n)
             .map(|i| {
@@ -317,7 +810,7 @@ fn shape(name: &str, rgb: Rgb) -> Option<Sketch> {
     };
     let up = -std::f32::consts::FRAC_PI_2;
     let half = |_: usize| 0.5;
-    let (lines, size) = match name {
+    let (lines, size) = match low.as_str() {
         "circle" | "ring" => (vec![turn(72, up, &half)], (1.0, 1.0)),
         "oval" | "ellipse" => (vec![turn(72, up, &half).iter().map(|p| (p.0 * 1.6, p.1)).collect()], (1.6, 1.0)),
         "square" | "box" => (vec![vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]], (1.0, 1.0)),
@@ -330,6 +823,51 @@ fn shape(name: &str, rgb: Rgb) -> Option<Sketch> {
         "line" => (vec![vec![(0.0, 0.0), (3.0, 0.0)]], (3.0, 0.1)),
         "arrow" => (vec![vec![(0.0, 0.3), (2.4, 0.3)], vec![(2.05, 0.0), (2.4, 0.3), (2.05, 0.6)]], (2.4, 0.6)),
         "cross" | "x" => (vec![vec![(0.0, 0.0), (1.0, 1.0)], vec![(1.0, 0.0), (0.0, 1.0)]], (1.0, 1.0)),
+        "check" | "checkmark" | "check mark" => (vec![vec![(0.1, 0.55), (0.42, 0.88), (0.95, 0.15)]], (1.0, 1.0)),
+        "speech bubble" | "chat bubble" => (
+            vec![vec![
+                (0.15, 0.08), (1.35, 0.08), (1.45, 0.18), (1.45, 0.66), (1.35, 0.76),
+                (0.55, 0.76), (0.28, 0.96), (0.34, 0.76), (0.15, 0.76), (0.05, 0.66),
+                (0.05, 0.18), (0.15, 0.08),
+            ]],
+            (1.5, 1.0),
+        ),
+        "bar chart" | "chart" | "graph" => (
+            vec![
+                vec![(0.05, 0.05), (0.05, 0.95), (1.35, 0.95)], // axes
+                vec![(0.20, 0.95), (0.20, 0.60), (0.42, 0.60), (0.42, 0.95)],
+                vec![(0.56, 0.95), (0.56, 0.35), (0.78, 0.35), (0.78, 0.95)],
+                vec![(0.92, 0.95), (0.92, 0.15), (1.14, 0.15), (1.14, 0.95)],
+            ],
+            (1.4, 1.0),
+        ),
+        "sine wave" | "wave graph" => {
+            let l: Vec<(f32, f32)> = (0..=80)
+                .map(|i| {
+                    let t = i as f32 / 80.0;
+                    (t * 2.0, 0.5 - 0.42 * (t * 2.0 * std::f32::consts::TAU).sin())
+                })
+                .collect();
+            (vec![vec![(0.0, 0.5), (2.0, 0.5)], l], (2.0, 1.0))
+        }
+        "cube" => (
+            vec![
+                vec![(0.05, 0.30), (0.72, 0.30), (0.72, 0.95), (0.05, 0.95), (0.05, 0.30)],
+                vec![(0.05, 0.30), (0.30, 0.06), (0.97, 0.06), (0.72, 0.30)],
+                vec![(0.97, 0.06), (0.97, 0.71), (0.72, 0.95)],
+            ],
+            (1.02, 1.0),
+        ),
+        "wireframe" | "browser" => (
+            vec![
+                vec![(0.0, 0.0), (1.6, 0.0), (1.6, 1.0), (0.0, 1.0), (0.0, 0.0)],
+                vec![(0.0, 0.20), (1.6, 0.20)],
+                vec![(0.10, 0.32), (0.50, 0.32), (0.50, 0.88), (0.10, 0.88), (0.10, 0.32)],
+                vec![(0.62, 0.32), (1.48, 0.32), (1.48, 0.56), (0.62, 0.56), (0.62, 0.32)],
+                vec![(0.62, 0.66), (1.48, 0.66), (1.48, 0.88), (0.62, 0.88), (0.62, 0.66)],
+            ],
+            (1.6, 1.0),
+        ),
         "spiral" => {
             let l = (0..=160).map(|i| {
                 let t = i as f32 / 160.0;
@@ -341,6 +879,71 @@ fn shape(name: &str, rgb: Rgb) -> Option<Sketch> {
         _ => return None,
     };
     Some(Sketch { parts: vec![Part { lines, rgba: [rgb.0, rgb.1, rgb.2, 255], pen: Some(0.035) }], size })
+}
+
+/// Build an animated `Scene` from compact model-emitted vector JSON:
+/// `{"strokes":[{"color":"cyan","lines":[[[10,10],[90,90]]]}]}` (coords in 0..100).
+pub fn scene_from_vector_json(raw: &str) -> Option<Scene> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    let v: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    let arr = v.get("strokes")?.as_array()?;
+    let mut parts: Vec<Part> = Vec::new();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for st in arr.iter().take(24) {
+        let rgb = st
+            .get("color")
+            .and_then(|c| c.as_str())
+            .and_then(|c| colour(&c.to_ascii_lowercase()))
+            .unwrap_or((56, 189, 248));
+        let pen = st.get("width").and_then(|w| w.as_f64()).map_or(0.032, |w| (w as f32 / 100.0).clamp(0.015, 0.08));
+        let Some(raw_lines) = st.get("lines").and_then(|l| l.as_array()) else { continue };
+        let mut lines: Vec<Vec<(f32, f32)>> = Vec::new();
+        for rl in raw_lines.iter().take(32) {
+            let Some(pts) = rl.as_array() else { continue };
+            let line: Vec<(f32, f32)> = pts
+                .iter()
+                .filter_map(|p| {
+                    let a = p.as_array()?;
+                    let x = a.first()?.as_f64()? as f32 / 100.0;
+                    let y = a.get(1)?.as_f64()? as f32 / 100.0;
+                    if x.is_finite() && y.is_finite() {
+                        Some((x.clamp(-0.5, 2.0), y.clamp(-0.5, 2.0)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if line.len() >= 2 {
+                for &(x, y) in &line {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                lines.push(line);
+            }
+        }
+        if !lines.is_empty() {
+            parts.push(Part { lines, rgba: [rgb.0, rgb.1, rgb.2, 255], pen: Some(pen) });
+        }
+    }
+    if parts.is_empty() || !min_x.is_finite() {
+        return None;
+    }
+    let w = (max_x - min_x).max(0.1);
+    let h = (max_y - min_y).max(0.1);
+    let scale = 1.0 / h;
+    for part in &mut parts {
+        for line in &mut part.lines {
+            for pt in line {
+                pt.0 = (pt.0 - min_x) * scale;
+                pt.1 = (pt.1 - min_y) * scale;
+            }
+        }
+    }
+    let size = (w * scale, 1.0);
+    Some(Scene { items: vec![Sketch { parts, size }], size })
 }
 
 /// One thing of a scene, as said: "three small red apples" -> 3, 0.6, red, "apples".
@@ -757,5 +1360,83 @@ mod tests {
         assert!(scene("a flux capacitor").is_err());
         assert!(scene_of("\u{1F9D9}\u{1F409}").is_some_and(|s| s.items.len() == 2));
         assert!(scene_of("wizard").is_none());
+    }
+
+    #[test]
+    fn skydive_stick_figures_text_callouts_workflows_and_custom_vectors() {
+        // 1. Instant vector stick figures with expressive poses (0 ms, no model!)
+        for pose in [
+            "draw a stick figure",
+            "draw a waving stick figure",
+            "draw a running stick figure on screen",
+            "draw a celebrating stick figure",
+            "draw two stick figures",
+            "draw a wireframe",
+            "draw a bar chart",
+        ] {
+            let Some(Ask::Draw { subject, paint: false }) = parse(pose) else {
+                panic!("expected Draw for {pose:?}");
+            };
+            assert!(scene(&subject).is_ok(), "scene failed for {subject:?}");
+            assert!(!crate::engine::needs_model(pose), "should not wake model: {pose:?}");
+        }
+
+        // 2. Instant on-screen text (preserves casing, position, color, size; never steals form typing!)
+        assert_eq!(
+            parse(r#"put "Hello Skydive" on the top right of the screen in cyan"#),
+            Some(Ask::Text {
+                text: "Hello Skydive".into(),
+                at: ScreenSpot::TopRight,
+                rgb: colour("cyan"),
+                size: TextSize::Medium,
+            })
+        );
+        assert_eq!(
+            parse("write huge Focus Mode on screen in red"),
+            Some(Ask::Text {
+                text: "Focus Mode".into(),
+                at: ScreenSpot::Center,
+                rgb: colour("red"),
+                size: TextSize::Huge,
+            })
+        );
+        assert!(!crate::engine::needs_model("write Hello World on screen"));
+        assert_eq!(parse("write meet at noon in the notes"), None);
+
+        // 3. Instant UI callout
+        assert_eq!(
+            parse("label the Save button as Click here"),
+            Some(Ask::Callout {
+                target: named("save button"),
+                text: "Click here".into(),
+                number: None,
+                rgb: None,
+            })
+        );
+
+        // 4. Instant explicit workflow (0 ms) vs page-aware workflow
+        let Some(Ask::Workflow { steps, target_page: None, .. }) =
+            parse("sketch out the workflow: Login -> Dashboard -> Export PDF")
+        else {
+            panic!("expected explicit workflow");
+        };
+        assert_eq!(steps, vec!["Login", "Dashboard", "Export PDF"]);
+        assert!(!crate::engine::needs_model("sketch out the workflow: Login -> Dashboard -> Export PDF"));
+
+        let Some(Ask::Workflow { steps, target_page: Some(goal), .. }) =
+            parse("sketch out the workflow to the billing page")
+        else {
+            panic!("expected page workflow");
+        };
+        assert!(steps.is_empty());
+        assert_eq!(goal, "the billing page");
+
+        // 5. Arbitrary custom vector JSON parsing
+        let vec_json = r#"```json
+{"strokes":[{"color":"cyan","lines":[[[10,80],[50,10],[90,80],[10,80]]]}]}
+```"#;
+        let sc = scene_from_vector_json(vec_json).expect("valid custom vector scene");
+        assert_eq!(sc.items.len(), 1);
+        assert!(sc.size.0 > 0.5 && (sc.size.1 - 1.0).abs() < 1e-3);
     }
 }
