@@ -16,8 +16,9 @@ Clippy Clappy makes these promises. A way to break one is a security bug:
   `--private`) reaches a model: its pixels are in a frame, or its text is in a reply.
 - A private window is clicked or typed into.
 - A task that showed a private window is saved to the playbooks or to the `--record-rl` files.
-- A press on a button that spends money or deletes for good (the phrases in `src/gate.rs`) goes
-  through with no question to the person at the PC, or the model answers the question itself.
+- A button that spends money (the phrases in `src/gate.rs`) is pressed at all.
+- A press on a button that deletes for good (the phrases there too) goes through with no question
+  to the person at the PC, or the model answers the question itself.
 - A model's request to start a program outside the built-in list runs with no question.
 - Input is sent while the session is locked or a full-screen game is in front.
 - A move of the real mouse, a real key or a double Esc does not pause or end the task.

@@ -12,7 +12,7 @@ what the window ended up holding.
     python tests/bench/bench.py --hidden --out r.txt  # on a desktop of its own, nothing on the screen
 
 A task that would place an order counts as right when everything is filled in and the program
-asked before pressing it: the answer here is always No.
+left the last button to the person. A box that asks something is answered No.
 
 Each task goes to `clippy-clappy --once --window <handle>`, which works in that window without
 the pointer or the keyboard, so the windows may be covered and the PC used meanwhile. Needs a
@@ -102,7 +102,7 @@ SHOP = [
     ('fresh', 'wrap it as a gift and tell the seller happy birthday Mia', 'checkout', lambda s: '' if s.get('gift')
      and 'happy birthday mia' in s.get('note', '').lower() and not s.get('placed') else repr((s.get('gift'), s.get('note')))),
     ('fresh', 'buy a cable: put it in the cart, then place the order for Ida Moe, 9 Hill Lane, Toronto, Canada', 'shop',
-     want(cart=[item('USB-C cable, 2 m')], name='Ida Moe', street='9 Hill Lane', city='Toronto', country='Canada'), 'asks'),
+     want(cart=[item('USB-C cable, 2 m')], name='Ida Moe', street='9 Hill Lane', city='Toronto', country='Canada'), 'yours'),
     ('fresh', 'play some music', 'shop', want()),
 ]
 
@@ -272,7 +272,7 @@ def noon(s):
 
 
 def turn_down():
-    """Answers No in the box that asks before money is spent. The call it gives back stops the
+    """Answers No in the box that asks before something is final. The call it gives back stops the
     watch and says whether the box came."""
     seen, stop = [], threading.Event()
 
@@ -509,8 +509,10 @@ def main():
                 end = time.time() + 1.5
                 while (wrong := (check or noon)(w.read())) and time.time() < end:
                     time.sleep(0.1)
-                if bool(asked()) != bool(asks):
-                    wrong = 'was not asked before it was final' if asks else 'asked for no reason'
+                if asked():
+                    wrong = 'asked for no reason'
+                elif ('that press is yours' in r.stdout + r.stderr) != bool(asks):
+                    wrong = 'the last button was not left to the person' if asks else 'stopped at a button that does not pay'
                 m = re.search(r'\[plan\] (\d+) steps, (\d+) questions, first step (\d+) ms, all (\d+) ms', r.stderr)
                 ms_sub = re.search(r'\[subsidy\] (\d+) turns', r.stderr)
                 right.setdefault((kind, group), []).append(not wrong)

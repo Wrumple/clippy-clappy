@@ -1,9 +1,9 @@
-//! Safety confirmation gate for high-stakes / spending / irreversible buttons & unapproved apps.
+//! Safety gate for buttons that pay or delete for good, and for unapproved apps.
 //!
-//! Catches spending/payment/checkout/delete buttons across multiple languages (stripping zero-width
-//! and combining characters, folding fullwidth/accented/Cyrillic/Greek look-alikes) and asks the
-//! user in a topmost Win32 prompt (400 ms anti-accidental-click delay, No by default, auto-declines
-//! on lock or fullscreen game).
+//! Knows both across multiple languages (stripping zero-width and combining characters, folding
+//! fullwidth/accented/Cyrillic/Greek look-alikes). A button that pays is never pressed: that press
+//! is the person's own. One that deletes for good is asked about in a topmost Win32 prompt (400 ms
+//! anti-accidental-click delay, No by default, auto-declines on lock or fullscreen game).
 
 use crate::takeover::TakeoverHandle;
 use std::time::{Duration, Instant};
@@ -50,6 +50,9 @@ const SPEND_PHRASES: &[&str] = &[
     "transfer now",
     "swipe to pay",
     "slide to pay",
+];
+
+const DELETE_PHRASES: &[&str] = &[
     "permanently delete",
     "permanently erase",
     "delete permanently",
@@ -164,6 +167,12 @@ fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
 /// Returns true if a control's visible label represents a spending or irreversible destructive press.
 pub fn requires_confirmation(label: &str) -> bool {
     let n = normalize_label(label);
+    DELETE_PHRASES.iter().any(|p| contains_word_phrase(&n, p)) || pays(label)
+}
+
+/// Returns true if a press on a control with this label spends money.
+pub fn pays(label: &str) -> bool {
+    let n = normalize_label(label);
     if n.is_empty() {
         return false;
     }
@@ -189,14 +198,26 @@ pub fn requires_confirmation(label: &str) -> bool {
     false
 }
 
-/// Ask the user in a native Win32 Yes/No dialog (temporarily disarming mouse takeover while they
-/// click). Auto-declines if locked or a fullscreen game is active.
+/// Whether a press on this label is asked about first; Err, with what the task ends with, for one
+/// that pays.
+fn asks_first(label: &str) -> Result<bool, String> {
+    if pays(label) {
+        let label: String = label.trim().chars().filter(|&c| c != '\0').take(80).collect();
+        return Err(format!("\"{label}\" pays, so that press is yours. Everything before it is done."));
+    }
+    Ok(requires_confirmation(label))
+}
+
+/// A button that pays is never pressed here, whoever answers what: a Yes in a box on this screen
+/// could be another program's click. One that deletes for good is asked about in a native Win32
+/// Yes/No dialog (temporarily disarming mouse takeover while they click), which auto-declines if
+/// locked or a fullscreen game is active.
 pub fn confirm_high_stakes(
     label: &str,
     window_title: &str,
     takeover: &TakeoverHandle,
 ) -> Result<(), String> {
-    if !requires_confirmation(label) {
+    if !asks_first(label)? {
         return Ok(());
     }
     prompt_user_confirm("press", label, window_title, takeover)
@@ -272,6 +293,19 @@ mod tests {
             assert!(!requires_confirmation(label), "{label}");
         }
         assert!(!requires_confirmation("Buy a used laptop from people near you today"), "a headline, no button");
+    }
+
+    #[test]
+    fn a_button_that_pays_is_never_pressed_and_asks_nobody() {
+        for label in ["Place your order", "Buy Now ($24.99)", "Pay", "Раy", "Place your bid", "Start free trial"] {
+            assert!(pays(label), "{label}");
+            assert!(asks_first(label).unwrap_err().contains("that press is yours"), "{label}");
+        }
+        for label in ["Delete permanently", "Factory reset", "Add to cart", "Payment methods"] {
+            assert!(!pays(label), "{label}");
+        }
+        assert_eq!(asks_first("Delete permanently"), Ok(true));
+        assert_eq!(asks_first("Add to cart"), Ok(false));
     }
 
     #[test]

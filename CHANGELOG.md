@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.28.0
+
+- **It never pays.** "Buy a cable" fills the cart and the form, up to the last button. A press that pays, orders or bids is left to you, where a Yes / No box used to ask: a Yes on the screen could have been another program's click. An agent that should buy does it with [Clippy](https://github.com/Wrumple/clippy), which asks its owner first.
+
 ## 0.27.2
 
 - **The first thing you add after an overview answer goes out sooner.** Claude, who says whether it is for the overview, is started while the overview answers, not only once you have typed. That start took 2 to 4 of the 5 s.
