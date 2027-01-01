@@ -20,7 +20,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Tag matches the crate version
         shell: pwsh
         run: |
@@ -61,7 +61,7 @@ jobs:
           # one line ending in LF, so `sha256sum -c` reads it as well as PowerShell does
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("$PWD/$name.zip.sha256", "$hash  $name.zip`n")
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: clippy-clappy-*.zip
       - name: Publish
